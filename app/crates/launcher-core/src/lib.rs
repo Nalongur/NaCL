@@ -11,3 +11,4 @@ pub mod logs;
 pub mod maintenance;
 pub mod system;
 pub mod versions;
+pub mod updates;

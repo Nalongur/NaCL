@@ -1,3 +1,6 @@
+mod notifications;
+mod window_behavior;
+
 #[tauri::command]
 async fn detect_java_runtimes() -> Result<Vec<launcher_core::java::JavaRuntime>, String> {
     tauri::async_runtime::spawn_blocking(launcher_core::java::detect_java_runtimes)
@@ -125,6 +128,7 @@ async fn launch_game(
                 if let Ok(mut running) = processes.lock() {
                     running.remove(&instance_id);
                 }
+                report_task_failure(&app, launcher_core::logs::FailureKind::Launch);
                 return Err(error.to_string());
             }
         };
@@ -146,6 +150,9 @@ async fn launch_game(
                 "info",
                 &format!("实例 {instance_id} 已退出，退出码 {exit_code:?}"),
             );
+            if exit_code != Some(0) {
+                report_task_failure(&app, launcher_core::logs::FailureKind::GameExit);
+            }
             let _ = app.emit(
                 "game-exited",
                 GameExited {
@@ -158,6 +165,13 @@ async fn launch_game(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn launch_preflight(instance_id: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::launch::launch_preflight(&instance_id).map_err(|error| error.to_string())
+    }).await.map_err(|_| "启动检查任务失败".to_string())?
 }
 
 #[tauri::command]
@@ -174,6 +188,9 @@ fn is_game_running(
 
 #[tauri::command]
 fn bootstrap_app() -> Result<launcher_core::data::AppBootstrap, String> {
+    if launcher_core::logs::maintain_launcher_logs().is_err() {
+        let _ = launcher_core::logs::append_launcher_log("warn", "启动器日志维护失败，将保留现有日志");
+    }
     let _ = launcher_core::logs::append_launcher_log("info", "启动器界面已初始化");
     launcher_core::data::bootstrap_app().map_err(|error| error.to_string())
 }
@@ -197,6 +214,39 @@ fn update_download_settings(
     settings: launcher_core::data::DownloadSettings,
 ) -> Result<launcher_core::data::DownloadSettings, String> {
     launcher_core::data::update_download_settings(settings).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn check_launcher_updates(
+    state: tauri::State<'_, UpdateCheckState>,
+) -> Result<Option<launcher_core::updates::AvailableUpdate>, String> {
+    if state.started.swap(true, Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let result = tauri::async_runtime::spawn_blocking(|| {
+        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
+        let settings = launcher_core::data::load_or_create_settings(&paths).map_err(|error| error.to_string())?;
+        launcher_core::updates::check_for_updates(settings.check_updates, env!("CARGO_PKG_VERSION"), &paths.config_dir)
+    }).await.map_err(|_| "更新检查任务失败".to_string())??;
+    if let Some(update) = &result {
+        *state.offered_version.lock().map_err(|_| "更新提示状态不可用".to_string())? = Some(update.version.clone());
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+fn acknowledge_launcher_update(
+    version: String,
+    state: tauri::State<'_, UpdateCheckState>,
+) -> Result<(), String> {
+    let mut offered = state.offered_version.lock().map_err(|_| "更新提示状态不可用".to_string())?;
+    if offered.as_deref() != Some(version.as_str()) {
+        return Err("该更新尚未由启动器检查确认".into());
+    }
+    let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
+    launcher_core::updates::mark_update_shown(&paths.config_dir, &version)?;
+    *offered = None;
+    Ok(())
 }
 
 #[tauri::command]
@@ -630,7 +680,7 @@ async fn install_modpack(
     let reset_control = Arc::clone(&state.0);
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _reset_on_exit = InstallTaskReset(Arc::clone(&control));
-        launcher_core::content::install_modpack_controlled(
+        let result = launcher_core::content::install_modpack_controlled(
             request,
             |progress| {
                 let _ = app.emit("install-progress", progress);
@@ -641,7 +691,13 @@ async fn install_modpack(
                 _ => launcher_core::installer::InstallControl::Running,
             },
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+        match &result {
+            Ok(_) => { notify_task(&app, "安装完成", "Minecraft 实例已安装完成"); }
+            Err(_) if control.load(Ordering::SeqCst) != 3 => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
+            _ => {}
+        }
+        result
     })
     .await;
     reset_control.store(0, Ordering::SeqCst);
@@ -662,7 +718,7 @@ async fn install_instance(
     let reset_control = Arc::clone(&state.0);
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _reset_on_exit = InstallTaskReset(Arc::clone(&control));
-        launcher_core::installer::install_instance_controlled(
+        let result = launcher_core::installer::install_instance_controlled(
             request,
             |progress| {
                 let _ = app.emit("install-progress", progress);
@@ -673,7 +729,13 @@ async fn install_instance(
                 _ => launcher_core::installer::InstallControl::Running,
             },
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+        match &result {
+            Ok(_) => { notify_task(&app, "安装完成", "Minecraft 实例已安装完成"); }
+            Err(_) if control.load(Ordering::SeqCst) != 3 => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
+            _ => {}
+        }
+        result
     })
     .await;
     reset_control.store(0, Ordering::SeqCst);
@@ -718,6 +780,22 @@ fn cancel_install(state: tauri::State<'_, InstallTaskState>) -> Result<(), Strin
     Ok(())
 }
 
+fn notify_task(app: &tauri::AppHandle, title: &str, body: &str) {
+    if notifications::notify(app, title, body).is_err() {
+        let _ = launcher_core::logs::append_launcher_log("warn", "系统通知发送失败，任务结果不受影响");
+    }
+}
+
+fn report_task_failure(app: &tauri::AppHandle, kind: launcher_core::logs::FailureKind) {
+    let (title, body) = match kind {
+        launcher_core::logs::FailureKind::Launch => ("游戏启动失败", "请在 NaCL 中查看启动错误和本地日志"),
+        launcher_core::logs::FailureKind::GameExit => ("游戏异常退出", "请在 NaCL 中查看游戏日志"),
+        launcher_core::logs::FailureKind::Install => ("安装失败", "请在 NaCL 中查看安装错误"),
+    };
+    let _ = launcher_core::logs::record_failure_diagnostic(kind);
+    notify_task(app, title, body);
+}
+
 #[tauri::command]
 fn open_directory(
     target: launcher_core::system::DirectoryTarget,
@@ -757,8 +835,11 @@ pub fn run() {
         .manage(GameTaskState::default())
         .manage(AuthTaskState::default())
         .manage(StartupState::default())
+        .manage(UpdateCheckState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(window_behavior::handle_event)
         .on_page_load(|webview, payload| {
             if webview.label() == "splash"
                 && payload.event() == tauri::webview::PageLoadEvent::Finished
@@ -791,6 +872,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap_app,
+            check_launcher_updates,
+            acknowledge_launcher_update,
             analyze_instance_crash,
             cancel_install,
             check_content_updates,
@@ -819,6 +902,7 @@ pub fn run() {
             import_local_content,
             is_game_running,
             launch_game,
+            launch_preflight,
             login_microsoft,
             list_instances,
             list_loader_versions,
@@ -945,6 +1029,12 @@ struct AuthTaskReset(Arc<AtomicBool>);
 
 #[derive(Default)]
 struct StartupState(AtomicBool);
+
+#[derive(Default)]
+struct UpdateCheckState {
+    started: AtomicBool,
+    offered_version: Mutex<Option<String>>,
+}
 
 impl Drop for AuthTaskReset {
     fn drop(&mut self) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import type { InstanceTab, LauncherInstance } from "../types";
+import type { InstanceTab, LauncherInstance, LoaderKind } from "../types";
 import FlatIcon from "./FlatIcon.vue";
 
 const props = defineProps<{
@@ -19,6 +19,13 @@ const emit = defineEmits<{
 }>();
 
 const draft = ref<LauncherInstance | null>(null);
+const loaderLabels: Record<LoaderKind, string> = {
+  vanilla: "原版 Vanilla",
+  fabric: "Fabric",
+  quilt: "Quilt",
+  forge: "Forge",
+  neoforge: "NeoForge",
+};
 
 watch(
   () => [props.open, props.instance] as const,
@@ -69,7 +76,7 @@ function save() {
                 <input v-model="draft.name" maxlength="64" :disabled="saving" />
               </label>
               <div class="drawer-summary">
-                <div><span>加载器</span><strong>原版 Vanilla</strong></div>
+                <div><span>加载器</span><strong>{{ loaderLabels[draft.loader.kind] }}</strong></div>
                 <div><span>实例 ID</span><strong class="mono-value">{{ draft.id }}</strong></div>
               </div>
             </template>
@@ -77,7 +84,7 @@ function save() {
             <template v-else-if="tab === 'version'">
               <div class="drawer-summary">
                 <div><span>当前版本</span><strong>{{ draft.gameVersion }}</strong></div>
-                <div><span>加载器</span><strong>原版 Vanilla</strong></div>
+                <div><span>加载器</span><strong>{{ loaderLabels[draft.loader.kind] }}</strong></div>
               </div>
               <div class="form-intro">切换游戏版本需要重新解析客户端、依赖库与资源文件，因此统一从下载页执行安装。</div>
               <button type="button" class="secondary-button wide-button" @click="emit('browseVersions')">前往版本下载</button>

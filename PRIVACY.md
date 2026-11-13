@@ -1,6 +1,6 @@
 # NaCL 隐私说明 / Privacy Notice
 
-生效日期 / Effective date: 2026-08-03
+生效日期 / Effective date: 2026-11-13
 
 适用版本 / Applies to: NaCL 0.3.0, NaCL 0.4.0, NaCL 0.4.1, source builds, and locally built development versions
 
@@ -31,6 +31,7 @@ This notice describes the current and planned data-handling boundaries of Na Cra
 | 数据类别 | 具体内容 | 用途 | 默认位置 | 保留方式 |
 | --- | --- | --- | --- | --- |
 | 启动器设置 | 主题、默认实例、Java 选择、内存和界面相关设置 | 恢复用户偏好 | `%APPDATA%\NaCL\config` | 保留到用户修改或删除 |
+| 更新提示状态 | 最近一次已显示提示的正式版本号 | 避免跨启动重复提示 | `%APPDATA%\NaCL\config\update-notice.json` | 保留到替换或手动删除 |
 | 下载设置 | 并发数、重试次数、超时、限速和校验设置 | 控制下载行为 | `%APPDATA%\NaCL\config` | 保留到用户修改或删除 |
 | 存储路径设置 | 用户选择的实例安装目录和共享缓存目录 | 将实例与可重新下载缓存保存到指定位置 | `%APPDATA%\NaCL\config\storage-paths.json` | 保留到恢复默认或删除 |
 | 离线档案 | 用户输入的游戏用户名和据此生成的稳定 UUID | 本地离线身份与游戏启动 | `%APPDATA%\NaCL\config\offline-profile.json` | 保留到用户修改或删除 |
@@ -50,7 +51,7 @@ NaCL 不会主动扫描用户的文档、浏览器数据、密码库、通讯录
 
 ### 3. 网络请求与第三方服务
 
-联网操作由用户触发的版本刷新、实例安装、Java 下载、Microsoft 登录和游戏启动产生。离线启动不向 NaCL 维护者发送档案，但 Minecraft 客户端本身仍可能访问 Mojang/Microsoft 服务或用户选择的服务器。
+联网操作由用户触发的版本刷新、实例安装、Java 下载、Microsoft 登录和游戏启动产生；启用自动检查更新时，启动后也会检查正式版本。离线启动不向 NaCL 维护者发送档案，但 Minecraft 客户端本身仍可能访问 Mojang/Microsoft 服务或用户选择的服务器。
 
 | 服务或目标 | 触发条件 | 发送或暴露的数据 | 返回内容 |
 | --- | --- | --- | --- |
@@ -59,8 +60,11 @@ NaCL 不会主动扫描用户的文档、浏览器数据、密码库、通讯录
 | 版本 JSON 指定的官方文件地址 | 安装原版客户端和依赖库 | 常规 HTTPS 请求信息及所请求文件路径 | 客户端、库文件、原生库和资源索引 |
 | Eclipse Adoptium API（`api.adoptium.net`）及其下载地址 | 用户选择下载托管 Java | Windows 平台、CPU 架构、所需 Java 主版本和常规 HTTPS 请求信息 | Eclipse Temurin JRE 元数据与压缩包 |
 | Microsoft、Xbox 与 Minecraft 身份服务 | 用户主动选择 Microsoft 登录、恢复登录、资格校验或正版启动 | OAuth 授权请求、短期令牌、Xbox/XSTS 交换材料及服务要求的账号信息 | Minecraft 短期访问令牌、资格、UUID、玩家名、皮肤与披风档案 |
+| GitHub API（`api.github.com`） | 启用自动检查更新时启动后检查正式版本 | 常规 HTTPS 网络信息及包含应用版本的 User-Agent；不发送设置、账号、令牌或日志 | 正式发布元数据；不自动下载安装 |
 | GitHub | 用户访问仓库、提交 Issue 或主动上传诊断材料 | 用户自行提交的账号信息、Issue 文本、附件及 GitHub 记录的网络元数据 | 项目源码、Issue 与支持沟通 |
 | Modrinth API 与其 CDN | 用户搜索、安装或更新社区内容与整合包 | 搜索词、Minecraft/加载器版本、所请求项目或文件及常规 HTTPS 网络信息 | 项目元数据、版本清单、Mod、资源包、光影包和 `.mrpack` 文件 |
+
+开启系统通知时，安装完成或启动失败的简短提示会交给 Windows 通知系统显示；关闭时不发送。通知不包含令牌或完整日志。
 
 NaCL 不会把 Microsoft 令牌、离线档案或本地日志发送到 Eclipse Adoptium；也不会把 Java 下载信息发送给 Mojang。各服务只接收完成对应请求所需的信息。
 
@@ -160,6 +164,7 @@ In the current version:
 | Data category | Contents | Purpose | Default location | Retention |
 | --- | --- | --- | --- | --- |
 | Launcher settings | Theme, default instance, Java selection, memory, and interface preferences | Restore user preferences | `%APPDATA%\NaCL\config` | Until changed or deleted by the user |
+| Update notice state | The last stable version whose notice was shown | Avoid duplicate notices across launches | `%APPDATA%\NaCL\config\update-notice.json` | Until replaced or manually deleted |
 | Download settings | Concurrency, retries, timeout, bandwidth limit, and verification settings | Control download behavior | `%APPDATA%\NaCL\config` | Until changed or deleted by the user |
 | Storage path settings | User-selected instance installation and shared-cache directories | Store instances and re-downloadable cache in chosen locations | `%APPDATA%\NaCL\config\storage-paths.json` | Until reset or deleted |
 | Offline profile | User-entered game username and the stable UUID derived from it | Local offline identity and game launch | `%APPDATA%\NaCL\config\offline-profile.json` | Until changed or deleted by the user |
@@ -178,7 +183,7 @@ NaCL does not intentionally scan documents, browser data, password stores, conta
 
 ### 3. Network requests and third-party services
 
-Network activity results from user-triggered version refreshes, instance installation, Java downloads, Microsoft sign-in, and game launch. Offline launch does not send the profile to NaCL maintainers, but the Minecraft client may still contact Mojang/Microsoft services or servers selected by the user.
+Network activity results from user-triggered version refreshes, instance installation, Java downloads, Microsoft sign-in, and game launch. When automatic update checks are enabled, the app also checks for stable releases after startup. Offline launch does not send the profile to NaCL maintainers, but the Minecraft client may still contact Mojang/Microsoft services or servers selected by the user.
 
 | Service or destination | Trigger | Data sent or exposed | Response |
 | --- | --- | --- | --- |
@@ -187,7 +192,10 @@ Network activity results from user-triggered version refreshes, instance install
 | Official file locations referenced by version JSON | Installing the vanilla client and libraries | Ordinary HTTPS request information and requested file paths | Client, libraries, native libraries, and asset indexes |
 | Eclipse Adoptium API (`api.adoptium.net`) and download locations | The user requests managed Java | Windows platform, CPU architecture, requested Java major version, and ordinary HTTPS request information | Eclipse Temurin JRE metadata and archives |
 | Microsoft, Xbox, and Minecraft identity services | The user initiates sign-in, restores a session, verifies entitlement, or launches with an authenticated account | OAuth requests, short-lived tokens, Xbox/XSTS exchange material, and required account information | Minecraft short-lived token, entitlement, UUID, player name, skin, and cape profile |
+| GitHub API (`api.github.com`) | Checking stable releases after startup when automatic update checks are enabled | Ordinary HTTPS network information and a User-Agent containing the application version; no settings, account details, tokens, or logs | Stable release metadata; no automatic download or installation |
 | GitHub | The user visits the repository, submits an Issue, or uploads diagnostic material | User-submitted account details, Issue text, attachments, and network metadata recorded by GitHub | Source code, Issues, and support communication |
+
+When system notifications are enabled, brief installation-complete or launch-failure notices are passed to the Windows notification system. Disabled notifications are not sent. Notices do not include tokens or complete logs.
 
 NaCL does not send Microsoft tokens, offline profiles, or local logs to Eclipse Adoptium, and it does not send Java download information to Mojang. Each provider receives only the requests required for its corresponding operation.
 

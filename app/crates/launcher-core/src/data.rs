@@ -107,8 +107,14 @@ impl AppPaths {
             manifests_dir: cache_dir.join("manifests"),
             versions_dir: cache_dir.join("versions"),
             minecraft_root: roaming_root.join("instances").join(".minecraft"),
-            assets_dir: roaming_root.join("instances").join(".minecraft").join("assets"),
-            libraries_dir: roaming_root.join("instances").join(".minecraft").join("libraries"),
+            assets_dir: roaming_root
+                .join("instances")
+                .join(".minecraft")
+                .join("assets"),
+            libraries_dir: roaming_root
+                .join("instances")
+                .join(".minecraft")
+                .join("libraries"),
             downloads_dir: cache_dir.join("downloads"),
             runtimes_dir: local_root.join("runtimes"),
             logs_dir: local_root.join("logs"),
@@ -167,10 +173,11 @@ pub enum Theme {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DefaultPage {
-    #[default]
-    Home,
     Instances,
     Downloads,
+    #[default]
+    #[serde(other)]
+    Home,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -566,10 +573,13 @@ pub fn load_or_create_settings(paths: &AppPaths) -> DataResult<LauncherSettings>
 
     let contents = fs::read_to_string(&paths.settings_file)
         .map_err(|source| io_error("read settings file", &paths.settings_file, source))?;
-    serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
-        path: paths.settings_file.clone(),
-        source,
-    })
+    let settings =
+        serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
+            path: paths.settings_file.clone(),
+            source,
+        })?;
+    validate_settings(&settings)?;
+    Ok(settings)
 }
 
 pub fn save_settings(paths: &AppPaths, settings: &LauncherSettings) -> DataResult<()> {
@@ -591,10 +601,13 @@ pub fn load_or_create_download_settings(paths: &AppPaths) -> DataResult<Download
             source,
         )
     })?;
-    serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
-        path: paths.download_settings_file.clone(),
-        source,
-    })
+    let settings =
+        serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
+            path: paths.download_settings_file.clone(),
+            source,
+        })?;
+    validate_download_settings(&settings)?;
+    Ok(settings)
 }
 
 pub fn save_download_settings(paths: &AppPaths, settings: &DownloadSettings) -> DataResult<()> {
@@ -709,6 +722,70 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> DataError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_default_page_falls_back_to_home_without_replacing_other_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            r#"{"schemaVersion":1,"defaultPage":"removedPage","theme":"light"}"#,
+        )
+        .unwrap();
+        let settings = super::load_or_create_settings(&paths).unwrap();
+        assert_eq!(settings.default_page, super::DefaultPage::Home);
+        assert_eq!(settings.theme, super::Theme::Light);
+    }
+
+    #[test]
+    fn loading_invalid_launcher_settings_reports_error_without_overwriting_file() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let fixture = r#"{"schemaVersion":1,"defaultMemoryMb":0}"#;
+        std::fs::write(&paths.settings_file, fixture).unwrap();
+        assert!(super::load_or_create_settings(&paths).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&paths.settings_file).unwrap(),
+            fixture
+        );
+    }
+
+    #[test]
+    fn loading_invalid_download_settings_reports_error_without_overwriting_file() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let fixture = r#"{"schemaVersion":1,"concurrentDownloads":0}"#;
+        std::fs::write(&paths.download_settings_file, fixture).unwrap();
+        assert!(super::load_or_create_download_settings(&paths).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&paths.download_settings_file).unwrap(),
+            fixture
+        );
+    }
+
+    #[test]
+    fn loading_rejects_unknown_schema_and_malformed_json() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        for path in [&paths.settings_file, &paths.download_settings_file] {
+            std::fs::write(path, r#"{"schemaVersion":999}"#).unwrap();
+        }
+        assert!(super::load_or_create_settings(&paths).is_err());
+        assert!(super::load_or_create_download_settings(&paths).is_err());
+        std::fs::write(&paths.settings_file, "{invalid").unwrap();
+        assert!(super::load_or_create_settings(&paths).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&paths.settings_file).unwrap(),
+            "{invalid"
+        );
+    }
     use super::{
         load_or_create_download_settings, load_or_create_settings, save_download_settings,
         save_settings, AppPaths, DownloadSettings, LauncherSettings, StoragePathSettings, Theme,

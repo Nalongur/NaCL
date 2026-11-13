@@ -1,7 +1,8 @@
 # Na Craft Launcher
 
 NaCL 是面向 Windows 的 Minecraft Java Edition 启动器。当前阶段使用
-Tauri 2、Vue 3、TypeScript 与 Rust，首版只支持原版游戏实例。
+Tauri 2、Vue 3、TypeScript 与 Rust。当前版本为 0.5.0；1.0.0 仍在开发和验收中。
+支持原版及 Fabric、Quilt、Forge、NeoForge 实例，具体版本组合仍需实际验证。
 
 ## 源码目录
 
@@ -12,7 +13,7 @@ app/
 │     ├─ examples/       # 可独立运行的核心功能示例
 │     └─ src/
 │        ├─ data.rs      # 用户目录、全局设置与持久化
-│        ├─ instance.rs  # 原版实例配置模型
+│        ├─ instance.rs  # 实例配置模型与路径
 │        ├─ java.rs      # 本机 Java 检测
 │        ├─ logs.rs      # 本地日志索引与安全读取
 │        └─ system.rs    # 诊断信息与 Windows 目录入口
@@ -56,6 +57,24 @@ NaCL/
 └─ logs/
 ```
 
-离线档案只包含用户名和据此生成的稳定 UUID，不包含密码或 Microsoft
-令牌。账号令牌不会写入 `settings.json`；实现 Microsoft 登录时将使用 Windows
-用户级 DPAPI 加密刷新令牌，短期访问令牌只保留在内存中。
+离线档案包含用户名和据此生成的稳定 UUID，不包含密码或 Microsoft 令牌。
+Microsoft 登录通过系统浏览器完成；刷新令牌使用 Windows 用户级 DPAPI 加密，
+账号令牌不写入 `settings.json`。数据目录可在设置中更改；更改路径不会自动迁移旧数据。
+具体数据与联网说明见[隐私说明](../PRIVACY.md)。
+
+## 开发与验证
+
+在 Windows 上安装 Node.js 24、Rust stable/MSVC 与 WebView2 Runtime，然后在本目录执行：
+
+```powershell
+npm.cmd ci
+npm.cmd test
+npm.cmd run build
+cargo test -p nacl-launcher-core --locked
+cargo check -p nacl --locked
+npm.cmd run tauri dev
+```
+
+Windows CI 执行构建和自动测试，发布打包使用 `npm.cmd run release`。
+自动检查不能替代真实账号、桌面交互和游戏运行验收。设置的实际生效语义与
+默认 `.minecraft` 布局的各入口正在逐项核查；进度见[开发状态](../docs/DEVELOPMENT-STATUS.md)。

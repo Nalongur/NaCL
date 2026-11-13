@@ -199,11 +199,25 @@ where
         }
     }
 
-    let bytes = streaming_download(client, &request, options, control, progress)?;
-    Ok(DownloadOutcome {
-        downloaded_bytes: bytes,
-        engine: DownloadEngine::Streaming,
-    })
+    for attempt in 0..=options.retry_count {
+        match streaming_download(client, &request, options, control, progress) {
+            Ok(bytes) => return Ok(DownloadOutcome {
+                downloaded_bytes: bytes,
+                engine: DownloadEngine::Streaming,
+            }),
+            Err(DownloadError::Network(_) | DownloadError::HttpStatus { .. } | DownloadError::SizeMismatch { .. })
+                if attempt < options.retry_count => {
+                    progress(TransferUpdate {
+                        downloaded_bytes: 0,
+                        speed_bytes_per_second: 0,
+                        engine: DownloadEngine::Streaming,
+                        active_connections: 0,
+                    });
+                }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("retry loop always returns on the final attempt")
 }
 
 pub fn cleanup_partial_state(temporary: &Path) {
@@ -875,6 +889,7 @@ mod tests {
         Range,
         RangeWithChangedEtag,
         DisconnectFirstPiece,
+        DisconnectFirstStream,
         IgnoreRange,
         MalformedRange,
     }
@@ -967,6 +982,15 @@ mod tests {
         });
         if let Some(range) = range {
             requested_ranges.lock().unwrap().push(range.to_string());
+        }
+        if matches!(mode, ServerMode::DisconnectFirstStream)
+            && range.is_none()
+            && !disconnected.swap(true, Ordering::AcqRel)
+        {
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&data[..data.len() / 2]).unwrap();
+            return;
         }
         match (mode, range) {
             (
@@ -1285,6 +1309,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(temporary).unwrap(), data);
+    }
+
+    #[test]
+    fn retries_stream_after_connection_breaks_mid_transfer() {
+        let _guard = network_test_guard();
+        let data = test_data(8192);
+        let server = TestServer::start(data.clone(), ServerMode::DisconnectFirstStream);
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path().join("download.part");
+        let mut options = test_options();
+        options.segment_connections = 1;
+        download(&test_client(), DownloadRequest {
+            label: "stream retry", url: &server.url, expected_size: data.len() as u64,
+            identity: "stream-retry", temporary_path: &temporary,
+        }, options, &|| DownloadControl::Running, &|_| {}).unwrap();
+        assert_eq!(std::fs::read(temporary).unwrap(), data);
+    }
+
+    #[test]
+    fn zero_retries_reports_stream_failure() {
+        let _guard = network_test_guard();
+        let data = test_data(8192);
+        let server = TestServer::start(data.clone(), ServerMode::DisconnectFirstStream);
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path().join("download.part");
+        let mut options = test_options();
+        options.segment_connections = 1;
+        options.retry_count = 0;
+        let result = download(&test_client(), DownloadRequest {
+            label: "no retry", url: &server.url, expected_size: data.len() as u64,
+            identity: "no-retry", temporary_path: &temporary,
+        }, options, &|| DownloadControl::Running, &|_| {});
+        assert!(result.is_err());
     }
 
     #[test]

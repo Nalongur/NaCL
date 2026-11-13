@@ -4,6 +4,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- 接通正式版本更新提示、系统通知、失败后的本地诊断和启动器日志维护；遵循对应的设置开关。
+- 修复自动 Java 检测门控、首选路径反馈、窗口尺寸与 Windows 最大化处理；下载重试、连接超时与并发限速采用实际下载策略。
+- 拆分账号、设置保存与事件生命周期逻辑；设置保存失败保留原生效值并反馈错误。
+- 增加 Windows 构建测试 CI，保留公开内容检查。仍需完成远程 CI、真实账号、通知、游戏与发布产物验收，应用版本保持 0.5.0。
+- Connected stable-release notices, system notifications, local failure diagnostics and launcher-log maintenance to their settings.
+- Fixed Java discovery gating, preferred-path errors, display parameters and download-policy consumers; extracted account, persistence and event lifecycle modules and added Windows CI.
+- Development remains under review; the application version is still 0.5.0. Real-account, game, notification, remote CI and release-artifact acceptance are pending.
+
 ## [0.5.0] - 2026-11-13
 
 - 新实例采用 PCL 可识别的 `.minecraft` 布局。现有实例支持手动迁移和回退，回退会带回最新存档和内容状态。

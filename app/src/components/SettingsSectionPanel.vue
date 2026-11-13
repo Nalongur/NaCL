@@ -43,6 +43,9 @@ watch(
   },
   { deep: true, immediate: true },
 );
+watch(() => props.error, error => {
+  if (error) draft.value = { ...props.settings };
+});
 function update() {
   emit("update", { ...draft.value });
 }
@@ -345,7 +348,7 @@ function useRecommendedMemory() {
 
     <template v-else>
       <label class="setting-control">
-        <span><strong>日志级别</strong><small>调试级别会记录更多启动细节</small></span>
+        <span><strong>日志级别</strong><small>控制启动器日志，不改变 Minecraft 自身日志级别</small></span>
         <select v-model="draft.logLevel" :disabled="saving" @change="update">
           <option value="error">仅错误</option>
           <option value="warn">警告</option>
@@ -354,11 +357,11 @@ function useRecommendedMemory() {
         </select>
       </label>
       <label class="setting-control">
-        <span><strong>日志保留天数</strong><small>范围 1–365 天</small></span>
+        <span><strong>日志保留天数</strong><small>启动时清理过期的启动器归档，保留当前日志和游戏日志；1–365 天</small></span>
         <input v-model.number="draft.logRetentionDays" type="number" min="1" max="365" :disabled="saving" @change="update" />
       </label>
       <label class="setting-control">
-        <span><strong>失败后自动诊断</strong><small>记录 Java、实例和路径概况</small></span>
+        <span><strong>失败后自动诊断</strong><small>在本地记录 Java 选择方式、实例数量和目录状态，不上传</small></span>
         <input v-model="draft.autoDiagnostics" type="checkbox" :disabled="saving" @change="update" />
       </label>
       <div class="setting-control">

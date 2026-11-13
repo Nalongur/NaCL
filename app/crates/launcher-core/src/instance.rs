@@ -767,7 +767,7 @@ pub fn create_instance_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例创建", &final_dir, source))?;
 
-        launcher_settings.selected_instance_id = Some(id);
+        launcher_settings.selected_instance_id = launcher_settings.remember_last_instance.then_some(id);
         save_settings(paths, &launcher_settings)?;
         Ok(instance)
     })();
@@ -820,19 +820,33 @@ pub fn duplicate_instance_in(
 
     let mut published_game: Option<PathBuf> = None;
     let result = (|| {
-        let source_game = source.game_path(paths)?;
-        let source_name = source.version_name()?;
-        let source_json = source_game.join(format!("{source_name}.json"));
-        let source_jar = source_game.join(format!("{source_name}.jar"));
+        let source_game = if source.version_directory.is_some() {
+            source.game_path(paths)?
+        } else {
+            paths.instances_dir.join(&source.id).join("game")
+        };
+        let excluded = source.version_directory.as_ref().map(|name| vec![
+            source_game.join(format!("{name}.json")),
+            source_game.join(format!("{name}.jar")),
+        ]).unwrap_or_default();
+        let excluded_refs: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
+        let legacy_state = paths.instances_dir.join(&source.id).join(".nacl");
+        let is_legacy = source.version_directory.is_none();
         let mut duplicate = source;
         duplicate.id.clone_from(&id);
+        duplicate.schema_version = SHARED_INSTANCE_SCHEMA_VERSION;
         duplicate.can_rollback = false;
         duplicate.name = unique_copy_name(paths, &duplicate.name)?;
         duplicate.version_directory = Some(version_directory_name(paths, &duplicate.name)?);
         let versions = paths.minecraft_root.join("versions");
         let game_staging = tempfile::Builder::new().prefix(".nacl-").tempdir_in(&versions)
             .map_err(|error| io_error("创建副本暂存目录", &versions, error))?;
-        copy_tree(&source_game, game_staging.path(), &[&source_json, &source_jar], false)?;
+        copy_tree(&source_game, game_staging.path(), &excluded_refs, false)?;
+        if is_legacy && legacy_state.is_dir() {
+            let state = game_staging.path().join(".nacl");
+            fs::create_dir_all(&state).map_err(|error| io_error("创建实例状态目录", &state, error))?;
+            copy_tree(&legacy_state, &state, &[&legacy_state.join("natives")], false)?;
+        }
         if duplicate.installation.state == InstallationState::Ready {
             write_version_files(paths, &duplicate, game_staging.path())?;
         }
@@ -849,7 +863,7 @@ pub fn duplicate_instance_in(
             .map_err(|source| io_error("完成实例复制", &final_dir, source))?;
 
         let mut settings = load_or_create_settings(paths)?;
-        settings.selected_instance_id = Some(id);
+        settings.selected_instance_id = settings.remember_last_instance.then_some(id);
         save_settings(paths, &settings)?;
         Ok(duplicate)
     })();
@@ -874,7 +888,9 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
         .ok_or_else(|| InstanceError::InstanceNotFound(instance_id.to_owned()))?;
 
     let mut settings = load_or_create_settings(paths)?;
-    if settings.selected_instance_id.as_deref() == Some(instance_id) {
+    if !settings.remember_last_instance {
+        settings.selected_instance_id = None;
+    } else if settings.selected_instance_id.as_deref() == Some(instance_id) {
         settings.selected_instance_id = instances
             .iter()
             .find(|candidate| candidate.id != instance_id)
@@ -991,7 +1007,7 @@ pub fn select_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     }
 
     let mut settings = load_or_create_settings(paths)?;
-    settings.selected_instance_id = Some(instance_id.to_owned());
+    settings.selected_instance_id = settings.remember_last_instance.then(|| instance_id.to_owned());
     save_settings(paths, &settings)?;
     Ok(settings)
 }
@@ -1121,7 +1137,7 @@ mod tests {
         InstallationInfo, InstanceConfig, JavaSelection, LoaderConfig, MemorySettings,
         INSTANCE_SCHEMA_VERSION,
     };
-    use crate::data::{load_or_create_settings, AppPaths};
+    use crate::data::{load_or_create_settings, save_settings, AppPaths};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1137,6 +1153,30 @@ mod tests {
         ));
         let paths = AppPaths::from_roots(root.join("roaming"), root.join("local"));
         (root, paths)
+    }
+
+    #[test]
+    fn duplicates_legacy_instance_into_shared_versions_without_changing_source() {
+        let (root, paths) = temporary_paths();
+        let created = create_instance_in(&paths, CreateInstanceRequest {
+            name: "Legacy".to_string(), game_version: "1.21.1".to_string(),
+        }).unwrap();
+        let record = paths.instances_dir.join(&created.id);
+        let legacy_game = record.join("game");
+        fs::rename(created.game_path(&paths).unwrap(), &legacy_game).unwrap();
+        fs::write(legacy_game.join("options.txt"), "legacy settings").unwrap();
+        let mut legacy = created;
+        legacy.schema_version = INSTANCE_SCHEMA_VERSION;
+        legacy.version_directory = None;
+        fs::write(record.join("instance.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let copy = duplicate_instance_in(&paths, &legacy.id).unwrap();
+        let copied_game = copy.game_path(&paths).unwrap();
+        assert!(copied_game.starts_with(paths.minecraft_root.join("versions")));
+        assert_eq!(fs::read_to_string(copied_game.join("options.txt")).unwrap(), "legacy settings");
+        assert_eq!(fs::read_to_string(legacy_game.join("options.txt")).unwrap(), "legacy settings");
+        assert_eq!(list_instances_in(&paths).unwrap().iter().find(|i| i.id == legacy.id).unwrap(), &legacy);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1291,6 +1331,44 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    #[test]
+    fn selecting_an_instance_does_not_persist_it_when_remembering_is_disabled() {
+        let (root, paths) = temporary_paths();
+        let first = create_instance_in(&paths, CreateInstanceRequest {
+            name: "First".to_string(), game_version: "1.21".to_string(),
+        }).unwrap();
+        let second = create_instance_in(&paths, CreateInstanceRequest {
+            name: "Second".to_string(), game_version: "1.21".to_string(),
+        }).unwrap();
+        let mut settings = load_or_create_settings(&paths).unwrap();
+        settings.remember_last_instance = false;
+        save_settings(&paths, &settings).unwrap();
+
+        select_instance_in(&paths, &first.id).unwrap();
+        assert_eq!(load_or_create_settings(&paths).unwrap().selected_instance_id, None);
+        assert!(list_instances_in(&paths).unwrap().iter().any(|instance| instance.id == second.id));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creating_or_copying_does_not_persist_selection_when_remembering_is_disabled() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        let mut settings = load_or_create_settings(&paths).unwrap();
+        settings.remember_last_instance = false;
+        save_settings(&paths, &settings).unwrap();
+        let first = create_instance_in(&paths, CreateInstanceRequest {
+            name: "First".to_string(), game_version: "1.21".to_string(),
+        }).unwrap();
+        assert_eq!(load_or_create_settings(&paths).unwrap().selected_instance_id, None);
+        let duplicate = duplicate_instance_in(&paths, &first.id).unwrap();
+        assert_eq!(load_or_create_settings(&paths).unwrap().selected_instance_id, None);
+        delete_instance_in(&paths, &duplicate.id).unwrap();
+        restore_instance_in(&paths, &duplicate.id).unwrap();
+        assert_eq!(load_or_create_settings(&paths).unwrap().selected_instance_id, None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

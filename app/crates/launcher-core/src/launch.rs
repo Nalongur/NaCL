@@ -1,7 +1,8 @@
 use crate::auth::{self, AuthError};
 use crate::data::{load_or_create_settings, AppPaths, DataError};
 use crate::instance::{
-    self, InstallationState, InstanceConfig, InstanceError, JavaSelection, WindowMode,
+    self, DisplaySettings, InstallationState, InstanceConfig, InstanceError, JavaSelection,
+    WindowMode,
 };
 use crate::java::{self, JavaRuntime};
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,7 @@ pub enum LaunchError {
     MissingMainClass,
     MissingArguments,
     JavaUnavailable(u16),
+    Java(java::JavaError),
     JavaVersionMismatch {
         expected: u16,
         actual: Option<u16>,
@@ -126,6 +128,7 @@ impl fmt::Display for LaunchError {
             Self::JavaUnavailable(major) => {
                 write!(formatter, "未找到兼容的 Java {major} 运行环境")
             }
+            Self::Java(error) => error.fmt(formatter),
             Self::JavaVersionMismatch { expected, actual } => write!(
                 formatter,
                 "所选 Java 版本不兼容：需要 Java {expected}，当前为 {}",
@@ -309,6 +312,53 @@ pub fn launch_game(request: LaunchGameRequest) -> Result<LaunchedGame, LaunchErr
     launch_game_in(&paths, instance, identity)
 }
 
+/// Optional compatibility advice; mandatory launch validation remains in launch_game.
+pub fn launch_preflight(instance_id: &str) -> Result<Vec<String>, LaunchError> {
+    let paths = AppPaths::resolve()?;
+    paths.initialize()?;
+    launch_preflight_in(&paths, instance_id)
+}
+
+pub fn launch_preflight_in(
+    paths: &AppPaths,
+    instance_id: &str,
+) -> Result<Vec<String>, LaunchError> {
+    if !load_or_create_settings(paths)?.compatibility_warnings {
+        return Ok(Vec::new());
+    }
+    let instance = instance::list_instances_in(paths)?
+        .into_iter()
+        .find(|candidate| candidate.id == instance_id)
+        .ok_or_else(|| InstanceError::InstanceNotFound(instance_id.to_owned()))?;
+    let game_directory = instance.game_path(paths)?;
+    let metadata_path = game_directory.join(format!("{}.json", instance.version_name()?));
+    let contents = fs::read_to_string(&metadata_path)
+        .map_err(|source| io_error("读取版本元数据", &metadata_path, source))?;
+    let metadata: VersionMetadata =
+        serde_json::from_str(&contents).map_err(|source| LaunchError::InvalidMetadata {
+            path: metadata_path,
+            source,
+        })?;
+    let required = metadata
+        .java_version
+        .as_ref()
+        .map_or(8, |java| java.major_version);
+    let runtime = select_java(paths, &instance, required)?;
+    let mut warnings = Vec::new();
+    if cfg!(target_pointer_width = "64")
+        && runtime.architecture.as_deref().is_some_and(|arch| {
+            matches!(
+                arch.to_ascii_lowercase().as_str(),
+                "x86" | "i386" | "i486" | "i586" | "i686" | "x32"
+            )
+        })
+    {
+        warnings
+            .push("当前使用 32 位 Java，可能无法分配所需内存；建议改用 64 位 Java。".to_owned());
+    }
+    Ok(warnings)
+}
+
 fn load_offline_profile_in(paths: &AppPaths) -> Result<Option<OfflineProfile>, LaunchError> {
     let path = profile_path(paths);
     if !path.is_file() {
@@ -413,7 +463,7 @@ fn launch_game_in(
         .java_version
         .as_ref()
         .map_or(8, |java| java.major_version);
-    let java = select_java(&instance, required_java)?;
+    let java = select_java(paths, &instance, required_java)?;
     let instance_root = paths.instances_dir.join(&instance.id);
     let natives_directory = instance_root.join(".nacl").join("natives");
     prepare_natives(paths, &metadata.libraries, &natives_directory)?;
@@ -536,9 +586,7 @@ fn launch_game_in(
     }
     jvm_arguments.extend(split_custom_arguments(&instance.advanced.jvm_arguments)?);
     game_arguments.extend(split_custom_arguments(&instance.advanced.game_arguments)?);
-    if instance.display.mode == WindowMode::Fullscreen {
-        game_arguments.push("--fullscreen".to_string());
-    }
+    apply_display_arguments(&mut game_arguments, instance.display);
 
     let started_epoch_ms = now_epoch_ms();
     let log_file = paths
@@ -582,6 +630,10 @@ fn launch_game_in(
     let child = command
         .spawn()
         .map_err(|source| io_error("启动 Java 进程", &java_executable, source))?;
+    #[cfg(windows)]
+    if instance.display.mode == WindowMode::Maximized {
+        maximize_game_window(child.id());
+    }
     let result = LaunchResult {
         instance_id: instance.id,
         process_id: child.id(),
@@ -589,6 +641,79 @@ fn launch_game_in(
         log_file,
     };
     Ok(LaunchedGame { result, child })
+}
+
+#[cfg(windows)]
+fn maximize_game_window(process_id: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_MAXIMIZE,
+    };
+
+    unsafe extern "system" fn find_window(
+        window: windows_sys::Win32::Foundation::HWND,
+        param: isize,
+    ) -> i32 {
+        let search = &mut *(param as *mut (u32, windows_sys::Win32::Foundation::HWND));
+        let mut owner = 0;
+        GetWindowThreadProcessId(window, &mut owner);
+        if owner == search.0 && IsWindowVisible(window) != 0 {
+            search.1 = window;
+            return 0;
+        }
+        1
+    }
+
+    // Open before returning: the caller still holds the child handle, so this PID cannot be reused.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process_id) };
+    if handle.is_null() {
+        return;
+    }
+    let handle_value = handle as usize;
+    std::thread::spawn(move || {
+        let handle = handle_value as windows_sys::Win32::Foundation::HANDLE;
+        for _ in 0..60 {
+            if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+                break;
+            }
+            let mut search: (u32, windows_sys::Win32::Foundation::HWND) =
+                (process_id, std::ptr::null_mut());
+            unsafe {
+                EnumWindows(Some(find_window), &mut search as *mut _ as isize);
+            }
+            if !search.1.is_null() {
+                unsafe {
+                    ShowWindowAsync(search.1, SW_MAXIMIZE);
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+    });
+}
+
+/// Complete display options omitted by version metadata while respecting explicit arguments.
+pub fn apply_display_arguments(arguments: &mut Vec<String>, display: DisplaySettings) {
+    for (name, value) in [("--width", display.width), ("--height", display.height)] {
+        if !arguments
+            .iter()
+            .any(|argument| argument == name || argument.starts_with(&format!("{name}=")))
+        {
+            arguments.push(name.to_owned());
+            arguments.push(value.to_string());
+        }
+    }
+    if display.mode == WindowMode::Fullscreen
+        && !arguments.iter().any(|argument| argument == "--fullscreen")
+    {
+        arguments.push("--fullscreen".to_owned());
+    }
 }
 
 fn launch_java_executable(java_path: &str) -> PathBuf {
@@ -603,7 +728,11 @@ fn launch_java_executable(java_path: &str) -> PathBuf {
     configured
 }
 
-fn select_java(instance: &InstanceConfig, required_major: u16) -> Result<JavaRuntime, LaunchError> {
+fn select_java(
+    paths: &AppPaths,
+    instance: &InstanceConfig,
+    required_major: u16,
+) -> Result<JavaRuntime, LaunchError> {
     match &instance.java {
         JavaSelection::Custom { path } => {
             let runtime =
@@ -620,12 +749,9 @@ fn select_java(instance: &InstanceConfig, required_major: u16) -> Result<JavaRun
             Ok(runtime)
         }
         JavaSelection::Auto => {
-            let settings = load_or_create_settings(&AppPaths::resolve()?)?;
-            let mut runtimes = java::detect_java_runtimes();
-            if let Some(preferred) = settings.preferred_java_path {
-                runtimes.sort_by_key(|runtime| Path::new(&runtime.path) != preferred);
-            }
-            runtimes
+            let settings = load_or_create_settings(paths)?;
+            java::runtimes_for_automatic_use(paths, &settings)
+                .map_err(LaunchError::Java)?
                 .into_iter()
                 .find(|runtime| runtime.major_version == Some(required_major))
                 .ok_or(LaunchError::JavaUnavailable(required_major))
@@ -916,6 +1042,34 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> LaunchError
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disabled_compatibility_preflight_does_not_inspect_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        let settings = crate::data::LauncherSettings {
+            compatibility_warnings: false,
+            ..Default::default()
+        };
+        crate::data::save_settings(&paths, &settings).unwrap();
+        assert!(super::launch_preflight_in(&paths, "missing")
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn display_arguments_supply_missing_resolution_without_duplicates() {
+        let display = crate::instance::DisplaySettings {
+            width: 1024,
+            height: 768,
+            ..Default::default()
+        };
+        let mut arguments = vec!["--width".to_string(), "1024".to_string()];
+        super::apply_display_arguments(&mut arguments, display);
+        assert_eq!(arguments, ["--width", "1024", "--height", "768"]);
+    }
     use super::{
         native_artifact_for_current_arch, offline_uuid, split_custom_arguments, valid_username,
     };

@@ -18,6 +18,9 @@ watch(
   },
   { deep: true, immediate: true },
 );
+watch(() => props.error, error => {
+  if (error) draft.value = { ...props.settings };
+});
 function update() {
   emit("update", { ...draft.value });
 }

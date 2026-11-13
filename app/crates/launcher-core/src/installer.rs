@@ -334,7 +334,8 @@ where
         .map_or(8, |java| java.major_version);
 
     if let Some(required_java) = metadata.java_version.as_ref() {
-        let has_compatible_runtime = java::detect_java_runtimes()
+        let has_compatible_runtime = java::runtimes_for_automatic_use(&paths, &launcher_settings)
+            .map_err(InstallError::Java)?
             .iter()
             .any(|runtime| runtime.major_version == Some(required_java.major_version));
         if !has_compatible_runtime {
@@ -934,17 +935,17 @@ where
     );
     let client = build_client(settings)?;
     let mut task_settings = settings.clone();
+    let mut concurrency = usize::from(settings.concurrent_downloads.max(1));
     if task_settings.speed_limit_kib_per_second > 0 {
-        task_settings.speed_limit_kib_per_second = task_settings
-            .speed_limit_kib_per_second
-            .div_ceil(u32::from(task_settings.concurrent_downloads));
+        concurrency = concurrency.min(task_settings.speed_limit_kib_per_second as usize);
+        task_settings.speed_limit_kib_per_second /= concurrency as u32;
     }
     let global_connection_budget = 16_u8;
-    let per_file_budget = (global_connection_budget / settings.concurrent_downloads.max(1)).max(1);
+    let per_file_budget = (global_connection_budget / concurrency as u8).max(1);
     task_settings.connections_per_download =
         task_settings.connections_per_download.min(per_file_budget);
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(usize::from(settings.concurrent_downloads))
+        .num_threads(concurrency)
         .build()
         .map_err(|error| InstallError::ThreadPool(error.to_string()))?;
 
@@ -1117,9 +1118,9 @@ where
                 return Err(InstallError::Cancelled);
             }
             Err(error) => {
-                last_error = Some(error);
                 downloader::cleanup_partial_state(&temporary);
                 progress(DownloadUpdate::default());
+                return Err(error);
             }
         }
     }

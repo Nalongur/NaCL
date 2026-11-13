@@ -1,0 +1,28 @@
+import { ref, type Ref } from 'vue';
+
+/** Persisted values change only after an acknowledged write; UI drafts stay separate. */
+export function createSettingsStore<T extends object>(initial: T, persist: (next: T) => Promise<T>) {
+  const settings = ref(initial) as Ref<T>;
+  const saving = ref(false);
+  const error = ref('');
+  let disposed = false;
+
+  async function save(next: T): Promise<boolean> {
+    if (saving.value || disposed) return false;
+    saving.value = true;
+    error.value = '';
+    try {
+      const saved = await persist(next);
+      if (disposed) return false;
+      settings.value = saved;
+      return true;
+    } catch (failure) {
+      if (!disposed) error.value = typeof failure === 'string' ? failure : '保存设置失败';
+      return false;
+    } finally {
+      if (!disposed) saving.value = false;
+    }
+  }
+
+  return { settings, saving, error, save, dispose() { disposed = true; } };
+}

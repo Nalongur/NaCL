@@ -1,4 +1,4 @@
-use crate::data::{AppPaths, DataError};
+use crate::data::{load_or_create_settings, AppPaths, DataError, LogLevel};
 use serde::Serialize;
 use std::fmt;
 use std::fs;
@@ -62,6 +62,47 @@ impl From<DataError> for LogError {
 
 pub type LogResult<T> = Result<T, LogError>;
 
+#[derive(Debug, Clone, Copy)]
+pub enum FailureKind {
+    Launch,
+    GameExit,
+    Install,
+}
+
+pub fn record_failure_diagnostic(kind: FailureKind) -> LogResult<()> {
+    let paths = AppPaths::resolve()?;
+    paths.initialize()?;
+    record_failure_diagnostic_in(&paths, kind)
+}
+
+pub fn record_failure_diagnostic_in(paths: &AppPaths, kind: FailureKind) -> LogResult<()> {
+    let settings = load_or_create_settings(paths)?;
+    if !settings.auto_diagnostics {
+        return Ok(());
+    }
+    let event = match kind {
+        FailureKind::Launch => "launch",
+        FailureKind::GameExit => "game-exit",
+        FailureKind::Install => "install",
+    };
+    let path = paths.logs_dir.join("diagnostics.log");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| io_error("打开诊断日志", &path, source))?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    let instance_count = crate::instance::list_instances_in(paths)
+        .map(|instances| instances.len().to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    writeln!(file, "[{timestamp}] failure={event} version={} instances={instance_count} java_auto_scan={} java_preferred_configured={} instances_dir_exists={} runtimes_dir_exists={}",
+        env!("CARGO_PKG_VERSION"), settings.auto_detect_java, settings.preferred_java_path.is_some(),
+        paths.instances_dir.is_dir(), paths.runtimes_dir.is_dir())
+        .map_err(|source| io_error("写入诊断日志", &path, source))
+}
+
 pub fn list_logs() -> LogResult<Vec<LogFile>> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
@@ -86,6 +127,62 @@ pub fn clear_old_logs(retention_days: u16) -> LogResult<usize> {
     clear_old_logs_in(&paths, retention_days)
 }
 
+/// Rotate launcher-owned logs at startup, then remove expired launcher-owned archives.
+pub fn maintain_launcher_logs() -> LogResult<usize> {
+    let paths = AppPaths::resolve()?;
+    paths.initialize()?;
+    maintain_launcher_logs_in(&paths)
+}
+
+pub fn maintain_launcher_logs_in(paths: &AppPaths) -> LogResult<usize> {
+    let settings = load_or_create_settings(paths)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |v| v.as_millis());
+    for stem in ["launcher", "diagnostics"] {
+        let current = paths.logs_dir.join(format!("{stem}.log"));
+        if current.is_file() {
+            let mut stamp = now;
+            let archive = loop {
+                let candidate = paths.logs_dir.join(format!("{stem}-{stamp}.log"));
+                if !candidate.exists() {
+                    break candidate;
+                }
+                stamp += 1;
+            };
+            fs::rename(&current, &archive)
+                .map_err(|source| io_error("轮换启动器日志", &current, source))?;
+        }
+    }
+    let cutoff = now.saturating_sub(u128::from(settings.log_retention_days) * 86_400_000);
+    let mut deleted = 0;
+    for entry in fs::read_dir(&paths.logs_dir)
+        .map_err(|source| io_error("读取日志目录", &paths.logs_dir, source))?
+    {
+        let entry = entry.map_err(|source| io_error("读取日志目录项", &paths.logs_dir, source))?;
+        if !entry
+            .file_type()
+            .map_err(|source| io_error("读取日志类型", &entry.path(), source))?
+            .is_file()
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let timestamp = ["launcher-", "diagnostics-"].iter().find_map(|prefix| {
+            name.strip_prefix(prefix)?
+                .strip_suffix(".log")?
+                .parse::<u128>()
+                .ok()
+        });
+        if timestamp.is_some_and(|stamp| stamp < cutoff) {
+            fs::remove_file(entry.path())
+                .map_err(|source| io_error("删除旧启动器日志", &entry.path(), source))?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 pub fn append_launcher_log(level: &str, message: &str) -> LogResult<()> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
@@ -93,6 +190,22 @@ pub fn append_launcher_log(level: &str, message: &str) -> LogResult<()> {
 }
 
 pub fn append_launcher_log_in(paths: &AppPaths, level: &str, message: &str) -> LogResult<()> {
+    let threshold = match load_or_create_settings(paths)?.log_level {
+        LogLevel::Error => 0,
+        LogLevel::Warn => 1,
+        LogLevel::Info => 2,
+        LogLevel::Debug => 3,
+    };
+    let severity = match level.to_ascii_lowercase().as_str() {
+        "error" => 0,
+        "warn" => 1,
+        "info" => 2,
+        "debug" => 3,
+        _ => return Err(LogError::InvalidName),
+    };
+    if severity > threshold {
+        return Ok(());
+    }
     let path = paths.logs_dir.join("launcher.log");
     let mut file = OpenOptions::new()
         .create(true)
@@ -299,5 +412,64 @@ mod tests {
         assert!(content
             .content
             .contains("[INFO] launch requested instance=test"));
+    }
+
+    #[test]
+    fn launcher_log_respects_saved_level() {
+        use crate::data::{save_settings, LauncherSettings, LogLevel};
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let settings = LauncherSettings {
+            log_level: LogLevel::Warn,
+            ..Default::default()
+        };
+        save_settings(&paths, &settings).unwrap();
+        append_launcher_log_in(&paths, "info", "hidden event").unwrap();
+        append_launcher_log_in(&paths, "error", "visible event").unwrap();
+        let content = read_log_in(&paths, "launcher.log").unwrap();
+        assert!(!content.content.contains("hidden event"));
+        assert!(content.content.contains("visible event"));
+    }
+
+    #[test]
+    fn automatic_failure_diagnostics_respect_setting() {
+        use super::{record_failure_diagnostic_in, FailureKind};
+        use crate::data::{save_settings, LauncherSettings};
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let mut settings = LauncherSettings {
+            auto_diagnostics: false,
+            ..Default::default()
+        };
+        save_settings(&paths, &settings).unwrap();
+        record_failure_diagnostic_in(&paths, FailureKind::Launch).unwrap();
+        assert!(!paths.logs_dir.join("diagnostics.log").exists());
+        settings.auto_diagnostics = true;
+        save_settings(&paths, &settings).unwrap();
+        record_failure_diagnostic_in(&paths, FailureKind::Launch).unwrap();
+        let contents = fs::read_to_string(paths.logs_dir.join("diagnostics.log")).unwrap();
+        assert!(contents.contains("launch"));
+        assert!(contents.contains("instances=0"));
+        assert!(contents.contains("java_auto_scan=true"));
+    }
+
+    #[test]
+    fn retention_cleans_only_expired_managed_archives() {
+        use super::maintain_launcher_logs_in;
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        fs::write(paths.logs_dir.join("launcher-1.log"), "old").unwrap();
+        fs::write(paths.logs_dir.join("game-1.log"), "game").unwrap();
+        fs::write(paths.logs_dir.join("launcher.log"), "current").unwrap();
+        maintain_launcher_logs_in(&paths).unwrap();
+        assert!(!paths.logs_dir.join("launcher-1.log").exists());
+        assert!(paths.logs_dir.join("game-1.log").exists());
+        assert!(list_logs_in(&paths)
+            .unwrap()
+            .iter()
+            .any(|log| log.name.starts_with("launcher-") && log.name != "launcher-1.log"));
     }
 }

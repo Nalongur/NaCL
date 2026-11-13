@@ -1214,7 +1214,7 @@ where
     }
     let temporary = destination.with_extension("part");
     downloader::download(
-        &client()?,
+        &download_client(settings)?,
         DownloadRequest {
             label: &file.filename,
             url: &file.url,
@@ -1716,6 +1716,14 @@ fn save_manifest(root: &Path, manifest: &ContentManifest) -> Result<(), ContentE
 fn client() -> Result<reqwest::blocking::Client, ContentError> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|error| ContentError::Network(error.to_string()))
+}
+
+fn download_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client, ContentError> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(u64::from(settings.connection_timeout_seconds)))
         .user_agent(USER_AGENT)
         .build()
         .map_err(|error| ContentError::Network(error.to_string()))

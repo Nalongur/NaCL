@@ -39,7 +39,9 @@ Download the latest Windows x64 portable build, EXE installer, or MSI installer 
 
 ## 当前边界 / Current boundaries
 
+- 当前应用版本为 0.5.0；1.0.0 开发与验收正在进行，尚未发布。进度见[开发状态](docs/DEVELOPMENT-STATUS.md)。
 - NaCL 仍处于早期阶段；已完成定向真实启动验证，但尚未覆盖所有 Minecraft、Java、加载器和第三方整合包组合。
+- 默认数据模型使用实例目录下的 `.minecraft`，共享资源和库；这不代表自动接管其他启动器的安装目录。各创建入口的一致性仍在验收中。
 - 修改实例目录或共享缓存目录不会自动迁移、合并或删除旧数据。
 - 离线档案不验证 Minecraft 所有权，也不能替代 Microsoft 登录。
 - 重要存档请自行备份；构建成功不等于所有设备和图形环境均已验证。
@@ -57,13 +59,24 @@ See the [changelog](CHANGELOG.md) for release details and the [privacy notice](P
 
 ## 开发 / Development
 
-要求 Windows 10/11、Node.js 20+、Rust stable/MSVC 和 Microsoft Edge WebView2 Runtime。
+要求 Windows 10/11、Node.js 24、Rust stable/MSVC 和 Microsoft Edge WebView2 Runtime。CI 使用 Windows Server 2025；锁文件固定依赖版本。
 
 ```powershell
 cd app
-npm.cmd install
+npm.cmd ci
 npm.cmd run tauri dev
 ```
+
+构建与自动测试：
+
+```powershell
+npm.cmd test
+npm.cmd run build
+cargo test -p nacl-launcher-core --locked
+cargo check -p nacl --locked
+```
+
+Windows CI 覆盖上述检查，另有公开内容和历史隐私检查。CI 不等于真实账号、通知、安装器或游戏运行验收。
 
 生产构建：
 

@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
+import { createAccounts } from "./modules/accounts";
+import { createSettingsStore } from "./modules/settings";
+import { createLauncherEvents } from "./modules/launcherEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import DownloadStrategyPanel from "./components/DownloadStrategyPanel.vue";
 import ContentBrowserDrawer from "./components/ContentBrowserDrawer.vue";
 import DeletedInstancesPanel from "./components/DeletedInstancesPanel.vue";
@@ -19,7 +23,6 @@ import brandIcon from "./assets/brand/nacl-icon.svg";
 import type {
   DiagnosticReport,
   DownloadSettings,
-  GameExited,
   InstallProgress,
   InstanceTab,
   JavaRuntime,
@@ -32,8 +35,6 @@ import type {
   MinecraftVersion,
   MemoryReport,
   LaunchResult,
-  OfflineProfile,
-  MicrosoftAccount,
   Page,
   SettingsSection,
   StorageReport,
@@ -57,7 +58,6 @@ type ResizeDirection =
 type DownloadSection = "versions" | "content" | "queue" | "strategy";
 type LogSection = "launcher" | "game";
 type HelpSection = "diagnostics" | "directories" | "about";
-type AccountMode = "microsoft" | "offline";
 
 interface SettingRow {
   name: string;
@@ -95,7 +95,9 @@ const javaError = ref("");
 const memoryReport = ref<MemoryReport | null>(null);
 const memoryState = ref<"loading" | "ready" | "unavailable">("loading");
 const settingsBackendAvailable = ref(false);
-const launcherSettings = ref<LauncherSettings>({
+const availableUpdate = ref<{ version: string; releaseUrl: string } | null>(null);
+const updateCheckError = ref("");
+const launcherStore = createSettingsStore<LauncherSettings>({
   schemaVersion: 1,
   theme: theme.value,
   selectedInstanceId: null,
@@ -118,8 +120,10 @@ const launcherSettings = ref<LauncherSettings>({
   logLevel: "info",
   logRetentionDays: 14,
   autoDiagnostics: true,
-});
-const downloadSettings = ref<DownloadSettings>({
+}, settings => invoke<LauncherSettings>("update_settings", { settings }));
+const { settings: launcherSettings, error: settingsSaveError } = launcherStore;
+const settingsSaveState = computed(() => launcherStore.saving.value ? "saving" : "idle");
+const downloadStore = createSettingsStore<DownloadSettings>({
   schemaVersion: 1,
   concurrentDownloads: 4,
   connectionsPerDownload: 4,
@@ -129,7 +133,9 @@ const downloadSettings = ref<DownloadSettings>({
   speedLimitKibPerSecond: 0,
   showSnapshots: false,
   verifyAfterDownload: true,
-});
+}, settings => invoke<DownloadSettings>("update_download_settings", { settings }));
+const { settings: downloadSettings, error: downloadSaveError } = downloadStore;
+const downloadSaveState = computed(() => downloadStore.saving.value ? "saving" : "idle");
 const appPaths = ref<AppBootstrap["paths"] | null>(null);
 const storagePaths = ref<StoragePathSettings>({
   schemaVersion: 1,
@@ -158,8 +164,6 @@ const versionCatalog = ref<VersionCatalog | null>(null);
 const versionState = ref<"idle" | "loading" | "ready" | "unavailable">("idle");
 const versionError = ref("");
 const versionSearch = ref("");
-const downloadSaveState = ref<"idle" | "saving">("idle");
-const downloadSaveError = ref("");
 const downloadSection = ref<DownloadSection>("versions");
 const instanceEditorOpen = ref(false);
 const instanceEditorTab = ref<InstanceTab>("overview");
@@ -169,8 +173,6 @@ const instanceMenu = ref<{ instance: LauncherInstance; x: number; y: number } | 
 const instanceMenuPanel = ref<HTMLDivElement | null>(null);
 let instanceMenuTrigger: HTMLElement | null = null;
 const settingsSection = ref<SettingsSection>("general");
-const settingsSaveState = ref<"idle" | "saving">("idle");
-const settingsSaveError = ref("");
 const logs = ref<LogFile[]>([]);
 const logsState = ref<"loading" | "ready" | "unavailable">("loading");
 const logPanelOpen = ref(false);
@@ -185,15 +187,15 @@ const maintenanceState = ref<"idle" | "working" | "done" | "error">("idle");
 const logSearch = ref("");
 const logSection = ref<LogSection>("game");
 const helpSection = ref<HelpSection>("diagnostics");
-const offlineProfile = ref<OfflineProfile | null>(null);
-const offlineEditorOpen = ref(false);
-const offlineUsername = ref("");
-const offlineProfileState = ref<"idle" | "saving">("idle");
-const offlineProfileError = ref("");
-const microsoftAccount = ref<MicrosoftAccount | null>(null);
-const accountMode = ref<AccountMode>("microsoft");
-const microsoftLoginState = ref<"idle" | "waiting" | "signing-out">("idle");
-const microsoftLoginError = ref("");
+const accounts = createAccounts(invoke, message => window.confirm(message));
+const {
+  offlineProfile, offlineEditorOpen, offlineUsername, offlineProfileState, offlineProfileError,
+  microsoftAccount, accountMode, microsoftLoginState, microsoftLoginError,
+  activeMinecraftSkin, activeMinecraftCape, usingMicrosoftAccount, currentAccountName, currentAccountStatus,
+  openOfflineEditor, closeOfflineEditor, connectMicrosoft, logoutMicrosoft,
+  useOfflineAccount, useMicrosoftAccount, skinLayerStyle, saveOfflineProfile,
+  loadOfflineProfile, loadMicrosoftAccount,
+} = accounts;
 const launchState = ref<"idle" | "preparing" | "running">("idle");
 const launchedInstanceId = ref<string | null>(null);
 const launchError = ref("");
@@ -203,35 +205,6 @@ const requiredJavaMajor = computed(() => {
   const match = launchError.value.match(/Java\s+(\d+)/i);
   return match ? Number(match[1]) : null;
 });
-const activeMinecraftSkin = computed(() =>
-  microsoftAccount.value?.skins.find((skin) => skin.state.toLowerCase() === "active")
-    ?? microsoftAccount.value?.skins[0]
-    ?? null,
-);
-const activeMinecraftCape = computed(() =>
-  microsoftAccount.value?.capes.find((cape) => cape.state.toLowerCase() === "active") ?? null,
-);
-const usingMicrosoftAccount = computed(
-  () => accountMode.value === "microsoft" && microsoftAccount.value !== null,
-);
-const currentAccountName = computed(() =>
-  usingMicrosoftAccount.value
-    ? microsoftAccount.value?.minecraftName ?? "Microsoft"
-    : offlineProfile.value?.username ?? "未登录",
-);
-const currentAccountStatus = computed(() =>
-  usingMicrosoftAccount.value
-    ? activeMinecraftCape.value
-      ? `Microsoft 正版 · ${activeMinecraftCape.value.alias || "已启用披风"}`
-      : "Microsoft 正版 · 官方皮肤"
-    : offlineProfile.value
-      ? "离线档案"
-      : "需要登录",
-);
-let unlistenInstallProgress: UnlistenFn | null = null;
-let unlistenGameExited: UnlistenFn | null = null;
-let gameStatePoll: number | null = null;
-
 const railItems: Array<{ page: Page; icon: FlatIconName; label: string }> = [
   { page: "home", icon: "home", label: "首页" },
   { page: "instances", icon: "instances", label: "实例" },
@@ -596,10 +569,12 @@ function setPage(page: Page) {
 function selectInstance(instance: LauncherInstance, navigateToDetails = currentPage.value !== "home") {
   showDeletedInstances.value = false;
   selectedInstanceId.value = instance.id;
-  launcherSettings.value.selectedInstanceId = instance.id;
+  if (launcherSettings.value.rememberLastInstance) {
+    launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: instance.id };
+  }
   if (navigateToDetails) currentPage.value = "instances";
-  void invoke("select_instance", { instanceId: instance.id }).catch(() => {
-    settingsBackendAvailable.value = false;
+  void invoke("select_instance", { instanceId: instance.id }).catch(error => {
+    settingsSaveError.value = typeof error === "string" ? error : "无法保存当前实例选择";
   });
 }
 
@@ -652,87 +627,6 @@ function beginAddInstance() {
   versionSearch.value = "";
 }
 
-function openOfflineEditor() {
-  accountMode.value = "offline";
-  offlineUsername.value = offlineProfile.value?.username ?? "";
-  offlineProfileError.value = "";
-  offlineEditorOpen.value = true;
-}
-
-async function connectMicrosoft() {
-  if (microsoftLoginState.value !== "idle") return;
-  microsoftLoginState.value = "waiting";
-  microsoftLoginError.value = "";
-  try {
-    microsoftAccount.value = await invoke<MicrosoftAccount>("login_microsoft");
-    accountMode.value = "microsoft";
-  } catch (error) {
-    microsoftLoginError.value = typeof error === "string" ? error : "Microsoft 登录失败";
-  } finally {
-    microsoftLoginState.value = "idle";
-  }
-}
-
-async function logoutMicrosoft() {
-  if (!microsoftAccount.value || !window.confirm("退出 Microsoft 正版账号并删除本机保存的登录凭据？")) return;
-  microsoftLoginState.value = "signing-out";
-  microsoftLoginError.value = "";
-  try {
-    await invoke("logout_microsoft");
-    microsoftAccount.value = null;
-    accountMode.value = "offline";
-  } catch (error) {
-    microsoftLoginError.value = typeof error === "string" ? error : "无法退出 Microsoft 账号";
-  } finally {
-    microsoftLoginState.value = "idle";
-  }
-}
-
-function useOfflineAccount() {
-  accountMode.value = "offline";
-  if (!offlineProfile.value) openOfflineEditor();
-}
-
-function useMicrosoftAccount() {
-  if (microsoftAccount.value) {
-    accountMode.value = "microsoft";
-  } else {
-    void connectMicrosoft();
-  }
-}
-
-function skinLayerStyle(layer: "face" | "hat") {
-  const url = activeMinecraftSkin.value?.url;
-  if (!url) return {};
-  return {
-    backgroundImage: `url("${url.replace(/"/g, "%22")}")`,
-    backgroundSize: "800% 800%",
-    backgroundPosition: layer === "face" ? "14.2857% 14.2857%" : "71.4286% 14.2857%",
-  };
-}
-
-function closeOfflineEditor() {
-  if (offlineProfileState.value === "saving") return;
-  offlineEditorOpen.value = false;
-  offlineProfileError.value = "";
-}
-
-async function saveOfflineProfile() {
-  offlineProfileState.value = "saving";
-  offlineProfileError.value = "";
-  try {
-    offlineProfile.value = await invoke<OfflineProfile>("save_offline_profile", {
-      username: offlineUsername.value,
-    });
-    offlineEditorOpen.value = false;
-  } catch (error) {
-    offlineProfileError.value =
-      typeof error === "string" ? error : "保存离线档案失败";
-  } finally {
-    offlineProfileState.value = "idle";
-  }
-}
-
 async function startSelectedGame() {
   const instance = selectedInstance.value;
   if (!instance || instance.installation.state !== "ready") return;
@@ -750,6 +644,15 @@ async function startSelectedGame() {
   launchError.value = "";
   lastExitCode.value = null;
   try {
+    // Optional warnings never replace the definitive launch validation or failure handling.
+    const warnings = await invoke<string[]>("launch_preflight", { instanceId: instance.id }).catch(() => []);
+    if (disposed) return;
+    if (launcherSettings.value.compatibilityWarnings && warnings.length
+      && !window.confirm(`${warnings.join("\n")}\n仍要启动游戏？`)) {
+      launchState.value = "idle";
+      launchedInstanceId.value = null;
+      return;
+    }
     const result = await invoke<LaunchResult>("launch_game", {
       request: {
         instanceId: instance.id,
@@ -872,35 +775,15 @@ function selectContextSection(section: string) {
 }
 
 async function updateLauncherSettings(settings: LauncherSettings) {
-  settingsSaveState.value = "saving";
-  settingsSaveError.value = "";
-  try {
-    const updated = await invoke<LauncherSettings>("update_settings", { settings });
-    launcherSettings.value = updated;
-    theme.value = updated.theme;
-    selectedInstanceId.value = updated.selectedInstanceId;
-  } catch (error) {
-    settingsSaveError.value =
-      typeof error === "string" ? error : "保存全局设置失败";
-  } finally {
-    settingsSaveState.value = "idle";
+  const scanWasEnabled = launcherSettings.value.autoDetectJava;
+  if (await launcherStore.save(settings)) {
+    theme.value = launcherSettings.value.theme;
+    if (!scanWasEnabled && launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
   }
 }
 
 async function updateDownloadSettings(settings: DownloadSettings) {
-  downloadSaveState.value = "saving";
-  downloadSaveError.value = "";
-  try {
-    downloadSettings.value = await invoke<DownloadSettings>(
-      "update_download_settings",
-      { settings },
-    );
-  } catch (error) {
-    downloadSaveError.value =
-      typeof error === "string" ? error : "保存下载策略失败";
-  } finally {
-    downloadSaveState.value = "idle";
-  }
+  await downloadStore.save(settings);
 }
 
 async function loadLogs() {
@@ -1135,7 +1018,7 @@ async function installSelectedVersion(request: {
       left.name.localeCompare(right.name, "zh-CN"),
     );
     selectedInstanceId.value = created.id;
-    launcherSettings.value.selectedInstanceId = created.id;
+    launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
     const showCreatedInstance = installPanelOpen.value;
     installPanelOpen.value = false;
     if (showCreatedInstance) currentPage.value = "instances";
@@ -1170,7 +1053,7 @@ async function installModpack(request: {
     const created = await invoke<LauncherInstance>("install_modpack", { request });
     instances.value = [...instances.value, created].sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
     selectedInstanceId.value = created.id;
-    launcherSettings.value.selectedInstanceId = created.id;
+    launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
     modpackPanelOpen.value = false;
     currentPage.value = "instances";
     currentTab.value = "content";
@@ -1268,7 +1151,7 @@ async function deleteSelectedInstance() {
     });
     instances.value = instances.value.filter((candidate) => candidate.id !== instance.id);
     launcherSettings.value = settings;
-    selectedInstanceId.value = settings.selectedInstanceId;
+    selectedInstanceId.value = settings.rememberLastInstance ? settings.selectedInstanceId : instances.value[0]?.id ?? null;
     deletedInstances.value = [...deletedInstances.value, instance].sort((left, right) =>
       left.name.localeCompare(right.name, "zh-CN"),
     );
@@ -1339,22 +1222,10 @@ function handleGlobalKeydown(event: KeyboardEvent) {
 }
 
 function toggleTheme() {
-  const nextTheme = theme.value === "dark" ? "light" : "dark";
-  theme.value = nextTheme;
-  launcherSettings.value = {
+  void updateLauncherSettings({
     ...launcherSettings.value,
-    theme: nextTheme,
-  };
-
-  if (settingsBackendAvailable.value) {
-    void invoke<LauncherSettings>("set_theme", { theme: nextTheme })
-      .then((settings) => {
-        launcherSettings.value = settings;
-      })
-      .catch(() => {
-        settingsBackendAvailable.value = false;
-      });
-  }
+    theme: theme.value === "dark" ? "light" : "dark",
+  });
 }
 
 async function runWindowAction(action: "minimize" | "maximize" | "close") {
@@ -1362,13 +1233,7 @@ async function runWindowAction(action: "minimize" | "maximize" | "close") {
     const appWindow = getCurrentWindow();
     if (action === "minimize") await appWindow.minimize();
     if (action === "maximize") await appWindow.toggleMaximize();
-    if (action === "close") {
-      if (launcherSettings.value.closeBehavior === "minimize") {
-        await appWindow.minimize();
-      } else {
-        await appWindow.close();
-      }
-    }
+    if (action === "close") await appWindow.close();
   } catch {
     // Browser preview has no native Tauri window.
   }
@@ -1432,17 +1297,20 @@ async function browseJavaRuntime() {
 }
 
 async function installManagedJava(majorVersion: number) {
+  if (!launcherSettings.value.manageRuntimes || javaDownloadState.value !== "idle") {
+    javaError.value = "请先在全局设置中启用管理独立运行环境";
+    return;
+  }
   javaDownloadState.value = "downloading";
   javaError.value = "";
   try {
     const runtime = await invoke<JavaRuntime>("install_managed_java", {
       majorVersion,
     });
-    await loadJavaRuntimes();
+    javaRuntimes.value = [runtime, ...javaRuntimes.value.filter(candidate => candidate.path !== runtime.path)];
     await updateLauncherSettings({
       ...launcherSettings.value,
       preferredJavaPath: runtime.path,
-      manageRuntimes: true,
     });
     if (requiredJavaMajor.value === majorVersion) launchError.value = "";
   } catch (error) {
@@ -1475,11 +1343,33 @@ async function loadAppBootstrap() {
     appPaths.value = bootstrap.paths;
     storagePaths.value = bootstrap.storagePaths;
     theme.value = bootstrap.settings.theme;
-    selectedInstanceId.value = bootstrap.settings.selectedInstanceId;
-    currentPage.value = bootstrap.settings.defaultPage;
+    selectedInstanceId.value = bootstrap.settings.rememberLastInstance ? bootstrap.settings.selectedInstanceId : null;
+    setPage(["home", "instances", "downloads"].includes(bootstrap.settings.defaultPage) ? bootstrap.settings.defaultPage : "home");
     settingsBackendAvailable.value = true;
   } catch {
     settingsBackendAvailable.value = false;
+  }
+}
+
+async function checkLauncherUpdates() {
+  if (!settingsBackendAvailable.value || !launcherSettings.value.checkUpdates) return;
+  try {
+    const update = await invoke<{ version: string; releaseUrl: string } | null>("check_launcher_updates");
+    if (disposed || !launcherSettings.value.checkUpdates || !update) return;
+    availableUpdate.value = update;
+    await nextTick();
+    if (disposed || !launcherSettings.value.checkUpdates) return;
+    await invoke("acknowledge_launcher_update", { version: update.version });
+  } catch {
+    updateCheckError.value = "自动更新检查未完成，下次启动时重试";
+  }
+}
+
+async function openUpdateRelease() {
+  try {
+    await openUrl("https://github.com/Nalongur/NaCL/releases/latest");
+  } catch {
+    updateCheckError.value = "无法打开发布页，请稍后重试";
   }
 }
 
@@ -1518,70 +1408,66 @@ async function syncInstallStatus() {
   }
 }
 
-async function loadOfflineProfile() {
-  try {
-    offlineProfile.value = await invoke<OfflineProfile | null>("get_offline_profile");
-  } catch {
-    offlineProfile.value = null;
-  }
-}
-
-async function loadMicrosoftAccount() {
-  try {
-    microsoftAccount.value = await invoke<MicrosoftAccount | null>("get_microsoft_account");
-    accountMode.value = microsoftAccount.value ? "microsoft" : "offline";
-  } catch (error) {
-    microsoftAccount.value = null;
-    accountMode.value = "offline";
-    microsoftLoginError.value = typeof error === "string" ? error : "无法读取 Microsoft 账号";
-  }
-}
+const launcherEvents = createLauncherEvents({
+  listen,
+  setInterval: (handler, milliseconds) => window.setInterval(handler, milliseconds),
+  clearInterval: id => window.clearInterval(id),
+}, {
+  installProgress: progress => { installProgress.value = progress; },
+  gameExited: result => {
+    if (result.instanceId !== launchedInstanceId.value) return;
+    launchState.value = "idle";
+    launchedInstanceId.value = null;
+    lastExitCode.value = result.exitCode;
+    if (result.exitCode !== 0) {
+      logSection.value = "game";
+      launchError.value = result.exitCode === null
+        ? "游戏进程已结束，未返回退出码"
+        : `游戏异常退出（代码 ${result.exitCode}），请查看游戏日志`;
+    }
+    void loadLogs();
+  },
+  reconcile: reconcileGameState,
+  error: () => { launchError.value = "任务状态监听不可用，请重新打开启动器"; },
+});
+let disposed = false;
 
 onMounted(async () => {
   try {
     window.addEventListener("keydown", handleGlobalKeydown);
-    unlistenInstallProgress = await listen<InstallProgress>(
-      "install-progress",
-      (event) => {
-        installProgress.value = event.payload;
-      },
-    ).catch(() => null);
-    unlistenGameExited = await listen<GameExited>("game-exited", (event) => {
-      if (event.payload.instanceId !== launchedInstanceId.value) return;
-      launchState.value = "idle";
-      launchedInstanceId.value = null;
-      lastExitCode.value = event.payload.exitCode;
-      if (event.payload.exitCode !== 0) {
-        logSection.value = "game";
-        launchError.value =
-          event.payload.exitCode === null
-            ? "游戏进程已结束，未返回退出码"
-            : `游戏异常退出（代码 ${event.payload.exitCode}），请查看游戏日志`;
-      }
-      void loadLogs();
-    }).catch(() => null);
+    await launcherEvents.start();
+    if (disposed) return;
     await loadAppBootstrap();
+    if (disposed) return;
     await syncInstallStatus();
+    if (disposed) return;
     await loadInstances();
+    if (disposed) return;
     await loadDeletedInstances();
+    if (disposed) return;
     await loadOfflineProfile();
+    if (disposed) return;
     await loadMicrosoftAccount();
   } finally {
     await nextTick();
-    window.requestAnimationFrame(() => {
-      window.dispatchEvent(new Event("nacl-app-ready"));
+    if (!disposed) window.requestAnimationFrame(() => {
+      if (!disposed) window.dispatchEvent(new Event("nacl-app-ready"));
     });
   }
-  void loadJavaRuntimes();
+  if (disposed) return;
+  void checkLauncherUpdates();
+  if (launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
+  else javaDetectionState.value = "ready";
   void loadMemoryReport();
-  gameStatePoll = window.setInterval(() => void reconcileGameState(), 1500);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
-  unlistenInstallProgress?.();
-  unlistenGameExited?.();
-  if (gameStatePoll !== null) window.clearInterval(gameStatePoll);
+  disposed = true;
+  accounts.dispose();
+  launcherStore.dispose();
+  downloadStore.dispose();
+  launcherEvents.stop();
 });
 
 watch(theme, (nextTheme) => {
@@ -1768,6 +1654,13 @@ watch(
         </div>
       </header>
 
+      <div v-if="availableUpdate && launcherSettings.checkUpdates" class="update-notice" role="status">
+        <span>NaCL {{ availableUpdate.version }} 正式版可用</span>
+        <button class="text-action" @click="openUpdateRelease">查看发布页</button>
+        <button class="text-action" aria-label="关闭更新提示" @click="availableUpdate = null">关闭</button>
+      </div>
+      <div v-if="settingsSaveError && currentPage !== 'settings'" class="inline-error" role="alert">{{ settingsSaveError }}</div>
+      <div v-if="updateCheckError && currentPage === 'settings' && settingsSection === 'general'" class="muted-note">{{ updateCheckError }}</div>
       <Transition name="page" mode="out-in">
       <section v-if="currentPage === 'home'" key="home" class="content home-page">
         <div class="content-head">

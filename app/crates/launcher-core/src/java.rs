@@ -1,4 +1,7 @@
-use crate::data::{load_or_create_download_settings, AppPaths, DataError};
+use crate::data::{
+    load_or_create_download_settings, load_or_create_settings, AppPaths, DataError,
+    LauncherSettings,
+};
 use crate::downloader::{self, DownloadControl, DownloadOptions, DownloadRequest, TransferUpdate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +42,7 @@ pub enum JavaError {
         source: reqwest::Error,
     },
     InvalidExecutable(PathBuf),
+    RuntimeManagementDisabled,
     UnsupportedMajor(u16),
     RuntimeUnavailable(u16),
     ChecksumMismatch,
@@ -61,6 +65,7 @@ impl fmt::Display for JavaError {
             Self::InvalidExecutable(path) => {
                 write!(formatter, "{} 不是可用的 Java 运行环境", path.display())
             }
+            Self::RuntimeManagementDisabled => write!(formatter, "独立运行环境管理已关闭"),
             Self::UnsupportedMajor(major) => write!(
                 formatter,
                 "暂不支持由 NaCL 管理 Java {major}，当前支持 Java 8–25"
@@ -147,6 +152,31 @@ pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
     collect_runtimes(candidates)
 }
 
+/// Automatic discovery respects the settings; explicit manual detection remains unrestricted.
+pub fn runtimes_for_automatic_use(
+    paths: &AppPaths,
+    settings: &LauncherSettings,
+) -> Result<Vec<JavaRuntime>, JavaError> {
+    let mut runtimes = Vec::new();
+    if let Some(preferred) = &settings.preferred_java_path {
+        runtimes.push(inspect_java_runtime(preferred)?);
+    }
+    let discovered = if settings.auto_detect_java {
+        detect_java_runtimes()
+    } else {
+        collect_runtimes(scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true))
+    };
+    for runtime in discovered {
+        if !runtimes
+            .iter()
+            .any(|existing| existing.path.eq_ignore_ascii_case(&runtime.path))
+        {
+            runtimes.push(runtime);
+        }
+    }
+    Ok(runtimes)
+}
+
 pub fn inspect_java_runtime(path: &Path) -> Result<JavaRuntime, JavaError> {
     inspect_candidate(JavaCandidate {
         executable: path.to_path_buf(),
@@ -173,15 +203,19 @@ where
         return Err(JavaError::UnsupportedMajor(major));
     }
 
-    if let Some(runtime) = detect_java_runtimes()
+    let paths = AppPaths::resolve()?;
+    paths.initialize()?;
+    if !load_or_create_settings(&paths)?.manage_runtimes {
+        return Err(JavaError::RuntimeManagementDisabled);
+    }
+
+    if let Some(runtime) = collect_runtimes(scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true))
         .into_iter()
         .find(|runtime| runtime.managed && runtime.major_version == Some(major))
     {
         return Ok(runtime);
     }
 
-    let paths = AppPaths::resolve()?;
-    paths.initialize()?;
     let download_settings = load_or_create_download_settings(&paths)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
@@ -647,6 +681,23 @@ mod tests {
         display_path, java_home_from_executable, java_major_version, property_value, release_value,
     };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn automatic_selection_reports_invalid_preferred_path() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        let settings = crate::data::LauncherSettings {
+            auto_detect_java: false,
+            preferred_java_path: Some(root.path().join("missing-java.exe")),
+            ..Default::default()
+        };
+        let error = super::runtimes_for_automatic_use(&paths, &settings).unwrap_err();
+        assert!(matches!(error, super::JavaError::InvalidExecutable(_)));
+    }
 
     #[test]
     fn parses_release_metadata() {
