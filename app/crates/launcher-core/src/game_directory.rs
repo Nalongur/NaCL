@@ -710,4 +710,3 @@ mod tests {
             .all(|issue| issue.contains("游戏目录")));
     }
 }
-

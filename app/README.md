@@ -29,37 +29,33 @@ app/
 
 ## Windows 用户数据
 
-需要随用户设置保留、适合备份的数据位于 `%APPDATA%\NaCL`：
+开发版默认使用可执行文件所在目录（下称 `<installation>`）存放游戏根目录与缓存：
 
 ```text
-NaCL/
-├─ config/
-│  ├─ settings.json
-│  ├─ download-settings.json
-│  └─ offline-profile.json
-└─ instances/
-   ├─ <instance-id>/instance.json
-   └─ .minecraft/
-      ├─ assets/
-      ├─ libraries/
-      └─ versions/<version-name>/
+<installation>/
+├─ .minecraft/
+│  ├─ .nacl/instances/<instance-id>/instance.json
+│  ├─ assets/
+│  ├─ libraries/
+│  └─ versions/<version-name>/
+└─ cache/                 # manifests、versions 和 downloads
 ```
 
-可重新下载或自动生成的数据位于 `%LOCALAPPDATA%\NaCL`：
+设置、身份信息仍位于 `%APPDATA%\NaCL\config`；托管运行时与日志位于
+`%LOCALAPPDATA%\NaCL`：
 
 ```text
 NaCL/
-├─ cache/
-│  ├─ manifests/
-│  ├─ versions/
-│  └─ downloads/
 ├─ runtimes/
 └─ logs/
 ```
 
 离线档案包含用户名和据此生成的稳定 UUID，不包含密码或 Microsoft 令牌。
 Microsoft 登录通过系统浏览器完成；刷新令牌使用 Windows 用户级 DPAPI 加密，
-账号令牌不写入 `settings.json`。数据目录可在设置中更改；更改路径不会自动迁移旧数据。
+账号令牌不写入 `settings.json`。可以登记和切换多个游戏根目录；选择已有 `.minecraft`
+时直接使用所选目录，不再追加一层 `.minecraft`。旧目录登记和自定义缓存保留，更改路径不会自动迁移旧数据。
+发现已有版本为只读操作；添加时选择游戏根目录或版本目录。外部版本删除和恢复只处理 NaCL 记录，
+复制、自动修复及共享根目录导出受限。新实例默认简体中文，已有语言不被覆盖；旧版游戏与真实运行仍待验收。
 具体数据与联网说明见[隐私说明](../PRIVACY.md)。
 
 ## 开发与验证

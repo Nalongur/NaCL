@@ -566,7 +566,7 @@ impl InstanceConfig {
         Ok(path)
     }
 
-    pub(crate) fn game_path(&self, paths: &AppPaths) -> InstanceResult<PathBuf> {
+    pub fn game_path(&self, paths: &AppPaths) -> InstanceResult<PathBuf> {
         let version = self.version_path(paths)?;
         if self.source == InstanceSource::External && self.game_directory_mode == GameDirectoryChoice::Root {
             Ok(paths.minecraft_root.clone())

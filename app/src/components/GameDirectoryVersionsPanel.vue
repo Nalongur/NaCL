@@ -4,7 +4,7 @@ import type { DiscoveredGameVersion, GameDirectoryDiscovery } from '../types';
 defineProps<{
   versions: DiscoveredGameVersion[];
   issues: GameDirectoryDiscovery['issues'];
-  choices: Record<string, 'root' | 'version'>;
+  choices: Record<string, 'root' | 'version' | ''>;
   loading: boolean;
   busy: boolean;
   error: string;
@@ -16,8 +16,7 @@ const emit = defineEmits<{
 }>();
 
 function canAdd(version: DiscoveredGameVersion) {
-  return version.loader !== 'unknown' && !!version.gameVersion
-    && (version.loader === 'vanilla' || !!version.loaderVersion);
+  return version.loader !== 'unknown' && !!version.gameVersion;
 }
 </script>
 
@@ -38,12 +37,13 @@ function canAdd(version: DiscoveredGameVersion) {
         <small v-if="!version.recommendedGameDirectory">隔离方式未确定。存档位于 .minecraft 时使用共享目录，位于版本文件夹时使用独立目录。</small>
         <small v-for="issue in version.issues" :key="issue">{{ issue }}</small>
       </div>
-      <select :value="choices[version.versionDirectory] ?? 'root'" :aria-label="`${version.versionDirectory} 的游戏目录`" :disabled="busy"
+      <select :value="choices[version.versionDirectory] ?? ''" :aria-label="`${version.versionDirectory} 的游戏目录`" :disabled="busy"
         @change="emit('choose', version.versionDirectory, ($event.target as HTMLSelectElement).value as 'root' | 'version')">
+        <option value="" disabled>请选择游戏目录</option>
         <option value="root">共享游戏目录</option>
         <option value="version">独立版本目录</option>
       </select>
-      <button class="setting-action" :disabled="busy || !canAdd(version)" @click="emit('add', version)">添加</button>
+      <button class="setting-action" :disabled="busy || !canAdd(version) || !choices[version.versionDirectory]" @click="emit('add', version)">添加</button>
     </div>
     <details v-if="issues.length" class="discovery-issues">
       <summary>{{ issues.length }} 个条目无法识别</summary>

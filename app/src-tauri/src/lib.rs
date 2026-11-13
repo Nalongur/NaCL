@@ -388,8 +388,9 @@ fn update_storage_paths(
     games: tauri::State<'_, GameTaskState>,
     settings: launcher_core::data::StoragePathSettings,
 ) -> Result<launcher_core::data::StoragePathConfiguration, String> {
-    let content_tasks = content.0.lock().map_err(|_| "内容任务状态不可用".to_string())?;
+    // Match layout changes: games is always acquired before content.
     let game_tasks = games.0.lock().map_err(|_| "游戏任务状态不可用".to_string())?;
+    let content_tasks = content.0.lock().map_err(|_| "内容任务状态不可用".to_string())?;
     if !content_tasks.is_empty() || !game_tasks.is_empty() {
         return Err("请先结束游戏和内容任务，再切换目录".into());
     }
@@ -983,7 +984,7 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "windows")]
 fn configure_edit_menu(webview: &tauri::webview::PlatformWebview) -> windows_core::Result<()> {
@@ -1026,10 +1027,15 @@ struct InstallTaskState(Arc<AtomicU8>);
 struct InstallTaskReset(Arc<AtomicU8>);
 
 #[derive(Default)]
-struct ContentTaskState(Arc<Mutex<HashSet<String>>>);
+struct ContentTaskState(Arc<Mutex<HashMap<String, ContentTask>>>);
+
+struct ContentTask {
+    root: std::path::PathBuf,
+    _lock: std::fs::File,
+}
 
 struct ContentTaskReset {
-    tasks: Arc<Mutex<HashSet<String>>>,
+    tasks: Arc<Mutex<HashMap<String, ContentTask>>>,
     instance_id: String,
 }
 
@@ -1042,18 +1048,73 @@ impl Drop for ContentTaskReset {
 fn acquire_content_task(
     state: &ContentTaskState,
     instance_id: &str,
-) -> Result<Arc<Mutex<HashSet<String>>>, String> {
+) -> Result<Arc<Mutex<HashMap<String, ContentTask>>>, String> {
     let tasks = Arc::clone(&state.0);
     {
         let mut active = tasks.lock().map_err(|_| "内容任务状态不可用".to_string())?;
-        if !active.insert(instance_id.to_string()) {
-            return Err("该实例已有内容任务正在运行".to_string());
-        }
+        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
+        let instance = launcher_core::instance::list_instances_in(&paths)
+            .map_err(|error| error.to_string())?.into_iter()
+            .find(|instance| instance.id == instance_id).ok_or("找不到实例")?;
+        let root = instance.game_path(&paths).map_err(|error| error.to_string())?;
+        reserve_content_task_locked(&mut active, instance_id, &root)?;
     }
     Ok(tasks)
 }
 
-fn release_content_task(tasks: &Arc<Mutex<HashSet<String>>>, instance_id: &str) {
+#[cfg(test)]
+fn reserve_content_task(state: &ContentTaskState, instance_id: &str, root: &std::path::Path) -> Result<Arc<Mutex<HashMap<String, ContentTask>>>, String> {
+    let tasks = Arc::clone(&state.0);
+    {
+        let mut active = tasks.lock().map_err(|_| "内容任务状态不可用".to_string())?;
+        reserve_content_task_locked(&mut active, instance_id, root)?;
+    }
+    Ok(tasks)
+}
+
+fn is_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    { metadata.file_type().is_symlink() }
+}
+
+fn reserve_content_task_locked(active: &mut HashMap<String, ContentTask>, instance_id: &str, root: &std::path::Path) -> Result<(), String> {
+    let root = root.canonicalize().map_err(|error| format!("无法读取游戏目录：{error}"))?;
+    if active.contains_key(instance_id) || active.values().any(|task| task.root == root) {
+        return Err("该游戏目录已有内容任务正在运行".into());
+    }
+    let directory = root.join(".nacl");
+    match std::fs::create_dir(&directory) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+        Err(error) => return Err(format!("无法创建内容任务目录：{error}")),
+    }
+    let metadata = std::fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
+    if !metadata.is_dir() || is_reparse(&metadata) { return Err("内容任务目录不是普通目录".into()); }
+    let lock_path = directory.join(".content-task.lock");
+    if let Ok(metadata) = std::fs::symlink_metadata(&lock_path) {
+        if !metadata.is_file() || is_reparse(&metadata) { return Err("内容任务锁不是普通文件".into()); }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000).share_mode(0x0000_0001 | 0x0000_0002);
+    }
+    let lock = options.open(&lock_path).map_err(|error| format!("无法打开内容任务锁：{error}"))?;
+    let metadata = lock.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || is_reparse(&metadata) { return Err("内容任务锁不是普通文件".into()); }
+    lock.try_lock().map_err(|error| format!("游戏目录正在被其他内容任务使用：{error}"))?;
+    active.insert(instance_id.to_string(), ContentTask { root, _lock: lock });
+    Ok(())
+}
+
+fn release_content_task(tasks: &Arc<Mutex<HashMap<String, ContentTask>>>, instance_id: &str) {
     if let Ok(mut active) = tasks.lock() {
         active.remove(instance_id);
     }
@@ -1093,6 +1154,26 @@ mod tests {
     use super::InstallTaskReset;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn content_tasks_lock_game_directory_across_instances_and_states() {
+        let path = std::env::temp_dir().join(format!("nacl-content-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let first = path.join("first");
+        let second = path.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let state = super::ContentTaskState::default();
+        let other_process = super::ContentTaskState::default();
+        let tasks = super::reserve_content_task(&state, "one", &first).unwrap();
+        assert!(super::reserve_content_task(&state, "two", &first).is_err());
+        assert!(super::reserve_content_task(&other_process, "three", &first).is_err());
+        let different = super::reserve_content_task(&state, "two", &second).unwrap();
+        super::release_content_task(&different, "two");
+        super::release_content_task(&tasks, "one");
+        let acquired = super::reserve_content_task(&other_process, "three", &first).unwrap();
+        super::release_content_task(&acquired, "three");
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn install_state_resets_after_normal_exit() {

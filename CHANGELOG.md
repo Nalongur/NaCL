@@ -6,6 +6,11 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 开发版默认游戏根目录和缓存改为可执行文件同目录的 `.minecraft` 与 `cache`，支持登记和切换多个游戏根目录，保留旧目录记录与自定义缓存，不自动迁移数据。
+- 增加只读发现和添加已有 PCL 版本；外部记录的删除与恢复不移动游戏文件，复制、自动修复及共享根目录导出受限。
+- 新实例默认语言为简体中文，可选择其他语言；已有语言保留，旧版游戏和实际启动仍待验收。
+- Development builds default to `.minecraft` and `cache` beside the executable, support multiple registered game roots, and retain legacy paths without moving data. Existing PCL versions can be discovered and registered with explicit game-directory choice; external-instance operations are restricted to protect game files.
+- New instances default to Simplified Chinese, with a selectable language and preservation of existing choices. Older game versions and real launches remain to be verified.
 - 接通正式版本更新提示、系统通知、失败后的本地诊断和启动器日志维护；遵循对应的设置开关。
 - 修复自动 Java 检测门控、首选路径反馈、窗口尺寸与 Windows 最大化处理；下载重试、连接超时与并发限速采用实际下载策略。
 - 拆分账号、设置保存与事件生命周期逻辑；设置保存失败保留原生效值并反馈错误。

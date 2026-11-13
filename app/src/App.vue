@@ -148,7 +148,7 @@ const storageController = createStorageController(
   settings => invoke<StoragePathConfiguration>("update_storage_paths", { settings }),
   {
     canChange: () => settingsBackendAvailable.value && installState.value === "idle"
-      && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value,
+      && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,
     changed: async () => {
       selectedInstanceId.value = null;
       instanceEditorOpen.value = false;
@@ -171,7 +171,7 @@ const gameDirectoryDiscovery = ref<GameDirectoryDiscovery | null>(null);
 const discoveryState = ref<"idle" | "loading" | "ready" | "error">("idle");
 const discoveryError = ref("");
 const importingVersion = ref<string | null>(null);
-const gameDirectoryChoices = ref<Record<string, "root" | "version">>({});
+const gameDirectoryChoices = ref<Record<string, "root" | "version" | "">>({});
 let discoveryGeneration = 0;
 const discoveredVersions = computed(() => (gameDirectoryDiscovery.value?.versions ?? [])
   .filter(version => !instances.value.some(instance => instance.versionDirectory?.toLowerCase() === version.versionDirectory.toLowerCase())));
@@ -972,7 +972,7 @@ async function loadGameDirectoryVersions() {
     if (disposed || generation !== discoveryGeneration) return;
     gameDirectoryDiscovery.value = report;
     gameDirectoryChoices.value = Object.fromEntries(report.versions.map(version =>
-      [version.versionDirectory, version.recommendedGameDirectory ?? "root"]));
+      [version.versionDirectory, version.recommendedGameDirectory ?? ""]));
     discoveryState.value = "ready";
   } catch (error) {
     if (disposed || generation !== discoveryGeneration) return;
@@ -983,15 +983,18 @@ async function loadGameDirectoryVersions() {
 
 async function addDiscoveredVersion(version: DiscoveredGameVersion) {
   if (importingVersion.value || storageBusy.value) return;
+  const choice = gameDirectoryChoices.value[version.versionDirectory];
+  if (!choice) { discoveryError.value = "请先选择该版本的游戏目录"; return; }
+  const generation = discoveryGeneration;
   importingVersion.value = version.versionDirectory;
   discoveryError.value = "";
   try {
     const instance = await invoke<LauncherInstance>("import_game_version", {
       gameRoot: appPaths.value?.minecraftRoot,
       versionDirectory: version.versionDirectory,
-      gameDirectoryChoice: gameDirectoryChoices.value[version.versionDirectory] ?? "root",
+      gameDirectoryChoice: choice,
     });
-    if (disposed) return;
+    if (disposed || generation !== discoveryGeneration) return;
     instances.value = [...instances.value.filter(item => item.id !== instance.id), instance]
       .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
     selectInstance(instance, false);
@@ -1618,7 +1621,7 @@ watch(
         <div class="context-label">{{ pageContext.label }}</div>
         <select v-if="(currentPage === 'home' || currentPage === 'instances') && storagePaths.gameDirectories.length > 1"
           class="game-root-picker" aria-label="当前游戏目录" :title="appPaths?.minecraftRoot" :value="storagePaths.activeGameDirectory"
-          :disabled="storageBusy || launchState !== 'idle' || installState !== 'idle'"
+          :disabled="storageBusy || importingVersion !== null || launchState !== 'idle' || installState !== 'idle'"
           @change="storageController.selectGameDirectory(($event.target as HTMLSelectElement).value)">
           <option v-for="directory in storagePaths.gameDirectories" :key="directory.path" :value="directory.path">{{ directory.path }}</option>
         </select>
@@ -2286,7 +2289,7 @@ watch(
         <SettingsSectionPanel
           :settings="launcherSettings"
           :section="settingsSection"
-          :saving="settingsSaveState === 'saving' || maintenanceState === 'working' || storageBusy || !settingsBackendAvailable"
+          :saving="settingsSaveState === 'saving' || maintenanceState === 'working' || storageBusy || importingVersion !== null || !settingsBackendAvailable"
           :error="settingsSaveError || storagePathError || bootstrapError"
           :java-runtimes="javaRuntimes"
           :java-detection-state="javaDetectionState"

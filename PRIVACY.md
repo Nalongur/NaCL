@@ -28,22 +28,24 @@ This notice describes the current and planned data-handling boundaries of Na Cra
 
 ### 2. 本地数据清单
 
+以下默认游戏根目录和缓存路径描述当前开发版；旧发布版及已有自定义路径可能不同。`<installation>` 表示可执行文件所在目录。
+
 | 数据类别 | 具体内容 | 用途 | 默认位置 | 保留方式 |
 | --- | --- | --- | --- | --- |
 | 启动器设置 | 主题、默认实例、Java 选择、内存和界面相关设置 | 恢复用户偏好 | `%APPDATA%\NaCL\config` | 保留到用户修改或删除 |
 | 更新提示状态 | 最近一次已显示提示的正式版本号 | 避免跨启动重复提示 | `%APPDATA%\NaCL\config\update-notice.json` | 保留到替换或手动删除 |
 | 下载设置 | 并发数、重试次数、超时、限速和校验设置 | 控制下载行为 | `%APPDATA%\NaCL\config` | 保留到用户修改或删除 |
-| 存储路径设置 | 用户选择的实例安装目录和共享缓存目录 | 将实例与可重新下载缓存保存到指定位置 | `%APPDATA%\NaCL\config\storage-paths.json` | 保留到恢复默认或删除 |
+| 存储路径设置 | 已登记游戏根目录、当前选择、旧实例目录记录和共享缓存目录 | 切换游戏目录并保留原有路径 | `%APPDATA%\NaCL\config\storage-paths.json` | 保留到用户修改或删除；切换不移动旧数据 |
 | 离线档案 | 用户输入的游戏用户名和据此生成的稳定 UUID | 本地离线身份与游戏启动 | `%APPDATA%\NaCL\config\offline-profile.json` | 保留到用户修改或删除 |
 | Microsoft 账号档案 | Minecraft UUID、玩家名、官方皮肤与披风的公开资料 URL 和状态 | 显示账号并准备正版启动 | `%APPDATA%\NaCL\config\microsoft-account.json` | 保留到退出账号或手动删除 |
 | Microsoft 刷新令牌 | Microsoft 返回的长期刷新令牌，经 Windows 当前用户级 DPAPI 加密 | 应用重启后恢复登录并获取新的短期令牌 | `%APPDATA%\NaCL\config\microsoft-refresh-token.bin` | 退出账号时删除；也可手动删除 |
-| 实例元数据 | 实例名称、Minecraft 版本、内存、显示和高级参数 | 管理隔离实例 | 默认 `%APPDATA%\NaCL\instances\<instance-id>`，可自定义 | 移入回收区后保留到用户彻底删除 |
-| 实例游戏目录 | 存档、截图、配置及游戏生成的数据 | 提供实例隔离 | 实例目录下的 `.minecraft\versions\<version-name>`；迁移保留旧游戏目录备份，共享实例移入回收区后位于 `.deleted\<instance-id>\.shared-game` | 移入回收区后保留到用户彻底删除 |
+| 实例元数据 | 实例名称、Minecraft 版本、内存、显示和高级参数 | 管理实例及已添加外部版本 | 默认 `<installation>\.minecraft\.nacl\instances\<instance-id>`；已有游戏根目录通常使用其 `.nacl\instances`，旧登记目录保留 | 移入回收区后保留到用户彻底删除 |
+| 实例游戏目录 | 存档、截图、配置及游戏生成的数据 | 提供游戏目录 | 默认 `<installation>\.minecraft\versions\<version-name>`；外部版本按所选游戏根目录或版本目录运行；旧布局和备份保留 | NaCL 受管实例可移入回收区；外部版本删除记录不移动或删除游戏数据 |
 | 模组与内容清单 | 加载器版本、Mod/资源包/光影包文件、来源版本、哈希、启用状态和整合包索引 | 安装、校验、更新和管理模组内容 | 实例目录及其 `.nacl` 子目录 | 保留到用户移除内容或删除实例；移除文件先进入实例回收目录 |
-| 版本与资源缓存 | 版本清单、版本 JSON、客户端、依赖库、资源索引和资源对象 | 安装与校验原版文件 | 版本缓存默认位于 `%LOCALAPPDATA%\NaCL\cache`；共享资源和依赖位于实例目录的 `.minecraft` | 保留到用户清理或删除 |
+| 版本与资源缓存 | 版本清单、版本 JSON、客户端、依赖库、资源索引和资源对象 | 安装与校验原版文件 | 默认 `<installation>\cache`；共享资源和依赖位于当前游戏根目录。旧自定义缓存继续使用 | 保留到用户清理或删除 |
 | 托管 Java | 下载的 Eclipse Temurin JRE 及运行时信息 | 为对应游戏版本提供 Java | `%LOCALAPPDATA%\NaCL\runtimes` | 保留到用户清理或删除 |
-| 临时下载 | 下载中的 `.part` 文件及安装中间文件 | 支持下载重试和原子替换 | `%LOCALAPPDATA%\NaCL\cache\downloads` | 完成后移除；失败文件可由用户清理 |
-| 本地日志 | 启动器运行、下载、安装、游戏标准输出和错误诊断文本 | 用户本地排错 | `%LOCALAPPDATA%\NaCL\logs` | 按用户设置的保留期或手动删除 |
+| 临时下载 | 下载中的 `.part` 文件及安装中间文件 | 支持下载重试和原子替换 | 默认 `<installation>\cache\downloads`，可使用旧自定义缓存 | 完成后移除；失败文件可由用户清理 |
+| 本地日志 | 启动器运行、下载、安装、游戏标准输出和错误诊断文本 | 用户本地排错 | `%LOCALAPPDATA%\NaCL\logs` | 启动器与诊断日志按设置维护；游戏日志可手动删除 |
 | 系统诊断 | 操作系统类型、CPU 架构、物理内存和目录占用等运行环境信息 | Java 选择、内存建议和本地诊断 | 运行时读取；报告默认不上传 | 仅在功能需要时读取 |
 | 手动选择的文件路径 | Java 可执行文件路径、用户主动打开或选择的目录 | 使用指定运行环境或打开本地位置 | 写入对应本地设置时保留 | 保留到用户修改或删除 |
 
@@ -124,9 +126,9 @@ NaCL 将离线用户名、UUID 和空的在线认证字段传给本机 Minecraft
 - 设置、实例和缓存保留在本机，直到用户通过应用功能或文件系统删除
 - 日志可由用户逐个删除，或按设置的保留天数清理
 - 未完成下载和缓存可通过存储清理功能或删除对应目录移除
-- 在应用中删除实例会将整个实例目录移入当前实例目录的 `.deleted` 回收区；可从实例页恢复或彻底删除。回收区不会自动清理，也会占用磁盘空间
-- 卸载应用不一定自动删除 `%APPDATA%\NaCL` 和 `%LOCALAPPDATA%\NaCL`
-- 彻底删除实例会一并删除世界存档、截图、资源包和本地配置，操作前应备份重要内容
+- 删除 NaCL 受管实例会将记录和受管游戏目录移入当前记录目录的 `.deleted` 回收区；彻底删除可移除其中的存档、截图和配置。外部版本的删除、恢复和彻底删除只处理 NaCL 记录，不删除外部游戏文件
+- 卸载应用不会自动清理开发版的 `<installation>\.minecraft`、`<installation>\cache` 或用户选择的游戏目录；`%APPDATA%\NaCL` 和 `%LOCALAPPDATA%\NaCL` 也可能保留
+- 回收区不会自动清理，也会占用磁盘空间；删除受管数据前应备份重要内容
 
 NaCL 维护者不持有这些本地文件，无法代替用户恢复、导出或远程删除设备上的数据。
 
@@ -161,21 +163,23 @@ In the current version:
 
 ### 2. Local data inventory
 
+The default game-root and cache locations below describe the current development build. Older releases and existing custom paths can differ. `<installation>` means the directory containing the executable.
+
 | Data category | Contents | Purpose | Default location | Retention |
 | --- | --- | --- | --- | --- |
 | Launcher settings | Theme, default instance, Java selection, memory, and interface preferences | Restore user preferences | `%APPDATA%\NaCL\config` | Until changed or deleted by the user |
 | Update notice state | The last stable version whose notice was shown | Avoid duplicate notices across launches | `%APPDATA%\NaCL\config\update-notice.json` | Until replaced or manually deleted |
 | Download settings | Concurrency, retries, timeout, bandwidth limit, and verification settings | Control download behavior | `%APPDATA%\NaCL\config` | Until changed or deleted by the user |
-| Storage path settings | User-selected instance installation and shared-cache directories | Store instances and re-downloadable cache in chosen locations | `%APPDATA%\NaCL\config\storage-paths.json` | Until reset or deleted |
+| Storage path settings | Registered game roots, active selection, legacy instance records and cache directory | Switch roots while retaining existing paths | `%APPDATA%\NaCL\config\storage-paths.json` | Until changed or deleted; switching does not move existing data |
 | Offline profile | User-entered game username and the stable UUID derived from it | Local offline identity and game launch | `%APPDATA%\NaCL\config\offline-profile.json` | Until changed or deleted by the user |
 | Microsoft account profile | Minecraft UUID, player name, and public official skin/cape URLs and states | Display the account and prepare authenticated launch | `%APPDATA%\NaCL\config\microsoft-account.json` | Until sign-out or manual deletion |
 | Microsoft refresh token | Long-lived Microsoft refresh token encrypted with Windows current-user DPAPI | Restore sign-in and obtain new short-lived tokens after restart | `%APPDATA%\NaCL\config\microsoft-refresh-token.bin` | Deleted on sign-out; may also be deleted manually |
-| Instance metadata | Instance name, Minecraft version, memory, display, and advanced arguments | Manage isolated instances | `%APPDATA%\NaCL\instances\<instance-id>` by default; customizable | Retained in the recycle area until permanently deleted |
-| Instance game directory | Worlds, screenshots, configuration, and game-generated data | Keep instances isolated | `.minecraft\versions\<version-name>` under the instance directory. Migration retains a backup of the legacy game directory. Shared instances move to `.deleted\<instance-id>\.shared-game` in the recycle area | Retained in the recycle area until permanently deleted |
-| Version and asset cache | Version manifests, version JSON, client, libraries, asset indexes, and asset objects | Install and verify vanilla files | Version cache defaults to `%LOCALAPPDATA%\NaCL\cache`. Shared assets and libraries are under the instance directory’s `.minecraft` | Until cleaned or deleted by the user |
+| Instance metadata | Instance name, Minecraft version, memory, display, and advanced arguments | Manage instances and registered external versions | `<installation>\.minecraft\.nacl\instances\<instance-id>` by default; selected roots usually use their `.nacl\instances`; legacy registrations are retained | Retained in the recycle area until permanently deleted |
+| Instance game directory | Worlds, screenshots, configuration, and game-generated data | Provide the game directory | `<installation>\.minecraft\versions\<version-name>` by default; external versions use the chosen game root or version directory; legacy data and backups remain | Managed instances can be recycled; deleting an external record does not move or delete its game data |
+| Version and asset cache | Version manifests, version JSON, client, libraries, asset indexes, and asset objects | Install and verify vanilla files | `<installation>\cache` by default; shared assets and libraries are under the active game root. Existing custom cache paths remain in use | Until cleaned or deleted by the user |
 | Managed Java | Downloaded Eclipse Temurin JREs and runtime information | Provide Java for compatible game versions | `%LOCALAPPDATA%\NaCL\runtimes` | Until cleaned or deleted by the user |
-| Temporary downloads | In-progress `.part` files and installation intermediates | Support retries and atomic replacement | `%LOCALAPPDATA%\NaCL\cache\downloads` | Removed on success; failed files may be cleaned by the user |
-| Local logs | Launcher, download, installation, game process output, and diagnostic text | Local troubleshooting | `%LOCALAPPDATA%\NaCL\logs` | According to the user-selected retention period or manual deletion |
+| Temporary downloads | In-progress `.part` files and installation intermediates | Support retries and atomic replacement | `<installation>\cache\downloads` by default, or an existing custom cache | Removed on success; failed files may be cleaned by the user |
+| Local logs | Launcher, download, installation, game process output, and diagnostic text | Local troubleshooting | `%LOCALAPPDATA%\NaCL\logs` | Launcher and diagnostic logs follow retention settings; game logs can be deleted manually |
 | System diagnostics | Operating-system type, CPU architecture, physical memory, and directory usage | Java selection, memory recommendations, and local diagnostics | Read at runtime; reports are not uploaded by default | Read only when required by a feature |
 | User-selected paths | Java executable and directories explicitly opened or selected by the user | Use a selected runtime or open local storage | Retained when written to the relevant local setting | Until changed or deleted by the user |
 
@@ -253,11 +257,11 @@ The maintainers process only support material the user chooses to submit. Public
 ### 7. Retention, deletion, and backup
 
 - settings, instances, and caches remain on the device until removed through application controls or the file system
-- logs can be deleted individually or expired according to the configured retention period
+- launcher and diagnostic logs can be expired according to the configured retention period; game logs can be deleted manually
 - incomplete downloads and caches can be removed with storage-cleanup functions or by deleting their directories
-- deleting an instance in the app moves its entire directory to `.deleted` under the active instance directory; it can be restored or permanently deleted from the Instances page. The recycle area is not cleaned automatically and continues to use disk space
-- uninstalling the application may not automatically remove `%APPDATA%\NaCL` and `%LOCALAPPDATA%\NaCL`
-- permanently deleting an instance also removes worlds, screenshots, resource packs, and local configuration; important files should be backed up first
+- deleting a NaCL-managed instance moves its record and managed game directory to `.deleted` under the active records directory; permanent deletion can remove its worlds, screenshots and configuration. Deleting, restoring or permanently deleting an external version affects only the NaCL record, not the external game files
+- uninstalling does not automatically clean the development build's `<installation>\.minecraft`, `<installation>\cache`, or user-selected game roots; `%APPDATA%\NaCL` and `%LOCALAPPDATA%\NaCL` may also remain
+- the recycle area is not cleaned automatically and continues to use disk space; back up important managed data before deletion
 
 The NaCL maintainers do not possess these local files and therefore cannot restore, export, or remotely delete them on the user's behalf.
 
