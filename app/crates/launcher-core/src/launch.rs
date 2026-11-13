@@ -608,6 +608,18 @@ fn launch_game_in(
         java_executable.display()
     )
     .map_err(|source| io_error("写入游戏日志", &log_file, source))?;
+    crate::logs::record_launch_details(
+        paths,
+        &mut log,
+        instance.advanced.debug_logging,
+        crate::logs::LaunchDebugSummary {
+            java_major: java.major_version,
+            custom_java: matches!(instance.java, JavaSelection::Custom { .. }),
+            jvm_argument_count: jvm_arguments.len(),
+            game_argument_count: game_arguments.len(),
+        },
+    )
+    .map_err(|source| io_error("写入游戏调试日志", &log_file, source))?;
     let stderr = log
         .try_clone()
         .map_err(|source| io_error("打开游戏错误日志", &log_file, source))?;

@@ -95,6 +95,7 @@ const javaError = ref("");
 const memoryReport = ref<MemoryReport | null>(null);
 const memoryState = ref<"loading" | "ready" | "unavailable">("loading");
 const settingsBackendAvailable = ref(false);
+const bootstrapError = ref("");
 const availableUpdate = ref<{ version: string; releaseUrl: string } | null>(null);
 const updateCheckError = ref("");
 const launcherStore = createSettingsStore<LauncherSettings>({
@@ -120,7 +121,7 @@ const launcherStore = createSettingsStore<LauncherSettings>({
   logLevel: "info",
   logRetentionDays: 14,
   autoDiagnostics: true,
-}, settings => invoke<LauncherSettings>("update_settings", { settings }));
+}, settings => invoke<LauncherSettings>("update_settings", { settings }), () => settingsBackendAvailable.value);
 const { settings: launcherSettings, error: settingsSaveError } = launcherStore;
 const settingsSaveState = computed(() => launcherStore.saving.value ? "saving" : "idle");
 const downloadStore = createSettingsStore<DownloadSettings>({
@@ -133,7 +134,7 @@ const downloadStore = createSettingsStore<DownloadSettings>({
   speedLimitKibPerSecond: 0,
   showSnapshots: false,
   verifyAfterDownload: true,
-}, settings => invoke<DownloadSettings>("update_download_settings", { settings }));
+}, settings => invoke<DownloadSettings>("update_download_settings", { settings }), () => settingsBackendAvailable.value);
 const { settings: downloadSettings, error: downloadSaveError } = downloadStore;
 const downloadSaveState = computed(() => downloadStore.saving.value ? "saving" : "idle");
 const appPaths = ref<AppBootstrap["paths"] | null>(null);
@@ -199,6 +200,7 @@ const {
 const launchState = ref<"idle" | "preparing" | "running">("idle");
 const launchedInstanceId = ref<string | null>(null);
 const launchError = ref("");
+const launchWarning = ref("");
 const lastLaunch = ref<LaunchResult | null>(null);
 const lastExitCode = ref<number | null>(null);
 const requiredJavaMajor = computed(() => {
@@ -642,10 +644,14 @@ async function startSelectedGame() {
   launchState.value = "preparing";
   launchedInstanceId.value = instance.id;
   launchError.value = "";
+  launchWarning.value = "";
   lastExitCode.value = null;
   try {
     // Optional warnings never replace the definitive launch validation or failure handling.
-    const warnings = await invoke<string[]>("launch_preflight", { instanceId: instance.id }).catch(() => []);
+    const warnings = await invoke<string[]>("launch_preflight", { instanceId: instance.id }).catch(() => {
+      launchWarning.value = "兼容性预检未完成，将继续执行启动校验";
+      return [];
+    });
     if (disposed) return;
     if (launcherSettings.value.compatibilityWarnings && warnings.length
       && !window.confirm(`${warnings.join("\n")}\n仍要启动游戏？`)) {
@@ -1338,6 +1344,7 @@ async function loadMemoryReport() {
 async function loadAppBootstrap() {
   try {
     const bootstrap = await invoke<AppBootstrap>("bootstrap_app");
+    if (disposed) return;
     launcherSettings.value = bootstrap.settings;
     downloadSettings.value = bootstrap.downloadSettings;
     appPaths.value = bootstrap.paths;
@@ -1346,8 +1353,10 @@ async function loadAppBootstrap() {
     selectedInstanceId.value = bootstrap.settings.rememberLastInstance ? bootstrap.settings.selectedInstanceId : null;
     setPage(["home", "instances", "downloads"].includes(bootstrap.settings.defaultPage) ? bootstrap.settings.defaultPage : "home");
     settingsBackendAvailable.value = true;
-  } catch {
+    bootstrapError.value = "";
+  } catch (error) {
     settingsBackendAvailable.value = false;
+    bootstrapError.value = `${typeof error === "string" ? error : "读取配置失败"}。设置写入已禁用，原文件保留；请修复配置后重新启动。`;
   }
 }
 
@@ -1660,6 +1669,8 @@ watch(
         <button class="text-action" aria-label="关闭更新提示" @click="availableUpdate = null">关闭</button>
       </div>
       <div v-if="settingsSaveError && currentPage !== 'settings'" class="inline-error" role="alert">{{ settingsSaveError }}</div>
+      <div v-if="bootstrapError" class="inline-error" role="alert">{{ bootstrapError }}</div>
+      <div v-if="launchWarning && (currentPage === 'home' || currentPage === 'instances')" class="muted-note" role="status">{{ launchWarning }}</div>
       <div v-if="updateCheckError && currentPage === 'settings' && settingsSection === 'general'" class="muted-note">{{ updateCheckError }}</div>
       <Transition name="page" mode="out-in">
       <section v-if="currentPage === 'home'" key="home" class="content home-page">
@@ -2138,8 +2149,8 @@ watch(
         <DownloadStrategyPanel
           v-else-if="downloadSection === 'strategy'"
           :settings="downloadSettings"
-          :saving="downloadSaveState === 'saving'"
-          :error="downloadSaveError"
+          :saving="downloadSaveState === 'saving' || !settingsBackendAvailable"
+          :error="downloadSaveError || bootstrapError"
           @update="updateDownloadSettings"
         />
       </section>
@@ -2221,7 +2232,7 @@ watch(
           :settings="launcherSettings"
           :section="settingsSection"
           :saving="settingsSaveState === 'saving' || maintenanceState === 'working'"
-          :error="settingsSaveError"
+          :error="settingsSaveError || bootstrapError"
           :java-runtimes="javaRuntimes"
           :java-detection-state="javaDetectionState"
           :java-download-state="javaDownloadState"

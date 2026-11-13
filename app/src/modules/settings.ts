@@ -1,7 +1,7 @@
 import { ref, type Ref } from 'vue';
 
 /** Persisted values change only after an acknowledged write; UI drafts stay separate. */
-export function createSettingsStore<T extends object>(initial: T, persist: (next: T) => Promise<T>) {
+export function createSettingsStore<T extends object>(initial: T, persist: (next: T) => Promise<T>, canWrite: () => boolean = () => true) {
   const settings = ref(initial) as Ref<T>;
   const saving = ref(false);
   const error = ref('');
@@ -9,6 +9,10 @@ export function createSettingsStore<T extends object>(initial: T, persist: (next
 
   async function save(next: T): Promise<boolean> {
     if (saving.value || disposed) return false;
+    if (!canWrite()) {
+      error.value = '配置尚未成功读取，已阻止保存以保留原文件';
+      return false;
+    }
     saving.value = true;
     error.value = '';
     try {

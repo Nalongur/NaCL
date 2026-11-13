@@ -548,7 +548,10 @@ pub fn set_theme(theme: Theme) -> DataResult<LauncherSettings> {
     Ok(settings)
 }
 
-pub fn update_settings(settings: LauncherSettings) -> DataResult<LauncherSettings> {
+pub fn update_settings(mut settings: LauncherSettings) -> DataResult<LauncherSettings> {
+    if !settings.remember_last_instance {
+        settings.selected_instance_id = None;
+    }
     validate_settings(&settings)?;
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
@@ -573,18 +576,27 @@ pub fn load_or_create_settings(paths: &AppPaths) -> DataResult<LauncherSettings>
 
     let contents = fs::read_to_string(&paths.settings_file)
         .map_err(|source| io_error("read settings file", &paths.settings_file, source))?;
-    let settings =
+    let mut settings: LauncherSettings =
         serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
             path: paths.settings_file.clone(),
             source,
         })?;
     validate_settings(&settings)?;
+    if !settings.remember_last_instance {
+        settings.selected_instance_id = None;
+    }
     Ok(settings)
 }
 
 pub fn save_settings(paths: &AppPaths, settings: &LauncherSettings) -> DataResult<()> {
     validate_settings(settings)?;
-    save_json_atomically(paths, &paths.settings_file, settings)
+    if settings.remember_last_instance {
+        save_json_atomically(paths, &paths.settings_file, settings)
+    } else {
+        let mut sanitized = settings.clone();
+        sanitized.selected_instance_id = None;
+        save_json_atomically(paths, &paths.settings_file, &sanitized)
+    }
 }
 
 pub fn load_or_create_download_settings(paths: &AppPaths) -> DataResult<DownloadSettings> {
@@ -722,6 +734,33 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> DataError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disabling_remembered_instance_clears_saved_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let settings = super::LauncherSettings {
+            remember_last_instance: false,
+            selected_instance_id: Some("previous-instance".into()),
+            ..Default::default()
+        };
+        super::save_settings(&paths, &settings).unwrap();
+        let loaded = super::load_or_create_settings(&paths).unwrap();
+        assert_eq!(loaded.selected_instance_id, None);
+    }
+
+    #[test]
+    fn old_disabled_settings_do_not_restore_stale_selection_when_reenabled() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        std::fs::write(&paths.settings_file, r#"{"schemaVersion":1,"rememberLastInstance":false,"selectedInstanceId":"stale"}"#).unwrap();
+        let mut settings = super::load_or_create_settings(&paths).unwrap();
+        settings.remember_last_instance = true;
+        super::save_settings(&paths, &settings).unwrap();
+        assert_eq!(super::load_or_create_settings(&paths).unwrap().selected_instance_id, None);
+    }
     #[test]
     fn unknown_default_page_falls_back_to_home_without_replacing_other_settings() {
         let root = tempfile::tempdir().unwrap();

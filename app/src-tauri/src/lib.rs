@@ -792,7 +792,9 @@ fn report_task_failure(app: &tauri::AppHandle, kind: launcher_core::logs::Failur
         launcher_core::logs::FailureKind::GameExit => ("游戏异常退出", "请在 NaCL 中查看游戏日志"),
         launcher_core::logs::FailureKind::Install => ("安装失败", "请在 NaCL 中查看安装错误"),
     };
-    let _ = launcher_core::logs::record_failure_diagnostic(kind);
+    if launcher_core::logs::record_failure_diagnostic(kind).is_err() {
+        let _ = launcher_core::logs::append_launcher_log("warn", "自动诊断写入失败，原任务错误保持不变");
+    }
     notify_task(app, title, body);
 }
 

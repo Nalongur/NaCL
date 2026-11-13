@@ -189,7 +189,7 @@ function save() {
               <label class="switch-row">
                 <span>
                   <strong>调试日志</strong>
-                  <small>记录更详细的启动与游戏输出</small>
+                  <small>在游戏日志中记录脱敏启动摘要</small>
                 </span>
                 <input
                   v-model="draft.advanced.debugLogging"

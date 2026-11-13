@@ -62,6 +62,37 @@ impl From<DataError> for LogError {
 
 pub type LogResult<T> = Result<T, LogError>;
 
+pub struct LaunchDebugSummary {
+    pub java_major: Option<u16>,
+    pub custom_java: bool,
+    pub jvm_argument_count: usize,
+    pub game_argument_count: usize,
+}
+
+/// Never accepts arguments, paths or account data: only bounded launch metadata.
+pub fn record_launch_details(
+    paths: &AppPaths,
+    game_log: &mut impl Write,
+    instance_debug: bool,
+    summary: LaunchDebugSummary,
+) -> io::Result<()> {
+    let message = format!(
+        "launch details: java_major={} custom_java={} jvm_arguments={} game_arguments={}",
+        summary
+            .java_major
+            .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+        summary.custom_java,
+        summary.jvm_argument_count,
+        summary.game_argument_count
+    );
+    if instance_debug {
+        writeln!(game_log, "[NaCL DEBUG] {message}")?;
+    }
+    // Launcher logging must not make the game fail to start.
+    let _ = append_launcher_log_in(paths, "debug", &message);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum FailureKind {
     Launch,
@@ -355,6 +386,65 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> LogError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instance_debug_writes_safe_launch_summary_to_game_log() {
+        use super::{record_launch_details, LaunchDebugSummary};
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        let mut game_log = Vec::new();
+        let summary = LaunchDebugSummary {
+            java_major: Some(21),
+            custom_java: true,
+            jvm_argument_count: 3,
+            game_argument_count: 8,
+        };
+        record_launch_details(&paths, &mut game_log, true, summary).unwrap();
+        let contents = String::from_utf8(game_log).unwrap();
+        assert!(contents.contains("java_major=21"));
+        assert!(contents.contains("custom_java=true"));
+        assert!(contents.contains("jvm_arguments=3 game_arguments=8"));
+        assert!(!paths.logs_dir.join("launcher.log").exists());
+    }
+
+    #[test]
+    fn global_debug_records_launch_details_without_instance_debug() {
+        use super::{record_launch_details, LaunchDebugSummary};
+        use crate::data::{save_settings, LauncherSettings, LogLevel};
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        save_settings(
+            &paths,
+            &LauncherSettings {
+                log_level: LogLevel::Debug,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut game_log = Vec::new();
+        record_launch_details(
+            &paths,
+            &mut game_log,
+            false,
+            LaunchDebugSummary {
+                java_major: Some(17),
+                custom_java: false,
+                jvm_argument_count: 4,
+                game_argument_count: 9,
+            },
+        )
+        .unwrap();
+        assert!(game_log.is_empty());
+        let contents = std::fs::read_to_string(paths.logs_dir.join("launcher.log")).unwrap();
+        assert!(contents.contains("[DEBUG] launch details: java_major=17 custom_java=false jvm_arguments=4 game_arguments=9"));
+    }
     use super::{
         append_launcher_log_in, clear_old_logs_in, delete_log_in, list_logs_in, read_log_in,
     };
