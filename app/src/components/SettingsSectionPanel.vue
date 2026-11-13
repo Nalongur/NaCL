@@ -22,6 +22,7 @@ const props = defineProps<{
   memoryState: "loading" | "ready" | "unavailable";
   paths: AppPaths | null;
   storagePaths: StoragePathSettings;
+  gameLanguages: ReadonlyArray<readonly [string, string]>;
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   installJava: [majorVersion: number];
   browseStorage: [target: "instances" | "cache"];
   resetStorage: [target: "instances" | "cache"];
+  selectGameDirectory: [path: string];
 }>();
 
 const draft = ref<LauncherSettings>({ ...props.settings });
@@ -260,6 +262,12 @@ function useRecommendedMemory() {
     </template>
 
     <template v-else-if="section === 'defaults'">
+      <label class="setting-control">
+        <span><strong>默认游戏语言</strong><small>仅用于之后新建且没有预设语言的实例，不覆盖已有语言或玩家选择</small></span>
+        <select v-model="draft.defaultGameLanguage" :disabled="saving || gameLanguages.length === 0" @change="update">
+          <option v-for="[code, label] in gameLanguages" :key="code" :value="code">{{ label }}</option>
+        </select>
+      </label>
       <div class="setting-control setting-control--range">
         <span>
           <strong>默认最大内存</strong>
@@ -319,15 +327,20 @@ function useRecommendedMemory() {
     <template v-else-if="section === 'storage'">
       <div class="setting-control setting-control--tall">
         <span>
-          <strong>游戏实例安装目录</strong>
-          <small>{{ paths?.instancesDir ?? "正在读取目录…" }}</small>
+          <strong>游戏目录</strong>
+          <small>{{ paths?.minecraftRoot ?? "正在读取目录…" }}</small>
         </span>
         <div class="java-picker-actions">
           <button class="setting-action" @click="emit('openDirectory', 'instances')">打开</button>
-          <button class="setting-action" :disabled="saving" @click="emit('browseStorage', 'instances')">更改</button>
-          <button v-if="storagePaths.instancesDirectory" class="setting-action" :disabled="saving" @click="emit('resetStorage', 'instances')">恢复默认</button>
+          <button class="setting-action" :disabled="saving" @click="emit('browseStorage', 'instances')">添加游戏目录</button>
         </div>
       </div>
+      <label v-if="storagePaths.gameDirectories.length > 1" class="setting-control setting-control--tall">
+        <span><strong>当前游戏目录</strong><small>每个目录使用自己的版本、资源和 NaCL 实例记录</small></span>
+        <select :value="storagePaths.activeGameDirectory" :disabled="saving" @change="emit('selectGameDirectory', ($event.target as HTMLSelectElement).value)">
+          <option v-for="directory in storagePaths.gameDirectories" :key="directory.path" :value="directory.path">{{ directory.path }}</option>
+        </select>
+      </label>
       <div class="setting-control setting-control--tall">
         <span>
           <strong>共享缓存保存目录</strong>
@@ -339,7 +352,7 @@ function useRecommendedMemory() {
           <button v-if="storagePaths.cacheDirectory" class="setting-action" :disabled="saving" @click="emit('resetStorage', 'cache')">恢复默认</button>
         </div>
       </div>
-      <div class="offline-profile-note">切换目录不会移动或删除旧文件。NaCL 会立即改用新位置；切回原目录后，旧实例和缓存仍可继续使用。</div>
+      <div class="offline-profile-note">选择已有的 .minecraft 文件夹本身，NaCL 会直接读取其中的 versions、assets 和 libraries。切换目录不会移动或删除旧文件；游戏或下载任务运行时不能切换。</div>
       <div class="setting-control">
         <span><strong>临时下载</strong><small>清理由中断任务留下的 .part 与 .tmp 文件</small></span>
         <button class="setting-action" :disabled="saving" @click="emit('cleanDownloads')">清理</button>

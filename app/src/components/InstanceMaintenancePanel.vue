@@ -121,6 +121,7 @@ watch(
 <template>
   <div class="maintenance-panel">
     <div v-if="error" class="inline-error">{{ error }}</div>
+    <p v-if="instance.source === 'external'" class="muted-note">已有版本保留原启动配置，请使用原启动器补全文件。使用共享游戏目录的版本不能按单实例导出。</p>
 
     <section class="maintenance-card">
       <div class="card-head">
@@ -132,7 +133,7 @@ watch(
           <button class="setting-action" type="button" :disabled="scanState !== 'idle'" @click="scanFiles">
             {{ scanState === "running" ? "校验中…" : "开始校验" }}
           </button>
-          <button class="setting-action" type="button" :disabled="scanState !== 'idle'" @click="repairFiles">
+          <button class="setting-action" type="button" :disabled="scanState !== 'idle' || instance.source === 'external'" @click="repairFiles">
             {{ scanState === "repairing" ? "补全中…" : "补全文件" }}
           </button>
         </div>
@@ -185,7 +186,7 @@ watch(
         </div>
         <div class="card-actions">
           <button class="setting-action" type="button" @click="openInstanceDirectory">打开目录</button>
-          <button class="setting-action" type="button" :disabled="exportState === 'running'" @click="exportFiles">
+          <button class="setting-action" type="button" :disabled="exportState === 'running' || (instance.source === 'external' && instance.gameDirectoryMode === 'root')" @click="exportFiles">
             {{ exportState === "running" ? "导出中…" : "导出 ZIP" }}
           </button>
         </div>

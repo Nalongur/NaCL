@@ -20,7 +20,7 @@ const emit = defineEmits<{
         <div class="eyebrow">实例回收区</div>
         <h2>已删除实例</h2>
       </div>
-      <p>实例和存档仍保存在当前实例目录的 .deleted 文件夹中。</p>
+      <p>受管实例及其存档保存在回收区；外部版本仅移除 NaCL 记录，原文件与存档保留在游戏目录。</p>
     </div>
     <div v-if="error" class="inline-error">{{ error }}</div>
     <div v-if="instances.length === 0" class="data-empty">回收区为空。</div>
@@ -28,6 +28,7 @@ const emit = defineEmits<{
       <div>
         <div class="setting-name">{{ instance.name }}</div>
         <div class="setting-description">Minecraft {{ instance.gameVersion }}</div>
+        <div v-if="instance.source === 'external'" class="setting-description">仅 NaCL 记录，原游戏文件未移动</div>
       </div>
       <div class="deleted-instance-actions">
         <button class="setting-action" :disabled="busy" @click="emit('restore', instance.id)">恢复</button>

@@ -383,9 +383,51 @@ fn storage_report() -> Result<launcher_core::system::StorageReport, String> {
 
 #[tauri::command]
 fn update_storage_paths(
+    install: tauri::State<'_, InstallTaskState>,
+    content: tauri::State<'_, ContentTaskState>,
+    games: tauri::State<'_, GameTaskState>,
     settings: launcher_core::data::StoragePathSettings,
 ) -> Result<launcher_core::data::StoragePathConfiguration, String> {
+    let content_tasks = content.0.lock().map_err(|_| "内容任务状态不可用".to_string())?;
+    let game_tasks = games.0.lock().map_err(|_| "游戏任务状态不可用".to_string())?;
+    if !content_tasks.is_empty() || !game_tasks.is_empty() {
+        return Err("请先结束游戏和内容任务，再切换目录".into());
+    }
+    install.0.compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| "请先结束安装或修复任务，再切换目录".to_string())?;
+    let _reset = InstallTaskReset(Arc::clone(&install.0));
     launcher_core::data::update_storage_paths(settings).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn discover_game_versions() -> Result<launcher_core::game_directory::DiscoveryReport, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
+        launcher_core::game_directory::discover(&paths.minecraft_root)
+    }).await.map_err(|_| "识别游戏目录任务失败".to_string())?
+}
+
+#[tauri::command]
+async fn import_game_version(
+    install: tauri::State<'_, InstallTaskState>,
+    game_root: std::path::PathBuf,
+    version_directory: String,
+    game_directory_choice: launcher_core::game_directory::GameDirectoryChoice,
+) -> Result<launcher_core::instance::InstanceConfig, String> {
+    install.0.compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| "请等待当前安装、修复或目录操作结束".to_string())?;
+    let control = Arc::clone(&install.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reset = InstallTaskReset(control);
+        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
+        let expected_root = game_root.canonicalize().map_err(|_| "原游戏目录已不可用，请重新识别".to_string())?;
+        let current_root = paths.minecraft_root.canonicalize().map_err(|_| "当前游戏目录不可用".to_string())?;
+        if expected_root != current_root {
+            return Err("游戏目录已切换，请重新识别版本后添加".into());
+        }
+        launcher_core::instance::import_game_version_in(&paths, version_directory, game_directory_choice)
+            .map_err(|error| error.to_string())
+    }).await.map_err(|_| "添加已有版本任务失败".to_string())?
 }
 
 #[tauri::command]
@@ -934,6 +976,8 @@ pub fn run() {
             update_content_batch,
             update_download_settings,
             update_storage_paths,
+            discover_game_versions,
+            import_game_version,
             update_settings
         ])
         .run(tauri::generate_context!())

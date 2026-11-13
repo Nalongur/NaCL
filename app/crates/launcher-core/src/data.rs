@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 const SETTINGS_SCHEMA_VERSION: u32 = 1;
-const STORAGE_PATHS_SCHEMA_VERSION: u32 = 1;
+const STORAGE_PATHS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub enum DataError {
@@ -38,7 +38,16 @@ impl fmt::Display for DataError {
                 action,
                 path,
                 source,
-            } => write!(formatter, "failed to {action} {}: {source}", path.display()),
+            } => {
+                write!(formatter, "failed to {action} {}: {source}", path.display())?;
+                if source.kind() == io::ErrorKind::PermissionDenied {
+                    write!(
+                        formatter,
+                        "；请将 NaCL 移到可写位置，或选择可写的游戏与缓存目录"
+                    )?;
+                }
+                Ok(())
+            }
             Self::InvalidSettings { path, source } => write!(
                 formatter,
                 "settings file {} is invalid: {source}",
@@ -81,6 +90,10 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn resolve() -> DataResult<Self> {
+        Self::resolve_in(&Self::installation_defaults()?)
+    }
+
+    fn installation_defaults() -> DataResult<Self> {
         let roaming = env::var_os("APPDATA")
             .map(PathBuf::from)
             .ok_or(DataError::MissingEnvironment("APPDATA"))?;
@@ -88,9 +101,19 @@ impl AppPaths {
             .map(PathBuf::from)
             .ok_or(DataError::MissingEnvironment("LOCALAPPDATA"))?;
 
-        let defaults = Self::from_roots(roaming, local);
-        let storage_paths = load_storage_paths(&defaults)?;
-        Ok(defaults.with_storage_paths(&storage_paths))
+        let executable = env::current_exe()
+            .map_err(|source| io_error("locate executable", Path::new("."), source))?;
+        let installation = executable
+            .parent()
+            .ok_or(DataError::InvalidSettingsValue("无法确定安装目录"))?
+            .to_path_buf();
+        let defaults = Self::from_installation_roots(roaming, local, installation);
+        Ok(defaults)
+    }
+
+    pub fn resolve_in(defaults: &AppPaths) -> DataResult<Self> {
+        let storage_paths = load_storage_paths(defaults)?;
+        Ok(defaults.clone().with_storage_paths(&storage_paths))
     }
 
     pub fn from_roots(roaming: PathBuf, local: PathBuf) -> Self {
@@ -125,9 +148,35 @@ impl AppPaths {
         }
     }
 
+    pub fn from_installation_roots(
+        roaming: PathBuf,
+        local: PathBuf,
+        installation: PathBuf,
+    ) -> Self {
+        let mut paths = Self::from_roots(roaming, local);
+        paths.minecraft_root = installation.join(".minecraft");
+        paths.instances_dir = paths.minecraft_root.join(".nacl").join("instances");
+        paths.assets_dir = paths.minecraft_root.join("assets");
+        paths.libraries_dir = paths.minecraft_root.join("libraries");
+        paths.cache_dir = installation.join("cache");
+        paths.manifests_dir = paths.cache_dir.join("manifests");
+        paths.versions_dir = paths.cache_dir.join("versions");
+        paths.downloads_dir = paths.cache_dir.join("downloads");
+        paths
+    }
+
     fn with_storage_paths(mut self, settings: &StoragePathSettings) -> Self {
-        if let Some(path) = &settings.instances_directory {
+        if let Some(active) = &settings.active_game_directory {
+            self.minecraft_root = active.clone();
+            self.instances_dir = settings
+                .game_directories
+                .iter()
+                .find(|entry| paths_equal(&entry.path, active))
+                .and_then(|entry| entry.legacy_instances_directory.clone())
+                .unwrap_or_else(|| active.join(".nacl").join("instances"));
+        } else if let Some(path) = &settings.instances_directory {
             self.instances_dir = path.clone();
+            self.minecraft_root = path.join(".minecraft");
         }
         if let Some(path) = &settings.cache_directory {
             self.cache_dir = path.clone();
@@ -135,7 +184,6 @@ impl AppPaths {
             self.versions_dir = path.join("versions");
             self.downloads_dir = path.join("downloads");
         }
-        self.minecraft_root = self.instances_dir.join(".minecraft");
         self.assets_dir = self.minecraft_root.join("assets");
         self.libraries_dir = self.minecraft_root.join("libraries");
         self
@@ -236,6 +284,7 @@ pub struct LauncherSettings {
     pub manage_runtimes: bool,
     pub compatibility_warnings: bool,
     pub default_memory_mb: u32,
+    pub default_game_language: String,
     pub default_window_width: u32,
     pub default_window_height: u32,
     pub log_level: LogLevel,
@@ -263,6 +312,7 @@ impl Default for LauncherSettings {
             manage_runtimes: true,
             compatibility_warnings: true,
             default_memory_mb: 4096,
+            default_game_language: "zh_cn".to_owned(),
             default_window_width: 1280,
             default_window_height: 720,
             log_level: LogLevel::Info,
@@ -310,23 +360,15 @@ pub struct AppBootstrap {
     pub storage_paths: StoragePathSettings,
     pub settings: LauncherSettings,
     pub download_settings: DownloadSettings,
+    pub game_languages: &'static [(&'static str, &'static str)],
 }
 
 pub fn bootstrap_app() -> DataResult<AppBootstrap> {
-    let paths = AppPaths::resolve()?;
+    let defaults = AppPaths::installation_defaults()?;
+    let storage_paths = load_storage_paths(&defaults)?;
+    let paths = defaults.with_storage_paths(&storage_paths);
     paths.initialize()?;
-    let storage_paths = load_storage_paths(&AppPaths::from_roots(
-        paths
-            .roaming_root
-            .parent()
-            .unwrap_or(&paths.roaming_root)
-            .to_path_buf(),
-        paths
-            .local_root
-            .parent()
-            .unwrap_or(&paths.local_root)
-            .to_path_buf(),
-    ))?;
+    verify_storage_writable(&paths)?;
     let settings = load_or_create_settings(&paths)?;
     let download_settings = load_or_create_download_settings(&paths)?;
 
@@ -335,6 +377,7 @@ pub fn bootstrap_app() -> DataResult<AppBootstrap> {
         storage_paths,
         settings,
         download_settings,
+        game_languages: crate::language::DEFAULT_LANGUAGES,
     })
 }
 
@@ -342,9 +385,24 @@ pub fn bootstrap_app() -> DataResult<AppBootstrap> {
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct StoragePathSettings {
+    #[serde(default = "legacy_storage_schema")]
     pub schema_version: u32,
     pub instances_directory: Option<PathBuf>,
     pub cache_directory: Option<PathBuf>,
+    pub game_directories: Vec<GameDirectory>,
+    pub active_game_directory: Option<PathBuf>,
+}
+
+fn legacy_storage_schema() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameDirectory {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub legacy_instances_directory: Option<PathBuf>,
 }
 
 impl Default for StoragePathSettings {
@@ -353,6 +411,8 @@ impl Default for StoragePathSettings {
             schema_version: STORAGE_PATHS_SCHEMA_VERSION,
             instances_directory: None,
             cache_directory: None,
+            game_directories: Vec::new(),
+            active_game_directory: None,
         }
     }
 }
@@ -364,39 +424,99 @@ pub struct StoragePathConfiguration {
     pub storage_paths: StoragePathSettings,
 }
 
-pub fn update_storage_paths(
+pub fn update_storage_paths(settings: StoragePathSettings) -> DataResult<StoragePathConfiguration> {
+    let defaults = AppPaths::installation_defaults()?;
+    update_storage_paths_in(&defaults, settings)
+}
+
+pub fn update_storage_paths_in(
+    defaults: &AppPaths,
     mut settings: StoragePathSettings,
 ) -> DataResult<StoragePathConfiguration> {
-    let roaming = env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .ok_or(DataError::MissingEnvironment("APPDATA"))?;
-    let local = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or(DataError::MissingEnvironment("LOCALAPPDATA"))?;
-    let defaults = AppPaths::from_roots(roaming, local);
-    defaults.initialize()?;
+    if settings.schema_version != STORAGE_PATHS_SCHEMA_VERSION {
+        return Err(DataError::InvalidSettingsValue("不支持的存储路径配置版本"));
+    }
     settings.schema_version = STORAGE_PATHS_SCHEMA_VERSION;
-    settings.instances_directory = prepare_custom_directory(
-        settings.instances_directory,
-        &defaults.instances_dir,
-        "实例目录",
-    )?;
-    settings.cache_directory =
-        prepare_custom_directory(settings.cache_directory, &defaults.cache_dir, "缓存目录")?;
+    settings.instances_directory = None;
+    if settings.game_directories.is_empty() && settings.active_game_directory.is_none() {
+        settings.game_directories.push(GameDirectory {
+            path: defaults.minecraft_root.clone(),
+            legacy_instances_directory: None,
+        });
+        settings.active_game_directory = Some(defaults.minecraft_root.clone());
+    }
     validate_storage_paths(&settings)?;
-    validate_storage_paths_against_defaults(&settings, &defaults)?;
-    save_json_atomically(&defaults, &defaults.storage_paths_file, &settings)?;
-    let paths = defaults.with_storage_paths(&settings);
+    validate_storage_paths_against_defaults(&settings, defaults)?;
+    let paths = defaults.clone().with_storage_paths(&settings);
     paths.initialize()?;
+    verify_storage_writable(&paths)?;
+    let resolved_cache = fs::canonicalize(&paths.cache_dir)
+        .map_err(|source| io_error("resolve cache directory", &paths.cache_dir, source))?;
+    let protected = [&paths.config_dir, &paths.runtimes_dir, &paths.logs_dir]
+        .iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect::<Vec<_>>();
+    let resolved_game = fs::canonicalize(&paths.minecraft_root)
+        .map_err(|source| io_error("resolve game directory", &paths.minecraft_root, source))?;
+    if paths_overlap(&resolved_game, &resolved_cache)
+        || protected
+            .iter()
+            .any(|path| paths_overlap(path, &resolved_game) || paths_overlap(path, &resolved_cache))
+    {
+        return Err(DataError::InvalidSettingsValue(
+            "游戏或缓存目录与受保护目录重叠",
+        ));
+    }
+    save_json_atomically(defaults, &defaults.storage_paths_file, &settings)?;
     Ok(StoragePathConfiguration {
         paths,
         storage_paths: settings,
     })
 }
 
+fn verify_storage_writable(paths: &AppPaths) -> DataResult<()> {
+    for directory in [
+        &paths.config_dir,
+        &paths.instances_dir,
+        &paths.minecraft_root,
+        &paths.minecraft_root.join("versions"),
+        &paths.assets_dir,
+        &paths.libraries_dir,
+        &paths.cache_dir,
+        &paths.manifests_dir,
+        &paths.versions_dir,
+        &paths.downloads_dir,
+        &paths.runtimes_dir,
+        &paths.logs_dir,
+    ] {
+        NamedTempFile::new_in(directory).map_err(|source| {
+            io_error("verify storage directory is writable", directory, source)
+        })?;
+    }
+    Ok(())
+}
+
 fn load_storage_paths(defaults: &AppPaths) -> DataResult<StoragePathSettings> {
     if !defaults.storage_paths_file.is_file() {
-        return Ok(StoragePathSettings::default());
+        let mut settings = StoragePathSettings::default();
+        settings.game_directories.push(GameDirectory {
+            path: defaults.minecraft_root.clone(),
+            legacy_instances_directory: None,
+        });
+        settings.active_game_directory = Some(defaults.minecraft_root.clone());
+        let legacy = defaults.roaming_root.join("instances");
+        if legacy.is_dir() {
+            let path = legacy.join(".minecraft");
+            if !paths_equal(&path, &defaults.minecraft_root) {
+                settings.game_directories.push(GameDirectory {
+                    path,
+                    legacy_instances_directory: Some(legacy),
+                });
+            }
+        }
+        validate_storage_paths(&settings)?;
+        validate_storage_paths_against_defaults(&settings, defaults)?;
+        return Ok(settings);
     }
     let contents = fs::read_to_string(&defaults.storage_paths_file).map_err(|source| {
         io_error(
@@ -405,47 +525,81 @@ fn load_storage_paths(defaults: &AppPaths) -> DataResult<StoragePathSettings> {
             source,
         )
     })?;
-    let settings = serde_json::from_str::<StoragePathSettings>(&contents).map_err(|source| {
-        DataError::InvalidSettings {
-            path: defaults.storage_paths_file.clone(),
-            source,
+    let mut settings =
+        serde_json::from_str::<StoragePathSettings>(&contents).map_err(|source| {
+            DataError::InvalidSettings {
+                path: defaults.storage_paths_file.clone(),
+                source,
+            }
+        })?;
+    if settings.schema_version == 1 {
+        let legacy_records = settings
+            .instances_directory
+            .take()
+            .unwrap_or_else(|| defaults.roaming_root.join("instances"));
+        let legacy_root = if legacy_records
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(".minecraft"))
+        {
+            legacy_records.clone()
+        } else {
+            legacy_records.join(".minecraft")
+        };
+        settings.schema_version = STORAGE_PATHS_SCHEMA_VERSION;
+        settings.game_directories = vec![GameDirectory {
+            path: defaults.minecraft_root.clone(),
+            legacy_instances_directory: None,
+        }];
+        if !paths_equal(&legacy_root, &defaults.minecraft_root) {
+            settings.game_directories.push(GameDirectory {
+                path: legacy_root,
+                legacy_instances_directory: Some(legacy_records),
+            });
         }
-    })?;
+        settings.active_game_directory = Some(defaults.minecraft_root.clone());
+    }
     validate_storage_paths(&settings)?;
     validate_storage_paths_against_defaults(&settings, defaults)?;
     Ok(settings)
 }
 
-fn prepare_custom_directory(
-    path: Option<PathBuf>,
-    default_path: &Path,
-    label: &'static str,
-) -> DataResult<Option<PathBuf>> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    if !path.is_absolute() || path.parent().is_none() {
-        return Err(DataError::InvalidSettingsValue(match label {
-            "实例目录" => "实例目录必须是非磁盘根目录的绝对路径",
-            _ => "缓存目录必须是非磁盘根目录的绝对路径",
-        }));
-    }
-    fs::create_dir_all(&path)
-        .map_err(|source| io_error("create custom directory", &path, source))?;
-    let canonical = fs::canonicalize(&path)
-        .map_err(|source| io_error("resolve custom directory", &path, source))?;
-    let default_canonical =
-        fs::canonicalize(default_path).unwrap_or_else(|_| default_path.to_path_buf());
-    if paths_equal(&canonical, &default_canonical) {
-        Ok(None)
-    } else {
-        Ok(Some(canonical))
-    }
-}
-
 fn validate_storage_paths(settings: &StoragePathSettings) -> DataResult<()> {
     if settings.schema_version != STORAGE_PATHS_SCHEMA_VERSION {
         return Err(DataError::InvalidSettingsValue("不支持的存储路径配置版本"));
+    }
+    if let Some(active) = &settings.active_game_directory {
+        if !settings
+            .game_directories
+            .iter()
+            .any(|entry| paths_equal(&entry.path, active))
+        {
+            return Err(DataError::InvalidSettingsValue("当前游戏目录未登记"));
+        }
+    } else if !settings.game_directories.is_empty() {
+        return Err(DataError::InvalidSettingsValue("未选择当前游戏目录"));
+    }
+    for (index, entry) in settings.game_directories.iter().enumerate() {
+        for path in std::iter::once(&entry.path).chain(entry.legacy_instances_directory.iter()) {
+            if !path.is_absolute()
+                || path.parent().is_none()
+                || path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(DataError::InvalidSettingsValue(
+                    "游戏目录必须是规范的非磁盘根绝对路径",
+                ));
+            }
+        }
+        if settings.game_directories[..index]
+            .iter()
+            .any(|other| paths_equal(&entry.path, &other.path))
+        {
+            return Err(DataError::InvalidSettingsValue("游戏目录重复"));
+        }
     }
     for path in [
         settings.instances_directory.as_ref(),
@@ -474,20 +628,25 @@ fn validate_storage_paths(settings: &StoragePathSettings) -> DataResult<()> {
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .eq_ignore_ascii_case(right.to_string_lossy().trim_end_matches(['\\', '/']))
+    normalized_path(left) == normalized_path(right)
+}
+
+fn normalized_path(path: &Path) -> String {
+    let path = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let path = if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    };
+    path.trim_end_matches('\\').to_owned()
 }
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
-    let left = left
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    let right = right
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
+    let left = normalized_path(left);
+    let right = normalized_path(right);
     let left = left.trim_end_matches('\\');
     let right = right.trim_end_matches('\\');
     left == right
@@ -499,29 +658,140 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
             .is_some_and(|suffix| suffix.starts_with('\\'))
 }
 
+/// Resolve junctions/symlinks even when the final directory does not exist yet.
+fn resolved_storage_path(path: &Path) -> DataResult<PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let mut resolved = fs::canonicalize(ancestor)
+                    .map_err(|source| io_error("resolve storage directory", ancestor, source))?;
+                for component in suffix.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = ancestor
+                    .file_name()
+                    .ok_or(DataError::InvalidSettingsValue("无法解析存储目录"))?;
+                suffix.push(name.to_os_string());
+                ancestor = ancestor
+                    .parent()
+                    .ok_or(DataError::InvalidSettingsValue("无法解析存储目录"))?;
+            }
+            Err(source) => return Err(io_error("inspect storage directory", ancestor, source)),
+        }
+    }
+}
+
 fn validate_storage_paths_against_defaults(
     settings: &StoragePathSettings,
     defaults: &AppPaths,
 ) -> DataResult<()> {
-    let instances = settings
-        .instances_directory
-        .as_deref()
-        .unwrap_or(&defaults.instances_dir);
     let cache = settings
         .cache_directory
         .as_deref()
         .unwrap_or(&defaults.cache_dir);
-    if paths_overlap(instances, cache) {
-        return Err(DataError::InvalidSettingsValue(
-            "实例目录和缓存目录不能相同或互相包含",
-        ));
+    if cache.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(DataError::InvalidSettingsValue("缓存目录必须是规范路径"));
     }
-    for custom in [
-        settings.instances_directory.as_deref(),
-        settings.cache_directory.as_deref(),
+    let cache_resolved = resolved_storage_path(cache)?;
+    let protected = [
+        &defaults.config_dir,
+        &defaults.runtimes_dir,
+        &defaults.logs_dir,
     ]
-    .into_iter()
-    .flatten()
+    .iter()
+    .map(|path| resolved_storage_path(path))
+    .collect::<DataResult<Vec<_>>>()?;
+    if protected
+        .iter()
+        .any(|path| paths_overlap(path, &cache_resolved))
+    {
+        return Err(DataError::InvalidSettingsValue("缓存目录与受保护目录重叠"));
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut legacy_records: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in &settings.game_directories {
+        let root = resolved_storage_path(&entry.path)?;
+        if roots.iter().any(|other| paths_overlap(other, &root)) {
+            return Err(DataError::InvalidSettingsValue("游戏目录重复或互相包含"));
+        }
+        if paths_overlap(&root, &cache_resolved)
+            || protected.iter().any(|path| paths_overlap(path, &root))
+        {
+            return Err(DataError::InvalidSettingsValue(
+                "游戏目录与缓存或受保护目录重叠",
+            ));
+        }
+        if let Some(records) = &entry.legacy_instances_directory {
+            let records = resolved_storage_path(records)?;
+            if paths_overlap(&records, &cache_resolved)
+                || protected.iter().any(|path| paths_overlap(path, &records))
+            {
+                return Err(DataError::InvalidSettingsValue(
+                    "旧实例记录目录与缓存或受保护目录重叠",
+                ));
+            }
+            if !paths_equal(&records, &root)
+                && !(entry
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(".minecraft"))
+                    && root
+                        .parent()
+                        .is_some_and(|parent| paths_equal(parent, &records)))
+            {
+                return Err(DataError::InvalidSettingsValue(
+                    "旧实例记录目录与游戏根的关系无效",
+                ));
+            }
+            legacy_records.push((roots.len(), records));
+        }
+        roots.push(root);
+    }
+    for (owner, records) in &legacy_records {
+        if roots
+            .iter()
+            .enumerate()
+            .any(|(index, root)| index != *owner && paths_overlap(root, records))
+        {
+            return Err(DataError::InvalidSettingsValue(
+                "旧实例记录目录与其他游戏根重叠",
+            ));
+        }
+    }
+    for game in settings
+        .game_directories
+        .iter()
+        .map(|entry| entry.path.as_path())
+        .chain(settings.active_game_directory.iter().map(PathBuf::as_path))
+    {
+        if paths_overlap(game, cache) {
+            return Err(DataError::InvalidSettingsValue(
+                "游戏目录和缓存目录不能相同或互相包含",
+            ));
+        }
+    }
+    for custom in settings
+        .game_directories
+        .iter()
+        .flat_map(|entry| {
+            std::iter::once(entry.path.as_path()).chain(
+                entry
+                    .legacy_instances_directory
+                    .iter()
+                    .map(PathBuf::as_path),
+            )
+        })
+        .chain(std::iter::once(cache))
     {
         if [
             defaults.config_dir.as_path(),
@@ -656,6 +926,9 @@ fn validate_settings(settings: &LauncherSettings) -> DataResult<()> {
             "unsupported settings schema version",
         ));
     }
+    if !crate::language::validate_default_language(&settings.default_game_language) {
+        return Err(DataError::InvalidSettingsValue("不支持的默认游戏语言"));
+    }
     if !(1024..=32768).contains(&settings.default_memory_mb) {
         return Err(DataError::InvalidSettingsValue(
             "default memory must be between 1024 MB and 32768 MB",
@@ -734,6 +1007,248 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> DataError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_alias_before_creating_any_game_root() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        let target = root.path().join("existing");
+        let alias = root.path().join("junction");
+        std::fs::create_dir_all(&target).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let settings = super::StoragePathSettings {
+            game_directories: vec![
+                super::GameDirectory {
+                    path: target.clone(),
+                    legacy_instances_directory: None,
+                },
+                super::GameDirectory {
+                    path: alias,
+                    legacy_instances_directory: None,
+                },
+            ],
+            active_game_directory: Some(target.clone()),
+            ..Default::default()
+        };
+        assert!(super::update_storage_paths_in(&defaults, settings).is_err());
+        assert!(!target.join(".nacl").exists());
+        assert!(!defaults.storage_paths_file.exists());
+    }
+    #[test]
+    fn rejects_legacy_record_directory_overlapping_cache_before_initializing() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        let game = root.path().join("legacy").join(".minecraft");
+        let records = root.path().join("legacy");
+        let settings = super::StoragePathSettings {
+            game_directories: vec![super::GameDirectory {
+                path: game.clone(),
+                legacy_instances_directory: Some(records.clone()),
+            }],
+            active_game_directory: Some(game),
+            cache_directory: Some(records.join("cache")),
+            ..Default::default()
+        };
+        assert!(super::update_storage_paths_in(&defaults, settings).is_err());
+        assert!(!records.exists());
+        assert!(!defaults.storage_paths_file.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn rejects_same_game_root_with_extended_path_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        let game = root.path().join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let alias = std::path::PathBuf::from(format!(r"\\?\{}", game.display()));
+        let settings = super::StoragePathSettings {
+            game_directories: vec![
+                super::GameDirectory {
+                    path: game.clone(),
+                    legacy_instances_directory: None,
+                },
+                super::GameDirectory {
+                    path: alias,
+                    legacy_instances_directory: None,
+                },
+            ],
+            active_game_directory: Some(game),
+            ..Default::default()
+        };
+        assert!(super::update_storage_paths_in(&defaults, settings).is_err());
+        assert!(!defaults.storage_paths_file.exists());
+    }
+    #[test]
+    fn default_game_language_is_persisted_and_validated() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let mut settings = super::load_or_create_settings(&paths).unwrap();
+        assert_eq!(settings.default_game_language, "zh_cn");
+        settings.default_game_language = "en_us".to_owned();
+        super::save_settings(&paths, &settings).unwrap();
+        assert_eq!(
+            super::load_or_create_settings(&paths)
+                .unwrap()
+                .default_game_language,
+            "en_us"
+        );
+        settings.default_game_language = "not_a_language".to_owned();
+        assert!(super::save_settings(&paths, &settings).is_err());
+        assert_eq!(
+            super::load_or_create_settings(&paths)
+                .unwrap()
+                .default_game_language,
+            "en_us"
+        );
+    }
+    #[test]
+    fn legacy_storage_is_registered_without_nesting_or_moving_data() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        std::fs::create_dir_all(&defaults.config_dir).unwrap();
+        let legacy = root.path().join("old").join(".minecraft");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep.txt"), "keep").unwrap();
+        let old = serde_json::json!({"schemaVersion": 1, "instancesDirectory": legacy, "cacheDirectory": null});
+        std::fs::write(&defaults.storage_paths_file, old.to_string()).unwrap();
+        let settings = super::load_storage_paths(&defaults).unwrap();
+        assert_eq!(settings.schema_version, 2);
+        assert_eq!(
+            settings.active_game_directory.as_ref(),
+            Some(&defaults.minecraft_root)
+        );
+        assert!(settings
+            .game_directories
+            .iter()
+            .any(|entry| entry.path == legacy
+                && entry.legacy_instances_directory.as_ref() == Some(&legacy)));
+        assert!(!legacy.join(".minecraft").exists());
+        assert_eq!(
+            std::fs::read_to_string(legacy.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(&defaults.storage_paths_file).unwrap()
+            )
+            .unwrap()["schemaVersion"],
+            1
+        );
+    }
+    #[test]
+    fn failed_new_root_initialization_does_not_replace_saved_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        let initial = super::StoragePathSettings {
+            game_directories: vec![super::GameDirectory {
+                path: defaults.minecraft_root.clone(),
+                legacy_instances_directory: None,
+            }],
+            active_game_directory: Some(defaults.minecraft_root.clone()),
+            ..Default::default()
+        };
+        super::update_storage_paths_in(&defaults, initial).unwrap();
+        let saved = std::fs::read(&defaults.storage_paths_file).unwrap();
+        let invalid = root.path().join("blocked");
+        std::fs::create_dir_all(&invalid).unwrap();
+        std::fs::write(invalid.join("versions"), "block directory creation").unwrap();
+        let change = super::StoragePathSettings {
+            game_directories: vec![super::GameDirectory {
+                path: invalid.clone(),
+                legacy_instances_directory: None,
+            }],
+            active_game_directory: Some(invalid),
+            ..Default::default()
+        };
+        assert!(super::update_storage_paths_in(&defaults, change).is_err());
+        assert_eq!(std::fs::read(&defaults.storage_paths_file).unwrap(), saved);
+        assert_eq!(
+            super::AppPaths::resolve_in(&defaults)
+                .unwrap()
+                .minecraft_root,
+            defaults.minecraft_root
+        );
+    }
+    #[test]
+    fn selects_existing_game_root_without_nested_minecraft_and_persists_it() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        let game = root.path().join("existing").join(".minecraft");
+        std::fs::create_dir_all(game.join("versions")).unwrap();
+        let settings = super::StoragePathSettings {
+            game_directories: vec![super::GameDirectory {
+                path: game.clone(),
+                legacy_instances_directory: None,
+            }],
+            active_game_directory: Some(game.clone()),
+            ..Default::default()
+        };
+        let result = super::update_storage_paths_in(&defaults, settings).unwrap();
+        assert_eq!(result.paths.minecraft_root, game);
+        assert_eq!(
+            super::AppPaths::resolve_in(&defaults)
+                .unwrap()
+                .minecraft_root,
+            game
+        );
+        assert!(!game.join(".minecraft").exists());
+        assert!(!defaults.minecraft_root.exists());
+    }
+    #[test]
+    fn fresh_install_paths_are_inside_installation_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let installation = root.path().join("install");
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            installation.clone(),
+        );
+        assert_eq!(defaults.minecraft_root, installation.join(".minecraft"));
+        assert_eq!(
+            defaults.instances_dir,
+            installation
+                .join(".minecraft")
+                .join(".nacl")
+                .join("instances")
+        );
+        assert_eq!(defaults.cache_dir, installation.join("cache"));
+    }
     #[test]
     fn disabling_remembered_instance_clears_saved_selection() {
         let root = tempfile::tempdir().unwrap();
@@ -753,13 +1268,23 @@ mod tests {
     #[test]
     fn old_disabled_settings_do_not_restore_stale_selection_when_reenabled() {
         let root = tempfile::tempdir().unwrap();
-        let paths = super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        let paths =
+            super::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
         paths.initialize().unwrap();
-        std::fs::write(&paths.settings_file, r#"{"schemaVersion":1,"rememberLastInstance":false,"selectedInstanceId":"stale"}"#).unwrap();
+        std::fs::write(
+            &paths.settings_file,
+            r#"{"schemaVersion":1,"rememberLastInstance":false,"selectedInstanceId":"stale"}"#,
+        )
+        .unwrap();
         let mut settings = super::load_or_create_settings(&paths).unwrap();
         settings.remember_last_instance = true;
         super::save_settings(&paths, &settings).unwrap();
-        assert_eq!(super::load_or_create_settings(&paths).unwrap().selected_instance_id, None);
+        assert_eq!(
+            super::load_or_create_settings(&paths)
+                .unwrap()
+                .selected_instance_id,
+            None
+        );
     }
     #[test]
     fn unknown_default_page_falls_back_to_home_without_replacing_other_settings() {

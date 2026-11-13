@@ -2169,6 +2169,27 @@ button:focus-visible {
 }
 .update-notice span { flex: 1; }
 
+.game-root-picker {
+  width: 100%;
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 8px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 11px;
+}
+.game-directory-versions { margin-top: 32px; }
+.section-heading-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.section-heading-row h2 { margin: 0; font-size: 16px; font-weight: 500; }
+.discovered-version { display: flex; align-items: center; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.discovered-version-copy { display: grid; gap: 6px; min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.discovered-version-copy strong { font-size: 13px; font-weight: 500; }
+.discovered-version-copy small, .discovery-issues { color: var(--muted); font-size: 11px; line-height: 1.7; }
+.discovered-version select { max-width: 170px; padding: 8px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+.discovery-issues { margin-top: 16px; overflow-wrap: anywhere; }
+
 :root[data-density="compact"] .setting-row,
 :root[data-density="compact"] .data-row {
   min-height: 54px;

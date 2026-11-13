@@ -85,6 +85,8 @@ pub enum LaunchError {
     },
     MissingMainClass,
     MissingArguments,
+    ProfileResolution(String),
+    MissingNativeClassifier(String),
     JavaUnavailable(u16),
     Java(java::JavaError),
     JavaVersionMismatch {
@@ -125,6 +127,8 @@ impl fmt::Display for LaunchError {
             }
             Self::MissingMainClass => write!(formatter, "版本元数据缺少主类"),
             Self::MissingArguments => write!(formatter, "版本元数据缺少启动参数"),
+            Self::ProfileResolution(error) => write!(formatter, "无法解析版本配置：{error}"),
+            Self::MissingNativeClassifier(name) => write!(formatter, "缺少原生库分类 {name}"),
             Self::JavaUnavailable(major) => {
                 write!(formatter, "未找到兼容的 Java {major} 运行环境")
             }
@@ -330,15 +334,7 @@ pub fn launch_preflight_in(
         .into_iter()
         .find(|candidate| candidate.id == instance_id)
         .ok_or_else(|| InstanceError::InstanceNotFound(instance_id.to_owned()))?;
-    let game_directory = instance.game_path(paths)?;
-    let metadata_path = game_directory.join(format!("{}.json", instance.version_name()?));
-    let contents = fs::read_to_string(&metadata_path)
-        .map_err(|source| io_error("读取版本元数据", &metadata_path, source))?;
-    let metadata: VersionMetadata =
-        serde_json::from_str(&contents).map_err(|source| LaunchError::InvalidMetadata {
-            path: metadata_path,
-            source,
-        })?;
+    let metadata = inspect_launch_plan(paths, &instance)?.metadata;
     let required = metadata
         .java_version
         .as_ref()
@@ -429,45 +425,80 @@ fn offline_uuid(username: &str) -> String {
     bytes.iter().map(|value| format!("{value:02x}")).collect()
 }
 
-fn launch_game_in(
+/// Validates the selected profile and applicable local dependencies without starting Java.
+/// This is not evidence that the game or native libraries will run successfully.
+pub struct LaunchPlan {
+    pub game_directory: PathBuf,
+    pub client_path: PathBuf,
+    pub classpath: Vec<PathBuf>,
+    metadata: VersionMetadata,
+}
+
+pub fn inspect_launch_plan(
     paths: &AppPaths,
-    instance: InstanceConfig,
-    identity: LaunchIdentity,
-) -> Result<LaunchedGame, LaunchError> {
+    instance: &InstanceConfig,
+) -> Result<LaunchPlan, LaunchError> {
     if instance.installation.state != InstallationState::Ready {
         return Err(LaunchError::InstanceNotReady);
     }
-    let game_directory = instance.game_path(paths)?;
-    let metadata_id = instance.version_name()?;
-    let metadata_path = game_directory.join(format!("{metadata_id}.json"));
-    if !metadata_path.is_file() {
-        return Err(LaunchError::MissingVersionMetadata(metadata_path));
+    // Instance validation also enforces the managed/external source rules.
+    let expected_game_directory = instance.game_path(paths)?;
+    let resolved = crate::game_directory::resolve_profile(
+        &paths.minecraft_root,
+        instance.version_name()?,
+        instance.game_directory_mode,
+    )
+    .map_err(LaunchError::ProfileResolution)?;
+    let expected = expected_game_directory
+        .canonicalize()
+        .map_err(|source| io_error("读取游戏目录", &expected_game_directory, source))?;
+    if expected != resolved.game_directory {
+        return Err(LaunchError::ProfileResolution(
+            "实例工作目录与版本配置不一致".into(),
+        ));
     }
-    let metadata_contents = fs::read_to_string(&metadata_path)
-        .map_err(|source| io_error("读取版本元数据", &metadata_path, source))?;
-    let metadata: VersionMetadata = serde_json::from_str(&metadata_contents).map_err(|source| {
-        LaunchError::InvalidMetadata {
-            path: metadata_path.clone(),
-            source,
-        }
-    })?;
+    let metadata_path = instance
+        .version_path(paths)?
+        .join(format!("{}.json", instance.version_name()?));
+    let metadata: VersionMetadata =
+        serde_json::from_value(resolved.metadata).map_err(|source| {
+            LaunchError::InvalidMetadata {
+                path: metadata_path,
+                source,
+            }
+        })?;
     if metadata.main_class.is_empty() {
         return Err(LaunchError::MissingMainClass);
     }
-
-    let client_path = game_directory.join(format!("{metadata_id}.jar"));
-    if !client_path.is_file() {
-        return Err(LaunchError::MissingClient(client_path));
+    let index_id = &metadata.asset_index.id;
+    if index_id.is_empty()
+        || index_id == "."
+        || index_id == ".."
+        || index_id
+            .chars()
+            .any(|c| c.is_control() || "<>:\\/\"|?*".contains(c))
+    {
+        return Err(LaunchError::ProfileResolution("资源索引名称不安全".into()));
     }
-    let required_java = metadata
-        .java_version
-        .as_ref()
-        .map_or(8, |java| java.major_version);
-    let java = select_java(paths, &instance, required_java)?;
-    let instance_root = paths.instances_dir.join(&instance.id);
-    let natives_directory = instance_root.join(".nacl").join("natives");
-    prepare_natives(paths, &metadata.libraries, &natives_directory)?;
-
+    let index = paths
+        .assets_dir
+        .join("indexes")
+        .join(format!("{index_id}.json"));
+    let safe_index = paths
+        .assets_dir
+        .canonicalize()
+        .ok()
+        .zip(index.canonicalize().ok())
+        .zip(paths.minecraft_root.canonicalize().ok())
+        .is_some_and(|((assets, path), game_root)| {
+            assets.starts_with(game_root) && path.starts_with(assets) && path.is_file()
+        });
+    if !safe_index {
+        return Err(LaunchError::ProfileResolution(format!(
+            "缺少或无法安全读取资源索引 {}",
+            index.display()
+        )));
+    }
     let mut classpath = Vec::new();
     for library in &metadata.libraries {
         if !rules_allow(&library.rules, true)
@@ -477,11 +508,47 @@ fn launch_game_in(
             continue;
         }
         if let Some(artifact) = &library.downloads.artifact {
-            let path = checked_library_path(paths, &artifact.path)?;
-            classpath.push(path);
+            classpath.push(checked_library_path(paths, &artifact.path)?);
+        }
+        if let Some(classifier) = library.natives.get("windows") {
+            let classifier = classifier.replace("${arch}", windows_arch());
+            let artifact = library
+                .downloads
+                .classifiers
+                .get(&classifier)
+                .ok_or_else(|| LaunchError::MissingNativeClassifier(classifier.clone()))?;
+            checked_library_path(paths, &artifact.path)?;
         }
     }
-    classpath.push(client_path);
+    classpath.push(resolved.client_path.clone());
+    Ok(LaunchPlan {
+        game_directory: resolved.game_directory,
+        client_path: resolved.client_path,
+        classpath,
+        metadata,
+    })
+}
+fn launch_game_in(
+    paths: &AppPaths,
+    instance: InstanceConfig,
+    identity: LaunchIdentity,
+) -> Result<LaunchedGame, LaunchError> {
+    if instance.installation.state != InstallationState::Ready {
+        return Err(LaunchError::InstanceNotReady);
+    }
+    let plan = inspect_launch_plan(paths, &instance)?;
+    let game_directory = plan.game_directory;
+    let metadata_id = instance.version_name()?;
+    let metadata = plan.metadata;
+    let required_java = metadata
+        .java_version
+        .as_ref()
+        .map_or(8, |java| java.major_version);
+    let java = select_java(paths, &instance, required_java)?;
+    let instance_root = paths.instances_dir.join(&instance.id);
+    let natives_directory = instance_root.join(".nacl").join("natives");
+    prepare_natives(paths, &metadata.libraries, &natives_directory)?;
+    let classpath = plan.classpath;
     let classpath_value = std::env::join_paths(&classpath)
         .map_err(|source| {
             io_error(
@@ -787,7 +854,18 @@ fn checked_library_path(paths: &AppPaths, relative: &str) -> Result<PathBuf, Lau
         ));
     }
     let path = paths.libraries_dir.join(relative);
-    if !path.is_file() {
+    let root = paths
+        .libraries_dir
+        .canonicalize()
+        .map_err(|_| LaunchError::MissingLibrary(path.clone()))?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| LaunchError::MissingLibrary(path.clone()))?;
+    let game_root = paths
+        .minecraft_root
+        .canonicalize()
+        .map_err(|_| LaunchError::MissingLibrary(path.clone()))?;
+    if !root.starts_with(game_root) || !canonical.starts_with(&root) || !canonical.is_file() {
         return Err(LaunchError::MissingLibrary(path));
     }
     Ok(path)
@@ -1054,6 +1132,130 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> LaunchError
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launch_plan_skips_libraries_disallowed_for_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        let mut instance = crate::instance::create_instance_in(
+            &paths,
+            crate::instance::CreateInstanceRequest {
+                name: "flat".into(),
+                game_version: "1.20.1".into(),
+            },
+        )
+        .unwrap();
+        instance.installation.state = crate::instance::InstallationState::Ready;
+        let name = instance.version_name().unwrap();
+        let version = paths.minecraft_root.join("versions").join(name);
+        let metadata = serde_json::json!({"id":name,"mainClass":"Main","assetIndex":{"id":"x"},"arguments":{"game":[]},"libraries":[{"name":"org.example:linux-only:1","rules":[{"action":"allow","os":{"name":"linux"}}],"downloads":{"artifact":{"path":"missing.jar"}}}]});
+        std::fs::write(
+            version.join(format!("{name}.json")),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(version.join(format!("{name}.jar")), b"test").unwrap();
+        let index = paths.assets_dir.join("indexes/x.json");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(index, "{}").unwrap();
+        assert_eq!(
+            super::inspect_launch_plan(&paths, &instance)
+                .unwrap()
+                .classpath
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn managed_flat_profile_plans_in_version_directory_and_reports_missing_index() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        let mut instance = crate::instance::create_instance_in(
+            &paths,
+            crate::instance::CreateInstanceRequest {
+                name: "flat".into(),
+                game_version: "1.20.1".into(),
+            },
+        )
+        .unwrap();
+        instance.installation.state = crate::instance::InstallationState::Ready;
+        let name = instance.version_name().unwrap();
+        let version = paths.minecraft_root.join("versions").join(name);
+        std::fs::write(version.join(format!("{name}.json")), format!(r#"{{"id":"{name}","mainClass":"Main","assetIndex":{{"id":"x"}},"arguments":{{"game":[]}},"libraries":[]}}"#)).unwrap();
+        std::fs::write(version.join(format!("{name}.jar")), b"test").unwrap();
+        assert!(matches!(
+            super::inspect_launch_plan(&paths, &instance),
+            Err(super::LaunchError::ProfileResolution(_))
+        ));
+        let index = paths.assets_dir.join("indexes/x.json");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(index, "{}").unwrap();
+        let plan = super::inspect_launch_plan(&paths, &instance).unwrap();
+        assert_eq!(plan.game_directory, version.canonicalize().unwrap());
+        assert_eq!(
+            plan.classpath,
+            vec![version.join(format!("{name}.jar")).canonicalize().unwrap()]
+        );
+    }
+    #[test]
+    fn launch_plan_resolves_inherited_client_and_root_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        paths.initialize().unwrap();
+        let mut instance = crate::instance::create_instance_in(
+            &paths,
+            crate::instance::CreateInstanceRequest {
+                name: "child".into(),
+                game_version: "1.20.1".into(),
+            },
+        )
+        .unwrap();
+        instance.installation.state = crate::instance::InstallationState::Ready;
+        instance.source = crate::instance::InstanceSource::External;
+        instance.game_directory_mode = crate::game_directory::GameDirectoryChoice::Root;
+        let name = instance.version_name().unwrap();
+        let index = paths.assets_dir.join("indexes/x.json");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, "{}").unwrap();
+        let parent = paths.minecraft_root.join("versions/base");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(parent.join("base.json"), r#"{"id":"base","mainClass":"Main","assetIndex":{"id":"x"},"arguments":{"game":[]},"libraries":[{"name":"org.test:demo:1","downloads":{"artifact":{"path":"org/test/demo/1/demo-1.jar"}}}]}"#).unwrap();
+        std::fs::write(parent.join("base.jar"), b"test").unwrap();
+        let library = paths.libraries_dir.join("org/test/demo/1/demo-1.jar");
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::write(&library, b"test").unwrap();
+        let child = paths.minecraft_root.join("versions").join(name);
+        std::fs::write(
+            child.join(format!("{name}.json")),
+            format!(r#"{{"id":"{name}","inheritsFrom":"base"}}"#),
+        )
+        .unwrap();
+        let plan = super::inspect_launch_plan(&paths, &instance).unwrap();
+        assert_eq!(
+            plan.game_directory,
+            paths.minecraft_root.canonicalize().unwrap()
+        );
+        assert_eq!(
+            plan.client_path,
+            parent.join("base.jar").canonicalize().unwrap()
+        );
+        assert!(plan.classpath.contains(&library));
+        std::fs::remove_file(&library).unwrap();
+        assert!(matches!(
+            super::inspect_launch_plan(&paths, &instance),
+            Err(super::LaunchError::MissingLibrary(_))
+        ));
+    }
     #[test]
     fn disabled_compatibility_preflight_does_not_inspect_instance() {
         let root = tempfile::tempdir().unwrap();

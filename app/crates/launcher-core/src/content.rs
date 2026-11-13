@@ -814,7 +814,7 @@ where
         request.name.trim().to_string()
     };
 
-    let instance = installer::install_instance_controlled(
+    let instance = installer::install_instance_controlled_with_language(
         InstallInstanceRequest {
             name,
             version_id: index.dependencies["minecraft"].clone(),
@@ -827,6 +827,7 @@ where
             }
         },
         &control,
+        false,
     )?;
     let instance_id = instance.id.clone();
     let result = apply_modpack_archive(
@@ -1496,6 +1497,9 @@ where
         }
         extract_modpack_overrides(archive_path, &staging)?;
         move_staged_tree(&staging, &game_root)?;
+        let language = crate::data::load_or_create_settings(paths)?.default_game_language;
+        crate::language::initialize_default_language(&game_root, &language)
+            .map_err(|source| io_error("初始化整合包游戏语言", &game_root, source))?;
 
         let metadata_path = root.join(".nacl").join("modpack.json");
         let metadata_parent = metadata_path.parent().expect("metadata has parent");
@@ -2403,6 +2407,7 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> ContentErro
 #[cfg(test)]
 mod tests {
     use super::{
+        apply_modpack_archive,
         inspect_mod_file, modpack_loader, parse_fabric_metadata, parse_forge_metadata,
         safe_file_name, safe_relative_path, validate_modpack_index, ContentKind, ContentManifest,
         ModpackFile, ModpackIndex, CONTENT_SCHEMA_VERSION,
@@ -2412,6 +2417,36 @@ mod tests {
     use std::io::{Cursor, Write};
     use tempfile::NamedTempFile;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn modpack_options_preserve_language_or_receive_default() {
+        use crate::data::{load_or_create_download_settings, AppPaths};
+        use crate::instance::{create_instance_with_language_in, CreateInstanceRequest};
+        for (input, expected) in [
+            ("lang:ja_jp\ngamma:0.5\n", "lang:ja_jp\ngamma:0.5\n"),
+            ("gamma:0.5\n", "gamma:0.5\nlang:zh_cn\n"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = AppPaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
+            let instance = create_instance_with_language_in(&paths, CreateInstanceRequest {
+                name: "pack".into(), game_version: "1.21.1".into(),
+            }, false).unwrap();
+            let archive_path = temp.path().join("pack.mrpack");
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut archive = zip::ZipWriter::new(file);
+            archive.start_file("overrides/options.txt", SimpleFileOptions::default()).unwrap();
+            archive.write_all(input.as_bytes()).unwrap();
+            archive.finish().unwrap();
+            let index = ModpackIndex {
+                format_version: 1, game: "minecraft".into(), version_id: "1".into(),
+                name: "Pack".into(), summary: None, files: vec![], dependencies: HashMap::new(),
+            };
+            apply_modpack_archive(&paths, &load_or_create_download_settings(&paths).unwrap(),
+                &instance, &archive_path, &index, &|_| {},
+                &|| crate::downloader::DownloadControl::Running).unwrap();
+            assert_eq!(std::fs::read_to_string(instance.game_path(&paths).unwrap().join("options.txt")).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn rejects_unsafe_content_file_names() {

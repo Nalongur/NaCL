@@ -113,7 +113,7 @@ pub fn storage_report() -> Result<StorageReport, SystemError> {
     paths.initialize()?;
     Ok(StorageReport {
         configuration_bytes: directory_size(&paths.config_dir),
-        instance_bytes: directory_size(&paths.instances_dir),
+        instance_bytes: directory_size(&paths.minecraft_root),
         cache_bytes: directory_size(&paths.cache_dir),
         runtime_bytes: directory_size(&paths.runtimes_dir),
         log_bytes: directory_size(&paths.logs_dir),

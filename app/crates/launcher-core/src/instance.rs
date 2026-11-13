@@ -1,4 +1,5 @@
 use crate::data::{load_or_create_settings, save_settings, AppPaths, DataError, LauncherSettings};
+use crate::game_directory::GameDirectoryChoice;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -23,6 +24,10 @@ pub struct InstanceConfig {
     pub game_version: String,
     pub loader: LoaderConfig,
     pub game_directory: PathBuf,
+    #[serde(default)]
+    pub source: InstanceSource,
+    #[serde(default)]
+    pub game_directory_mode: GameDirectoryChoice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_directory: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -35,6 +40,14 @@ pub struct InstanceConfig {
     pub advanced: AdvancedSettings,
     #[serde(default)]
     pub installation: InstallationInfo,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstanceSource {
+    #[default]
+    Managed,
+    External,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -203,6 +216,7 @@ pub enum InstanceError {
     InvalidConfigStructure(PathBuf),
     InstanceNotFound(String),
     InvalidInstanceValue(&'static str),
+    External(String),
     SerializeConfig(serde_json::Error),
 }
 
@@ -227,6 +241,7 @@ impl fmt::Display for InstanceError {
             }
             Self::InstanceNotFound(id) => write!(formatter, "找不到实例 {id}"),
             Self::InvalidInstanceValue(message) => write!(formatter, "实例设置无效：{message}"),
+            Self::External(message) => write!(formatter, "无法添加外部版本：{message}"),
             Self::SerializeConfig(source) => write!(formatter, "无法序列化实例配置：{source}"),
         }
     }
@@ -258,6 +273,89 @@ pub fn select_instance(instance_id: String) -> InstanceResult<LauncherSettings> 
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
     select_instance_in(&paths, &instance_id)
+}
+
+pub fn import_game_version(version_directory: String, choice: GameDirectoryChoice) -> InstanceResult<InstanceConfig> {
+    let paths = AppPaths::resolve()?;
+    import_game_version_in(&paths, version_directory, choice)
+}
+
+pub fn import_game_version_in(paths: &AppPaths, version_directory: String, choice: GameDirectoryChoice) -> InstanceResult<InstanceConfig> {
+    if !safe_version_component(&version_directory) || version_directory.chars().count() > 64 {
+        return Err(InstanceError::InvalidInstanceValue("版本目录名称无效"));
+    }
+    let metadata = fs::symlink_metadata(&paths.instances_dir)
+        .map_err(|source| io_error("读取实例记录目录", &paths.instances_dir, source))?;
+    if !metadata.is_dir() || is_link(&metadata) {
+        return Err(InstanceError::InvalidInstanceValue("实例记录目录必须为普通目录"));
+    }
+    let lock_path = paths.instances_dir.join(".import.lock");
+    if let Ok(metadata) = fs::symlink_metadata(&lock_path) {
+        if !metadata.is_file() || is_link(&metadata) {
+            return Err(InstanceError::InvalidInstanceValue("导入锁必须为普通文件"));
+        }
+    }
+    let mut lock_options = fs::OpenOptions::new();
+    lock_options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        lock_options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = lock_options.open(&lock_path)
+        .map_err(|source| io_error("打开导入锁", &lock_path, source))?;
+    let lock_metadata = lock.metadata().map_err(|source| io_error("读取导入锁", &lock_path, source))?;
+    if !lock_metadata.is_file() || is_link(&lock_metadata) {
+        return Err(InstanceError::InvalidInstanceValue("导入锁必须为普通文件"));
+    }
+    lock.try_lock().map_err(|error| InstanceError::External(format!("导入正在进行或无法锁定记录目录：{error}")))?;
+    let report = crate::game_directory::discover(&paths.minecraft_root).map_err(InstanceError::External)?;
+    let found = report.versions.into_iter().find(|item| item.version_directory == version_directory)
+        .ok_or(InstanceError::InvalidInstanceValue("找不到有效的版本目录"))?;
+    crate::game_directory::resolve_profile(&paths.minecraft_root, &version_directory, choice)
+        .map_err(InstanceError::External)?;
+    let game_version = found.game_version.ok_or(InstanceError::InvalidInstanceValue("无法确定游戏基础版本"))?;
+    let kind = match found.loader.as_str() {
+        "vanilla" => GameLoader::Vanilla, "fabric" => GameLoader::Fabric,
+        "quilt" => GameLoader::Quilt, "forge" => GameLoader::Forge,
+        "neoforge" => GameLoader::NeoForge,
+        _ => return Err(InstanceError::InvalidInstanceValue("无法确定加载器")),
+    };
+    for existing in list_instances_in(paths)? {
+        if existing.version_directory.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(&version_directory)) {
+            if existing.source == InstanceSource::External && existing.game_directory_mode == choice {
+                return Ok(existing);
+            }
+            return Err(InstanceError::InvalidInstanceValue("版本目录已注册，不能更改已有实例目录模式"));
+        }
+    }
+    if list_deleted_instances_in(paths)?.iter().any(|item|
+        item.version_directory.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(&version_directory))) {
+        return Err(InstanceError::InvalidInstanceValue("版本已在回收区，请先恢复"));
+    }
+    let settings = load_or_create_settings(paths)?;
+    let id = Uuid::new_v4().simple().to_string();
+    let instance = InstanceConfig {
+        schema_version: SHARED_INSTANCE_SCHEMA_VERSION,
+        id: id.clone(), name: version_directory.clone(), game_version,
+        loader: LoaderConfig { kind, version: found.loader_version, profile_id: None },
+        game_directory: PathBuf::from("game"), source: InstanceSource::External,
+        game_directory_mode: choice, version_directory: Some(version_directory),
+        can_rollback: false, java: JavaSelection::Auto,
+        memory: MemorySettings { minimum_mb: 1024, maximum_mb: settings.default_memory_mb },
+        display: DisplaySettings { width: settings.default_window_width, height: settings.default_window_height, ..DisplaySettings::default() },
+        advanced: AdvancedSettings::default(),
+        installation: InstallationInfo { state: InstallationState::Ready, installed_epoch_ms: None },
+    };
+    validate_instance(&instance)?;
+    let staging = tempfile::Builder::new().prefix(".import-").tempdir_in(&paths.instances_dir)
+        .map_err(|source| io_error("创建导入记录暂存目录", &paths.instances_dir, source))?;
+    let config = staging.path().join("instance.json");
+    fs::write(&config, serde_json::to_vec_pretty(&instance).map_err(InstanceError::SerializeConfig)?)
+        .map_err(|source| io_error("写入导入记录", &config, source))?;
+    move_directory(staging.path(), &paths.instances_dir.join(&id), "完成导入记录")?;
+    Ok(instance)
 }
 
 pub fn update_instance(instance: InstanceConfig) -> InstanceResult<InstanceConfig> {
@@ -369,7 +467,7 @@ pub fn list_instances_in(paths: &AppPaths) -> InstanceResult<Vec<InstanceConfig>
         if !valid_layout_schema(&instance)
             || instance.id != folder_name.to_string_lossy()
             || !valid_version_directory(&instance)
-            || !valid_loader_config(&instance.loader)
+            || !valid_loader_for_instance(&instance)
             || instance.game_directory != Path::new("game")
         {
             return Err(InstanceError::InvalidConfigStructure(config_path));
@@ -417,6 +515,12 @@ fn valid_version_directory(instance: &InstanceConfig) -> bool {
 }
 
 fn valid_layout_schema(instance: &InstanceConfig) -> bool {
+    if instance.source == InstanceSource::External && (instance.version_directory.is_none() || instance.can_rollback) {
+        return false;
+    }
+    if instance.source == InstanceSource::Managed && instance.game_directory_mode != GameDirectoryChoice::Version {
+        return false;
+    }
     if instance.version_directory.is_some() {
         instance.schema_version == SHARED_INSTANCE_SCHEMA_VERSION
     } else {
@@ -446,7 +550,7 @@ impl InstanceConfig {
             .ok_or(InstanceError::InvalidInstanceValue("请先迁移旧实例"))
     }
 
-    pub(crate) fn game_path(&self, paths: &AppPaths) -> InstanceResult<PathBuf> {
+    pub(crate) fn version_path(&self, paths: &AppPaths) -> InstanceResult<PathBuf> {
         let versions = paths.minecraft_root.join("versions");
         let path = versions.join(self.version_name()?);
         if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
@@ -460,6 +564,15 @@ impl InstanceConfig {
             return Err(InstanceError::InvalidInstanceValue("共享游戏目录路径不安全"));
         }
         Ok(path)
+    }
+
+    pub(crate) fn game_path(&self, paths: &AppPaths) -> InstanceResult<PathBuf> {
+        let version = self.version_path(paths)?;
+        if self.source == InstanceSource::External && self.game_directory_mode == GameDirectoryChoice::Root {
+            Ok(paths.minecraft_root.clone())
+        } else {
+            Ok(version)
+        }
     }
 
     pub(crate) fn cached_profile(&self) -> &str {
@@ -613,6 +726,9 @@ fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCon
 
 fn rollback_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceConfig> {
     let mut instance = find_instance_in(paths, id)?;
+    if instance.source == InstanceSource::External {
+        return Err(InstanceError::InvalidInstanceValue("外部版本不能回退"));
+    }
     let record = paths.instances_dir.join(id);
     let game = record.join("game");
     if !instance.can_rollback || instance.version_directory.is_none() {
@@ -704,6 +820,14 @@ pub fn create_instance_in(
     paths: &AppPaths,
     request: CreateInstanceRequest,
 ) -> InstanceResult<InstanceConfig> {
+    create_instance_with_language_in(paths, request, true)
+}
+
+pub(crate) fn create_instance_with_language_in(
+    paths: &AppPaths,
+    request: CreateInstanceRequest,
+    initialize_language: bool,
+) -> InstanceResult<InstanceConfig> {
     paths.initialize()?;
     let mut launcher_settings = load_or_create_settings(paths)?;
 
@@ -733,9 +857,15 @@ pub fn create_instance_in(
         .map_err(|source| io_error("创建实例暂存目录", &staging_dir, source))?;
 
     let mut created_game_dir = false;
+    let mut initialized_options = false;
     let result = (|| {
         fs::create_dir(&game_dir).map_err(|source| io_error("创建游戏目录", &game_dir, source))?;
         created_game_dir = true;
+        if initialize_language {
+            crate::language::initialize_default_language(&game_dir, &launcher_settings.default_game_language)
+                .map_err(|source| io_error("初始化游戏语言", &game_dir, source))?;
+            initialized_options = true;
+        }
 
         let instance = InstanceConfig {
             schema_version: SHARED_INSTANCE_SCHEMA_VERSION,
@@ -744,6 +874,8 @@ pub fn create_instance_in(
             game_version: game_version.to_owned(),
             loader: LoaderConfig::vanilla(),
             game_directory: PathBuf::from("game"),
+            source: InstanceSource::Managed,
+            game_directory_mode: GameDirectoryChoice::Version,
             version_directory: Some(version_directory),
             can_rollback: false,
             java: JavaSelection::Auto,
@@ -774,6 +906,7 @@ pub fn create_instance_in(
 
     if result.is_err() {
         if created_game_dir {
+            if initialized_options { let _ = fs::remove_file(game_dir.join("options.txt")); }
             let _ = fs::remove_dir(&game_dir);
         }
         let rollback_path = if final_dir.is_dir() {
@@ -799,7 +932,8 @@ pub fn update_instance_in(
     }
 
     let current = find_instance_in(paths, &instance.id)?;
-    if instance.version_directory != current.version_directory || instance.can_rollback != current.can_rollback {
+    if instance.version_directory != current.version_directory || instance.can_rollback != current.can_rollback
+        || instance.source != current.source || instance.game_directory_mode != current.game_directory_mode {
         return Err(InstanceError::InvalidInstanceValue("实例路径已变化，请重新加载实例"));
     }
     persist_instance_config(&instance_dir, &config_path, &instance)?;
@@ -811,6 +945,9 @@ pub fn duplicate_instance_in(
     instance_id: &str,
 ) -> InstanceResult<InstanceConfig> {
     let source = find_instance_in(paths, instance_id)?;
+    if source.source == InstanceSource::External {
+        return Err(InstanceError::InvalidInstanceValue("请在原启动器中复制外部版本后再添加"));
+    }
 
     let id = Uuid::new_v4().simple().to_string();
     let staging_dir = paths.instances_dir.join(format!(".create-{id}"));
@@ -842,6 +979,9 @@ pub fn duplicate_instance_in(
         let game_staging = tempfile::Builder::new().prefix(".nacl-").tempdir_in(&versions)
             .map_err(|error| io_error("创建副本暂存目录", &versions, error))?;
         copy_tree(&source_game, game_staging.path(), &excluded_refs, false)?;
+        let language = load_or_create_settings(paths)?.default_game_language;
+        crate::language::initialize_default_language(game_staging.path(), &language)
+            .map_err(|source| io_error("初始化副本游戏语言", game_staging.path(), source))?;
         if is_legacy && legacy_state.is_dir() {
             let state = game_staging.path().join(".nacl");
             fs::create_dir_all(&state).map_err(|error| io_error("创建实例状态目录", &state, error))?;
@@ -907,8 +1047,9 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
             "回收区已有相同标识的实例",
         ));
     }
-    let shared_game = instance.version_directory.as_ref()
-        .map(|_| instance.game_path(paths)).transpose()?;
+    let shared_game = if instance.source == InstanceSource::Managed {
+        instance.version_directory.as_ref().map(|_| instance.game_path(paths)).transpose()?
+    } else { None };
     let parked = instance_dir.join(".shared-game");
     if let Some(game) = &shared_game {
         move_directory(game, &parked, "移出共享游戏目录")?;
@@ -944,8 +1085,9 @@ pub fn restore_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResul
             "实例目录已存在，无法恢复",
         ));
     }
-    let shared_game = instance.version_directory.as_ref()
-        .map(|name| paths.minecraft_root.join("versions").join(name));
+    let shared_game = if instance.source == InstanceSource::Managed {
+        instance.version_directory.as_ref().map(|name| paths.minecraft_root.join("versions").join(name))
+    } else { None };
     let parked = source.join(".shared-game");
     if let Some(game) = &shared_game {
         move_directory(&parked, game, "恢复共享游戏目录")?;
@@ -1022,7 +1164,7 @@ fn io_error(action: &'static str, path: &std::path::Path, source: io::Error) -> 
 
 fn validate_instance(instance: &InstanceConfig) -> InstanceResult<()> {
     if !valid_layout_schema(instance)
-        || !valid_loader_config(&instance.loader)
+        || !valid_loader_for_instance(instance)
         || instance.game_directory != Path::new("game")
         || !valid_version_directory(instance)
         || instance.id.len() != 32
@@ -1120,6 +1262,15 @@ fn valid_loader_config(loader: &LoaderConfig) -> bool {
     }
 }
 
+fn valid_loader_for_instance(instance: &InstanceConfig) -> bool {
+    if instance.source == InstanceSource::Managed {
+        return valid_loader_config(&instance.loader);
+    }
+    instance.loader.profile_id.is_none()
+        && instance.loader.version.as_deref().is_none_or(valid_loader_value)
+        && (instance.loader.kind != GameLoader::Vanilla || instance.loader.version.is_none())
+}
+
 fn valid_loader_value(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1140,19 +1291,136 @@ mod tests {
     use crate::data::{load_or_create_settings, save_settings, AppPaths};
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temporary_paths() -> (PathBuf, AppPaths) {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after Unix epoch")
-            .as_nanos();
+        let suffix = uuid::Uuid::new_v4().simple();
         let root = std::env::temp_dir().join(format!(
             "nacl-instance-test-{}-{suffix}",
             std::process::id()
         ));
         let paths = AppPaths::from_roots(root.join("roaming"), root.join("local"));
         (root, paths)
+    }
+
+    #[test]
+    fn import_external_version_preserves_game_files_on_delete_and_restore() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        let version = paths.minecraft_root.join("versions/1.20.1");
+        fs::create_dir_all(&version).unwrap();
+        let metadata = br#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","assetIndex":{"id":"1.20"},"arguments":{"game":[]},"libraries":[]}"#;
+        fs::write(version.join("1.20.1.json"), metadata).unwrap();
+        fs::write(version.join("1.20.1.jar"), b"jar").unwrap();
+        fs::write(paths.minecraft_root.join("options.txt"), b"lang:en_us\n").unwrap();
+        let record = super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Root).unwrap();
+        assert_eq!(record.game_version, "1.20.1");
+        assert_eq!(record.game_path(&paths).unwrap().canonicalize().unwrap(), paths.minecraft_root.canonicalize().unwrap());
+        assert_eq!(super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Root).unwrap().id, record.id);
+        assert!(super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Version).is_err());
+        let mut modified = record.clone();
+        modified.game_directory_mode = crate::game_directory::GameDirectoryChoice::Version;
+        assert!(update_instance_in(&paths, modified).is_err());
+        let mut modified = record.clone();
+        modified.source = super::InstanceSource::Managed;
+        assert!(update_instance_in(&paths, modified).is_err());
+        assert!(duplicate_instance_in(&paths, &record.id).is_err());
+        delete_instance_in(&paths, &record.id).unwrap();
+        assert_eq!(fs::read(version.join("1.20.1.json")).unwrap(), metadata);
+        assert_eq!(fs::read(version.join("1.20.1.jar")).unwrap(), b"jar");
+        assert_eq!(fs::read(paths.minecraft_root.join("options.txt")).unwrap(), b"lang:en_us\n");
+        restore_instance_in(&paths, &record.id).unwrap();
+        assert_eq!(fs::read(version.join("1.20.1.json")).unwrap(), metadata);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_external_imports_do_not_create_duplicate_records() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        let version = paths.minecraft_root.join("versions/1.20.1");
+        fs::create_dir_all(&version).unwrap();
+        fs::write(version.join("1.20.1.json"), br#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","assetIndex":{"id":"1.20"},"arguments":{"game":[]},"libraries":[]}"#).unwrap();
+        fs::write(version.join("1.20.1.jar"), b"jar").unwrap();
+        let paths = std::sync::Arc::new(paths);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16).map(|_| {
+            let paths = paths.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Version)
+            })
+        }).collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let records = list_instances_in(&paths).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(results.iter().any(Result::is_ok));
+        for result in results {
+            match result {
+                Ok(instance) => assert_eq!(instance.id, records[0].id),
+                Err(super::InstanceError::External(message)) => assert!(message.contains("无法锁定记录目录")),
+                Err(error) => panic!("unexpected import error: {error}"),
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_rejects_non_file_lock_path() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        fs::create_dir(paths.instances_dir.join(".import.lock")).unwrap();
+        let error = super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Version).unwrap_err();
+        assert!(error.to_string().contains("导入锁必须为普通文件"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_symlink_lock_without_touching_target() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&target, paths.instances_dir.join(".import.lock")).unwrap();
+        assert!(super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Version).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_modded_version_without_fabricating_loader_version() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        for name in ["1.20.1", "模组版本"] {
+            fs::create_dir_all(paths.minecraft_root.join("versions").join(name)).unwrap();
+        }
+        let base = paths.minecraft_root.join("versions/1.20.1");
+        fs::write(base.join("1.20.1.json"), br#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","assetIndex":{"id":"1.20"},"arguments":{"game":[]},"libraries":[]}"#).unwrap();
+        fs::write(base.join("1.20.1.jar"), b"jar").unwrap();
+        let child = paths.minecraft_root.join("versions/模组版本");
+        fs::write(child.join("模组版本.json"), br#"{"id":"custom","inheritsFrom":"1.20.1","mainClass":"net.fabricmc.loader.Main","libraries":[]}"#).unwrap();
+        let imported = super::import_game_version_in(&paths, "模组版本".into(), crate::game_directory::GameDirectoryChoice::Version).unwrap();
+        assert_eq!(imported.loader.kind, super::GameLoader::Fabric);
+        assert_eq!(imported.loader.version, None);
+        assert_eq!(imported.loader.profile_id, None);
+        assert_eq!(imported.game_version, "1.20.1");
+        assert_eq!(imported.game_path(&paths).unwrap().canonicalize().unwrap(), child.canonicalize().unwrap());
+        assert_eq!(list_instances_in(&paths).unwrap()[0].id, imported.id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_unresolved_external_profile_without_creating_record() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        let version = paths.minecraft_root.join("versions/broken");
+        fs::create_dir_all(&version).unwrap();
+        fs::write(version.join("broken.json"), br#"{"id":"broken","mainClass":"unknown.Main"}"#).unwrap();
+        assert!(super::import_game_version_in(&paths, "broken".into(), crate::game_directory::GameDirectoryChoice::Version).is_err());
+        assert!(list_instances_in(&paths).unwrap().is_empty());
+        assert!(!version.join("options.txt").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1173,7 +1441,7 @@ mod tests {
         let copy = duplicate_instance_in(&paths, &legacy.id).unwrap();
         let copied_game = copy.game_path(&paths).unwrap();
         assert!(copied_game.starts_with(paths.minecraft_root.join("versions")));
-        assert_eq!(fs::read_to_string(copied_game.join("options.txt")).unwrap(), "legacy settings");
+        assert_eq!(fs::read_to_string(copied_game.join("options.txt")).unwrap(), "legacy settings\nlang:zh_cn\n");
         assert_eq!(fs::read_to_string(legacy_game.join("options.txt")).unwrap(), "legacy settings");
         assert_eq!(list_instances_in(&paths).unwrap().iter().find(|i| i.id == legacy.id).unwrap(), &legacy);
         fs::remove_dir_all(root).unwrap();
@@ -1188,6 +1456,8 @@ mod tests {
             game_version: "1.21".to_string(),
             loader: LoaderConfig::vanilla(),
             game_directory: PathBuf::from("game"),
+            source: super::InstanceSource::Managed,
+            game_directory_mode: crate::game_directory::GameDirectoryChoice::Version,
             version_directory: None,
             can_rollback: false,
             java: JavaSelection::Auto,
@@ -1240,6 +1510,25 @@ mod tests {
                 .starts_with(".create-")));
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    #[test]
+    fn new_instance_uses_default_language_and_copy_keeps_players_choice() {
+        let (root, paths) = temporary_paths();
+        paths.initialize().unwrap();
+        let mut settings = load_or_create_settings(&paths).unwrap();
+        settings.default_game_language = "ja_jp".to_string();
+        save_settings(&paths, &settings).unwrap();
+        let created = create_instance_in(&paths, CreateInstanceRequest {
+            name: "Language".to_string(), game_version: "1.21.1".to_string(),
+        }).unwrap();
+        let options = created.game_path(&paths).unwrap().join("options.txt");
+        assert_eq!(fs::read_to_string(&options).unwrap(), "lang:ja_jp\n");
+        fs::write(&options, "lang:en_us\n").unwrap();
+        let copy = duplicate_instance_in(&paths, &created.id).unwrap();
+        assert_eq!(fs::read_to_string(copy.game_path(&paths).unwrap().join("options.txt")).unwrap(), "lang:en_us\n");
+        assert_eq!(fs::read_to_string(options).unwrap(), "lang:en_us\n");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1449,7 +1738,7 @@ mod tests {
                     .join("options.txt")
             )
             .expect("world files should remain recoverable"),
-            "guiScale:3"
+            "guiScale:3\nlang:zh_cn\n"
         );
         let restored = restore_instance_in(&paths, &duplicate.id).expect("instance should restore");
         assert_eq!(restored, duplicate);

@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createAccounts } from "./modules/accounts";
 import { createSettingsStore } from "./modules/settings";
+import { createStorageController } from "./modules/storage";
 import { createLauncherEvents } from "./modules/launcherEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -19,10 +20,13 @@ import InstanceSettingsDrawer from "./components/InstanceSettingsDrawer.vue";
 import LogDetailDrawer from "./components/LogDetailDrawer.vue";
 import ModpackInstallDrawer from "./components/ModpackInstallDrawer.vue";
 import SettingsSectionPanel from "./components/SettingsSectionPanel.vue";
+import GameDirectoryVersionsPanel from "./components/GameDirectoryVersionsPanel.vue";
 import brandIcon from "./assets/brand/nacl-icon.svg";
 import type {
   DiagnosticReport,
   DownloadSettings,
+  DiscoveredGameVersion,
+  GameDirectoryDiscovery,
   InstallProgress,
   InstanceTab,
   JavaRuntime,
@@ -73,6 +77,7 @@ interface AppBootstrap {
   storagePaths: StoragePathSettings;
   settings: LauncherSettings;
   downloadSettings: DownloadSettings;
+  gameLanguages: Array<[string, string]>;
 }
 
 function initialTheme(): Theme {
@@ -116,6 +121,7 @@ const launcherStore = createSettingsStore<LauncherSettings>({
   manageRuntimes: true,
   compatibilityWarnings: true,
   defaultMemoryMb: 4096,
+  defaultGameLanguage: "zh_cn",
   defaultWindowWidth: 1280,
   defaultWindowHeight: 720,
   logLevel: "info",
@@ -137,12 +143,23 @@ const downloadStore = createSettingsStore<DownloadSettings>({
 }, settings => invoke<DownloadSettings>("update_download_settings", { settings }), () => settingsBackendAvailable.value);
 const { settings: downloadSettings, error: downloadSaveError } = downloadStore;
 const downloadSaveState = computed(() => downloadStore.saving.value ? "saving" : "idle");
-const appPaths = ref<AppBootstrap["paths"] | null>(null);
-const storagePaths = ref<StoragePathSettings>({
-  schemaVersion: 1,
-  instancesDirectory: null,
-  cacheDirectory: null,
-});
+const gameLanguages = ref<Array<[string, string]>>([]);
+const storageController = createStorageController(
+  settings => invoke<StoragePathConfiguration>("update_storage_paths", { settings }),
+  {
+    canChange: () => settingsBackendAvailable.value && installState.value === "idle"
+      && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value,
+    changed: async () => {
+      selectedInstanceId.value = null;
+      instanceEditorOpen.value = false;
+      await Promise.all([loadInstances(), loadStorage(), loadDeletedInstances()]);
+      versionCatalog.value = null;
+      versionState.value = "idle";
+      await loadGameDirectoryVersions();
+    },
+  },
+);
+const { paths: appPaths, settings: storagePaths, busy: storageBusy, error: storagePathError } = storageController;
 const instances = ref<LauncherInstance[]>([]);
 const deletedInstances = ref<LauncherInstance[]>([]);
 const deletedInstancesError = ref("");
@@ -150,6 +167,14 @@ const deletedInstancesBusy = ref(false);
 const showDeletedInstances = ref(false);
 const selectedInstanceId = ref<string | null>(null);
 const instancesState = ref<"loading" | "ready" | "unavailable">("loading");
+const gameDirectoryDiscovery = ref<GameDirectoryDiscovery | null>(null);
+const discoveryState = ref<"idle" | "loading" | "ready" | "error">("idle");
+const discoveryError = ref("");
+const importingVersion = ref<string | null>(null);
+const gameDirectoryChoices = ref<Record<string, "root" | "version">>({});
+let discoveryGeneration = 0;
+const discoveredVersions = computed(() => (gameDirectoryDiscovery.value?.versions ?? [])
+  .filter(version => !instances.value.some(instance => instance.versionDirectory?.toLowerCase() === version.versionDirectory.toLowerCase())));
 const installPanelOpen = ref(false);
 const modpackPanelOpen = ref(false);
 const downloadContentBrowserOpen = ref(false);
@@ -917,46 +942,64 @@ async function openDirectory(
   }
 }
 
-async function applyStoragePaths(next: StoragePathSettings) {
-  maintenanceState.value = "working";
-  settingsSaveError.value = "";
+async function browseStorageDirectory(target: "instances" | "cache") {
   try {
-    const configuration = await invoke<StoragePathConfiguration>("update_storage_paths", {
-      settings: next,
+    const selected = await open({
+      multiple: false,
+      directory: true,
+      title: target === "instances" ? "选择 .minecraft 游戏根目录" : "选择共享缓存保存目录",
+      defaultPath: target === "instances" ? appPaths.value?.minecraftRoot : appPaths.value?.cacheDir,
     });
-    appPaths.value = configuration.paths;
-    storagePaths.value = configuration.storagePaths;
-    await Promise.all([loadInstances(), loadStorage()]);
-    versionCatalog.value = null;
-    versionState.value = "idle";
-    maintenanceState.value = "done";
+    if (!selected) return;
+    if (target === "instances") await storageController.addGameDirectory(selected);
+    else await storageController.setCacheDirectory(selected);
   } catch (error) {
-    maintenanceState.value = "error";
-    settingsSaveError.value = typeof error === "string" ? error : "无法更新存储目录";
+    storagePathError.value = typeof error === "string" ? error : "无法选择存储目录";
   }
 }
 
-async function browseStorageDirectory(target: "instances" | "cache") {
-  const selected = await open({
-    multiple: false,
-    directory: true,
-    title: target === "instances" ? "选择游戏实例安装目录" : "选择共享缓存保存目录",
-    defaultPath: target === "instances" ? appPaths.value?.instancesDir : appPaths.value?.cacheDir,
-  });
-  if (!selected) return;
-  await applyStoragePaths({
-    ...storagePaths.value,
-    instancesDirectory: target === "instances" ? selected : storagePaths.value.instancesDirectory,
-    cacheDirectory: target === "cache" ? selected : storagePaths.value.cacheDirectory,
-  });
+async function resetStorageDirectory(target: "instances" | "cache") {
+  if (target === "cache") await storageController.setCacheDirectory(null);
 }
 
-async function resetStorageDirectory(target: "instances" | "cache") {
-  await applyStoragePaths({
-    ...storagePaths.value,
-    instancesDirectory: target === "instances" ? null : storagePaths.value.instancesDirectory,
-    cacheDirectory: target === "cache" ? null : storagePaths.value.cacheDirectory,
-  });
+async function loadGameDirectoryVersions() {
+  const generation = ++discoveryGeneration;
+  discoveryState.value = "loading";
+  discoveryError.value = "";
+  gameDirectoryDiscovery.value = null;
+  try {
+    const report = await invoke<GameDirectoryDiscovery>("discover_game_versions");
+    if (disposed || generation !== discoveryGeneration) return;
+    gameDirectoryDiscovery.value = report;
+    gameDirectoryChoices.value = Object.fromEntries(report.versions.map(version =>
+      [version.versionDirectory, version.recommendedGameDirectory ?? "root"]));
+    discoveryState.value = "ready";
+  } catch (error) {
+    if (disposed || generation !== discoveryGeneration) return;
+    discoveryError.value = typeof error === "string" ? error : "无法识别游戏目录中的版本";
+    discoveryState.value = "error";
+  }
+}
+
+async function addDiscoveredVersion(version: DiscoveredGameVersion) {
+  if (importingVersion.value || storageBusy.value) return;
+  importingVersion.value = version.versionDirectory;
+  discoveryError.value = "";
+  try {
+    const instance = await invoke<LauncherInstance>("import_game_version", {
+      gameRoot: appPaths.value?.minecraftRoot,
+      versionDirectory: version.versionDirectory,
+      gameDirectoryChoice: gameDirectoryChoices.value[version.versionDirectory] ?? "root",
+    });
+    if (disposed) return;
+    instances.value = [...instances.value.filter(item => item.id !== instance.id), instance]
+      .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    selectInstance(instance, false);
+  } catch (error) {
+    if (!disposed) discoveryError.value = typeof error === "string" ? error : "添加已有版本失败";
+  } finally {
+    if (!disposed) importingVersion.value = null;
+  }
 }
 
 async function copyDiagnostics() {
@@ -1149,7 +1192,9 @@ async function deleteSelectedInstance() {
     instanceSaveError.value = "游戏正在运行，无法移动此实例到回收区";
     return;
   }
-  if (!window.confirm(`将实例“${instance.name}”及其存档移到回收区？共享目录中的 PCL 版本也会移出。`)) return;
+  if (!window.confirm(instance.source === "external"
+    ? `移除“${instance.name}”的 NaCL 记录？原版本文件、存档和 PCL 配置会保留。`
+    : `将实例“${instance.name}”及其存档移到回收区？共享目录中的 PCL 版本也会移出。`)) return;
   instanceSaveState.value = "saving";
   try {
     const settings = await invoke<LauncherSettings>("delete_instance", {
@@ -1347,8 +1392,8 @@ async function loadAppBootstrap() {
     if (disposed) return;
     launcherSettings.value = bootstrap.settings;
     downloadSettings.value = bootstrap.downloadSettings;
-    appPaths.value = bootstrap.paths;
-    storagePaths.value = bootstrap.storagePaths;
+    storageController.hydrate({ paths: bootstrap.paths, storagePaths: bootstrap.storagePaths });
+    gameLanguages.value = bootstrap.gameLanguages;
     theme.value = bootstrap.settings.theme;
     selectedInstanceId.value = bootstrap.settings.rememberLastInstance ? bootstrap.settings.selectedInstanceId : null;
     setPage(["home", "instances", "downloads"].includes(bootstrap.settings.defaultPage) ? bootstrap.settings.defaultPage : "home");
@@ -1465,6 +1510,7 @@ onMounted(async () => {
   }
   if (disposed) return;
   void checkLauncherUpdates();
+  if (settingsBackendAvailable.value) void loadGameDirectoryVersions();
   if (launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
   else javaDetectionState.value = "ready";
   void loadMemoryReport();
@@ -1473,9 +1519,11 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
   disposed = true;
+  discoveryGeneration++;
   accounts.dispose();
   launcherStore.dispose();
   downloadStore.dispose();
+  storageController.dispose();
   launcherEvents.stop();
 });
 
@@ -1568,6 +1616,12 @@ watch(
       <div>
         <div class="context-title">{{ pageContext.title }}</div>
         <div class="context-label">{{ pageContext.label }}</div>
+        <select v-if="(currentPage === 'home' || currentPage === 'instances') && storagePaths.gameDirectories.length > 1"
+          class="game-root-picker" aria-label="当前游戏目录" :title="appPaths?.minecraftRoot" :value="storagePaths.activeGameDirectory"
+          :disabled="storageBusy || launchState !== 'idle' || installState !== 'idle'"
+          @change="storageController.selectGameDirectory(($event.target as HTMLSelectElement).value)">
+          <option v-for="directory in storagePaths.gameDirectories" :key="directory.path" :value="directory.path">{{ directory.path }}</option>
+        </select>
         <div v-if="currentPage === 'home' || currentPage === 'instances'" class="instance-list">
           <button
             v-for="instance in instances"
@@ -1670,6 +1724,7 @@ watch(
       </div>
       <div v-if="settingsSaveError && currentPage !== 'settings'" class="inline-error" role="alert">{{ settingsSaveError }}</div>
       <div v-if="bootstrapError" class="inline-error" role="alert">{{ bootstrapError }}</div>
+      <div v-if="storagePathError && currentPage !== 'settings'" class="inline-error" role="alert">{{ storagePathError }}</div>
       <div v-if="launchWarning && (currentPage === 'home' || currentPage === 'instances')" class="muted-note" role="status">{{ launchWarning }}</div>
       <div v-if="updateCheckError && currentPage === 'settings' && settingsSection === 'general'" class="muted-note">{{ updateCheckError }}</div>
       <Transition name="page" mode="out-in">
@@ -2231,8 +2286,8 @@ watch(
         <SettingsSectionPanel
           :settings="launcherSettings"
           :section="settingsSection"
-          :saving="settingsSaveState === 'saving' || maintenanceState === 'working'"
-          :error="settingsSaveError || bootstrapError"
+          :saving="settingsSaveState === 'saving' || maintenanceState === 'working' || storageBusy || !settingsBackendAvailable"
+          :error="settingsSaveError || storagePathError || bootstrapError"
           :java-runtimes="javaRuntimes"
           :java-detection-state="javaDetectionState"
           :java-download-state="javaDownloadState"
@@ -2241,6 +2296,7 @@ watch(
           :memory-state="memoryState"
           :paths="appPaths"
           :storage-paths="storagePaths"
+          :game-languages="gameLanguages"
           @update="updateLauncherSettings"
           @open-directory="openDirectory"
           @clean-downloads="cleanTemporaryDownloads"
@@ -2249,7 +2305,13 @@ watch(
           @install-java="installManagedJava"
           @browse-storage="browseStorageDirectory"
           @reset-storage="resetStorageDirectory"
+          @select-game-directory="storageController.selectGameDirectory"
         />
+        <GameDirectoryVersionsPanel v-if="settingsSection === 'storage'"
+          :versions="discoveredVersions" :issues="gameDirectoryDiscovery?.issues ?? []" :choices="gameDirectoryChoices"
+          :loading="discoveryState === 'loading'" :busy="storageBusy || importingVersion !== null || !settingsBackendAvailable"
+          :error="discoveryError" @refresh="loadGameDirectoryVersions" @add="addDiscoveredVersion"
+          @choose="(version, choice) => gameDirectoryChoices[version] = choice" />
       </section>
 
       <section v-else :key="`help-${helpSection}`" class="content feature-page">

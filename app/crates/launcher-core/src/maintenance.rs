@@ -92,6 +92,7 @@ pub enum MaintenanceError {
         source: serde_json::Error,
     },
     Archive(String),
+    UnsupportedOperation(&'static str),
 }
 
 impl fmt::Display for MaintenanceError {
@@ -113,6 +114,7 @@ impl fmt::Display for MaintenanceError {
                 write!(formatter, "JSON 文件 {} 无效：{source}", path.display())
             }
             Self::Archive(message) => write!(formatter, "实例导出失败：{message}"),
+            Self::UnsupportedOperation(message) => formatter.write_str(message),
         }
     }
 }
@@ -232,6 +234,9 @@ where
 {
     let paths = paths()?;
     let instance = instance_by_id(&paths, instance_id)?;
+    if instance.source == instance::InstanceSource::External {
+        return Err(MaintenanceError::UnsupportedOperation("已有游戏版本由原启动器维护，请使用原启动器补全文件"));
+    }
     let before = scan_instance_files_in(&paths, &instance)?;
     let settings = load_or_create_settings(&paths)?;
     let previous_selection = settings.selected_instance_id;
@@ -475,7 +480,19 @@ pub fn export_instance(
     destination: PathBuf,
 ) -> Result<ExportInstanceReport, MaintenanceError> {
     let paths = paths()?;
+    export_instance_in(&paths, instance_id, destination)
+}
+
+pub fn export_instance_in(
+    paths: &AppPaths,
+    instance_id: &str,
+    destination: PathBuf,
+) -> Result<ExportInstanceReport, MaintenanceError> {
     let instance = instance_by_id(&paths, instance_id)?;
+    if instance.source == instance::InstanceSource::External
+        && instance.game_directory_mode == crate::game_directory::GameDirectoryChoice::Root {
+        return Err(MaintenanceError::UnsupportedOperation("此版本使用共享游戏目录，不能作为单个实例导出；请使用原启动器导出"));
+    }
     let root = instance.game_path(&paths)?;
     let destination = if destination.extension().and_then(|value| value.to_str()) == Some("zip") {
         destination
@@ -514,11 +531,11 @@ pub fn export_instance(
     })
 }
 
-fn scan_instance_files_in(
+pub fn scan_instance_files_in(
     paths: &AppPaths,
     instance: &InstanceConfig,
 ) -> Result<InstanceFileReport, MaintenanceError> {
-    let game = instance.game_path(paths)?;
+    let game = instance.version_path(paths)?;
     scan_game_files(paths, instance, &game)
 }
 
@@ -564,6 +581,16 @@ fn scan_game_files(
         }
         Err(source) => return Err(io_error("读取版本元数据", &metadata_path, source)),
     };
+    let (metadata_contents, client_path) = if instance.source == instance::InstanceSource::External {
+        let resolved = crate::game_directory::resolve_profile(
+            &paths.minecraft_root, metadata_id, instance.game_directory_mode,
+        ).map_err(MaintenanceError::InvalidMetadata)?;
+        (serde_json::to_string(&resolved.metadata).map_err(|source| MaintenanceError::Json {
+            path: metadata_path.clone(), source,
+        })?, resolved.client_path)
+    } else {
+        (metadata_contents, game.join(format!("{metadata_id}.jar")))
+    };
     let metadata: VersionMetadata = match serde_json::from_str(&metadata_contents) {
         Ok(metadata) => metadata,
         Err(source) => {
@@ -581,7 +608,7 @@ fn scan_game_files(
     insert_expected(
         &mut expected,
         ExpectedFile {
-            path: game.join(format!("{metadata_id}.jar")),
+            path: client_path,
             category: "client",
             sha1: metadata.downloads.client.sha1.clone(),
             size: metadata.downloads.client.size,

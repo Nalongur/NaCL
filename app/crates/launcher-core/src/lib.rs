@@ -5,6 +5,8 @@ pub mod downloader;
 pub mod installer;
 pub mod instance;
 pub mod java;
+pub mod language;
+pub mod game_directory;
 pub mod launch;
 pub mod loaders;
 pub mod logs;

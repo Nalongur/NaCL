@@ -279,6 +279,19 @@ where
     F: Fn(InstallProgress) + Sync + Send,
     C: Fn() -> InstallControl + Sync + Send,
 {
+    install_instance_controlled_with_language(request, progress, control, true)
+}
+
+pub(crate) fn install_instance_controlled_with_language<F, C>(
+    request: InstallInstanceRequest,
+    progress: F,
+    control: C,
+    initialize_language: bool,
+) -> Result<InstanceConfig, InstallError>
+where
+    F: Fn(InstallProgress) + Sync + Send,
+    C: Fn() -> InstallControl + Sync + Send,
+{
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
     let download_settings = load_or_create_download_settings(&paths)?;
@@ -559,12 +572,13 @@ where
         download_engine: DownloadEngine::Streaming,
         active_connections: 0,
     });
-    let mut instance = instance::create_instance_in(
+    let mut instance = instance::create_instance_with_language_in(
         &paths,
         CreateInstanceRequest {
             name: request.name,
             game_version: request.version_id,
         },
+        initialize_language,
     )?;
     instance.loader = loader_config;
     instance.installation.state = InstallationState::Ready;

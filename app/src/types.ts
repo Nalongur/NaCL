@@ -44,6 +44,7 @@ export interface LauncherSettings {
   manageRuntimes: boolean;
   compatibilityWarnings: boolean;
   defaultMemoryMb: number;
+  defaultGameLanguage: string;
   defaultWindowWidth: number;
   defaultWindowHeight: number;
   logLevel: "error" | "warn" | "info" | "debug";
@@ -76,6 +77,8 @@ export interface LauncherInstance {
   gameDirectory: string;
   versionDirectory?: string;
   canRollback?: boolean;
+  source?: "managed" | "external";
+  gameDirectoryMode?: "root" | "version";
   java: { mode: "auto" } | { mode: "custom"; path: string };
   memory: {
     minimumMb: number;
@@ -149,6 +152,8 @@ export interface StoragePathSettings {
   schemaVersion: number;
   instancesDirectory: string | null;
   cacheDirectory: string | null;
+  gameDirectories: Array<{ path: string; legacyInstancesDirectory: string | null }>;
+  activeGameDirectory: string | null;
 }
 
 export interface AppPaths {
@@ -173,6 +178,24 @@ export interface AppPaths {
 export interface StoragePathConfiguration {
   paths: AppPaths;
   storagePaths: StoragePathSettings;
+}
+
+export interface DiscoveredGameVersion {
+  versionDirectory: string;
+  metadataId: string;
+  loader: string;
+  loaderVersion: string | null;
+  gameVersion: string | null;
+  recommendedGameDirectory: "root" | "version" | null;
+  inheritsFrom: string | null;
+  clientPath: string | null;
+  issues: string[];
+}
+
+export interface GameDirectoryDiscovery {
+  root: string;
+  versions: DiscoveredGameVersion[];
+  issues: Array<{ entry: string; message: string }>;
 }
 
 export interface MinecraftVersion {
