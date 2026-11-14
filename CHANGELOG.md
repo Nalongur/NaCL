@@ -20,8 +20,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Connected stable-release notices, system notifications, local failure diagnostics and launcher-log maintenance to their settings.
 - Fixed Java discovery gating, preferred-path errors, display parameters and download-policy consumers; extracted account, persistence and event lifecycle modules and added Windows CI.
 - Development remains under review; the application version is still 0.5.0. Local portable, NSIS and MSI builds and executable path-privacy checks passed; real-account, notification-display, remote CI and installation acceptance remain pending.
-- 已知未修复：默认游戏或缓存无法初始化时，界面尚缺可用的存储恢复入口。详见[开发状态](docs/DEVELOPMENT-STATUS.md)。
-- Known issue: the UI cannot yet recover storage paths when the default game or cache directory fails to initialize. See the [development status](docs/DEVELOPMENT-STATUS.md).
+- 增加启动失败时独立的存储恢复入口，可同时改选游戏根和缓存，保留旧登记；坏配置禁止覆盖。隔离权限拒绝的核心恢复通过，完整桌面闭环仍待验收。详见[开发状态](docs/DEVELOPMENT-STATUS.md)。
+- Added storage recovery after startup failure, changing the game root and cache together while retaining registrations and protecting malformed configuration. Core recovery passed an isolated write-permission denial test; the full desktop flow remains to be verified. See the [development status](docs/DEVELOPMENT-STATUS.md).
 
 ## [0.5.0] - 2026-11-13
 
