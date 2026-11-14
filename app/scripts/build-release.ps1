@@ -15,6 +15,16 @@ if ($PSBoundParameters.ContainsKey('ArtifactsDirectory')) {
     if ([string]::IsNullOrWhiteSpace($ArtifactsDirectory)) { throw 'ArtifactsDirectory cannot be empty.' }
     $candidate = if ([IO.Path]::IsPathRooted($ArtifactsDirectory)) { $ArtifactsDirectory } else { Join-Path $appDir $ArtifactsDirectory }
     $customArtifacts = [IO.Path]::GetFullPath($candidate).TrimEnd('\', '/')
+    $ancestor = $customArtifacts
+    while ($ancestor) {
+        $entry = Get-Item -LiteralPath $ancestor -Force -ErrorAction SilentlyContinue
+        if ($entry -and ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'ArtifactsDirectory cannot use a symbolic link or junction in its path.'
+        }
+        $parent = [IO.Path]::GetDirectoryName($ancestor)
+        if (-not $parent -or $parent -eq $ancestor) { break }
+        $ancestor = $parent
+    }
     $protected = @(
         (Join-Path $appDir 'src'), (Join-Path $appDir 'src-tauri'),
         (Join-Path $appDir 'crates'), (Join-Path $repoDir '.git')

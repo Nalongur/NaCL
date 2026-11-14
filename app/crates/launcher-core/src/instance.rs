@@ -972,7 +972,7 @@ pub fn duplicate_instance_in(
         let metadata = source.version_directory.as_ref()
             .map(|name| source_game.join(format!("{name}.json")))
             .unwrap_or_else(|| paths.versions_dir.join(format!("{}.json", source.cached_profile())));
-        let asset_index = read_language_asset_index(paths, &metadata);
+        let asset_index = crate::language::read_language_asset_index(&paths.assets_dir, &metadata);
         let mut duplicate = source;
         duplicate.id.clone_from(&id);
         duplicate.schema_version = SHARED_INSTANCE_SCHEMA_VERSION;
@@ -1024,23 +1024,6 @@ pub fn duplicate_instance_in(
         let _ = fs::remove_dir_all(rollback_path);
     }
     result
-}
-
-fn read_language_asset_index(paths: &AppPaths, metadata: &Path) -> Option<String> {
-    let metadata_info = fs::symlink_metadata(metadata).ok()?;
-    if !metadata_info.file_type().is_file() || metadata_info.len() > 8 * 1024 * 1024 { return None; }
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(metadata).ok()?).ok()?;
-    let id = value.pointer("/assetIndex/id")?.as_str()?;
-    if id.is_empty() || id == "." || id == ".." || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return None; }
-    let index_dir = paths.assets_dir.join("indexes");
-    let path = index_dir.join(format!("{id}.json"));
-    let info = fs::symlink_metadata(&path).ok()?;
-    if !info.file_type().is_file() || info.len() > 32 * 1024 * 1024 { return None; }
-    let asset_root = fs::canonicalize(&paths.assets_dir).ok()?;
-    let canonical_dir = fs::canonicalize(&index_dir).ok()?;
-    let canonical_path = fs::canonicalize(&path).ok()?;
-    if !canonical_dir.starts_with(&asset_root) || canonical_path.parent() != Some(canonical_dir.as_path()) { return None; }
-    fs::read_to_string(canonical_path).ok()
 }
 
 pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult<LauncherSettings> {

@@ -11,6 +11,24 @@ pub fn validate_default_language(value: &str) -> bool {
     DEFAULT_LANGUAGES.iter().any(|(code, _)| *code == value)
 }
 
+/// Read only a regular, bounded index contained in the selected assets directory.
+pub(crate) fn read_language_asset_index(assets_dir: &Path, metadata: &Path) -> Option<String> {
+    let metadata_info = fs::symlink_metadata(metadata).ok()?;
+    if !metadata_info.is_file() || is_link(&metadata_info) || metadata_info.len() > 8 * 1024 * 1024 { return None; }
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(metadata).ok()?).ok()?;
+    let id = value.pointer("/assetIndex/id")?.as_str()?;
+    if id.is_empty() || id == "." || id == ".." || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return None; }
+    let index_dir = assets_dir.join("indexes");
+    let path = index_dir.join(format!("{id}.json"));
+    let info = fs::symlink_metadata(&path).ok()?;
+    if !info.is_file() || is_link(&info) || info.len() > 32 * 1024 * 1024 { return None; }
+    let asset_root = fs::canonicalize(assets_dir).ok()?;
+    let canonical_dir = fs::canonicalize(&index_dir).ok()?;
+    let canonical_path = fs::canonicalize(&path).ok()?;
+    if !canonical_dir.starts_with(&asset_root) || canonical_path.parent() != Some(canonical_dir.as_path()) { return None; }
+    fs::read_to_string(canonical_path).ok()
+}
+
 pub fn initialize_default_language(game_dir: &Path, language: &str) -> io::Result<()> {
     if !validate_default_language(language) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported language"));
