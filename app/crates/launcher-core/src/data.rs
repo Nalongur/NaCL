@@ -424,6 +424,22 @@ pub struct StoragePathConfiguration {
     pub storage_paths: StoragePathSettings,
 }
 
+/// Read the existing storage selection without initializing or modifying directories.
+pub fn read_storage_path_configuration() -> DataResult<StoragePathConfiguration> {
+    read_storage_path_configuration_in(&AppPaths::installation_defaults()?)
+}
+
+pub fn read_storage_path_configuration_in(
+    defaults: &AppPaths,
+) -> DataResult<StoragePathConfiguration> {
+    let storage_paths = load_storage_paths(defaults)?;
+    let paths = defaults.clone().with_storage_paths(&storage_paths);
+    Ok(StoragePathConfiguration {
+        paths,
+        storage_paths,
+    })
+}
+
 pub fn update_storage_paths(settings: StoragePathSettings) -> DataResult<StoragePathConfiguration> {
     let defaults = AppPaths::installation_defaults()?;
     update_storage_paths_in(&defaults, settings)
@@ -433,6 +449,8 @@ pub fn update_storage_paths_in(
     defaults: &AppPaths,
     mut settings: StoragePathSettings,
 ) -> DataResult<StoragePathConfiguration> {
+    // Validate the previous file before replacing it; unreadable or corrupt state is not a reset request.
+    load_storage_paths(defaults)?;
     if settings.schema_version != STORAGE_PATHS_SCHEMA_VERSION {
         return Err(DataError::InvalidSettingsValue("不支持的存储路径配置版本"));
     }
@@ -497,7 +515,32 @@ fn verify_storage_writable(paths: &AppPaths) -> DataResult<()> {
 }
 
 fn load_storage_paths(defaults: &AppPaths) -> DataResult<StoragePathSettings> {
-    if !defaults.storage_paths_file.is_file() {
+    let missing = match fs::symlink_metadata(&defaults.storage_paths_file) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = metadata.file_type().is_symlink();
+            if !metadata.is_file() || is_reparse {
+                return Err(DataError::InvalidSettingsValue(
+                    "存储路径配置必须是普通文件",
+                ));
+            }
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(source) => {
+            return Err(io_error(
+                "inspect storage paths",
+                &defaults.storage_paths_file,
+                source,
+            ))
+        }
+    };
+    if missing {
         let mut settings = StoragePathSettings::default();
         settings.game_directories.push(GameDirectory {
             path: defaults.minecraft_root.clone(),
@@ -1007,6 +1050,110 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> DataError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_only_storage_preserves_legacy_registration_without_rewriting() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        std::fs::create_dir_all(&defaults.config_dir).unwrap();
+        let legacy = root.path().join("old-instances");
+        let old = serde_json::json!({"schemaVersion": 1, "instancesDirectory": legacy, "cacheDirectory": null}).to_string();
+        std::fs::write(&defaults.storage_paths_file, &old).unwrap();
+        let configuration = super::read_storage_path_configuration_in(&defaults).unwrap();
+        assert!(configuration
+            .storage_paths
+            .game_directories
+            .iter()
+            .any(|entry| entry.path == legacy.join(".minecraft")
+                && entry.legacy_instances_directory.as_deref() == Some(legacy.as_path())));
+        assert_eq!(
+            std::fs::read_to_string(&defaults.storage_paths_file).unwrap(),
+            old
+        );
+        assert!(!legacy.exists());
+    }
+    #[test]
+    fn corrupted_storage_cannot_be_read_or_overwritten_by_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            root.path().join("install"),
+        );
+        std::fs::create_dir_all(&defaults.config_dir).unwrap();
+        let damaged = b"{broken storage";
+        std::fs::write(&defaults.storage_paths_file, damaged).unwrap();
+        assert!(super::read_storage_path_configuration_in(&defaults).is_err());
+        let game = root.path().join("recovery/.minecraft");
+        let cache = root.path().join("recovery/cache");
+        let next = super::StoragePathSettings {
+            game_directories: vec![super::GameDirectory {
+                path: game.clone(),
+                legacy_instances_directory: None,
+            }],
+            active_game_directory: Some(game),
+            cache_directory: Some(cache),
+            ..Default::default()
+        };
+        assert!(super::update_storage_paths_in(&defaults, next).is_err());
+        assert_eq!(
+            std::fs::read(&defaults.storage_paths_file).unwrap(),
+            damaged
+        );
+    }
+    #[test]
+    fn reads_blocked_defaults_without_writes_and_recovers_with_both_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".minecraft"), b"blocked-game").unwrap();
+        std::fs::write(install.join("cache"), b"blocked-cache").unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+            install.clone(),
+        );
+        std::fs::create_dir_all(&defaults.config_dir).unwrap();
+        let original_settings = br#"{"schemaVersion":1,"theme":"light"}"#;
+        std::fs::write(&defaults.settings_file, original_settings).unwrap();
+        let current = super::read_storage_path_configuration_in(&defaults).unwrap();
+        assert_eq!(current.paths.minecraft_root, install.join(".minecraft"));
+        assert_eq!(current.paths.cache_dir, install.join("cache"));
+        assert_eq!(current.storage_paths.game_directories.len(), 1);
+        assert!(!defaults.storage_paths_file.exists());
+        assert_eq!(
+            std::fs::read(&defaults.settings_file).unwrap(),
+            original_settings
+        );
+        let game = root.path().join("recovery").join(".minecraft");
+        let cache = root.path().join("recovery").join("cache");
+        let mut next = current.storage_paths;
+        next.game_directories.push(super::GameDirectory {
+            path: game.clone(),
+            legacy_instances_directory: None,
+        });
+        next.active_game_directory = Some(game.clone());
+        next.cache_directory = Some(cache.clone());
+        super::update_storage_paths_in(&defaults, next).unwrap();
+        let resumed = super::AppPaths::resolve_in(&defaults).unwrap();
+        assert_eq!(resumed.minecraft_root, game);
+        assert_eq!(resumed.cache_dir, cache);
+        assert_eq!(
+            std::fs::read(install.join(".minecraft")).unwrap(),
+            b"blocked-game"
+        );
+        assert_eq!(
+            std::fs::read(install.join("cache")).unwrap(),
+            b"blocked-cache"
+        );
+        assert_eq!(
+            std::fs::read(&defaults.settings_file).unwrap(),
+            original_settings
+        );
+    }
     #[cfg(windows)]
     #[test]
     fn rejects_junction_alias_before_creating_any_game_root() {

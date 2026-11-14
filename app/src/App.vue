@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createAccounts } from "./modules/accounts";
 import { createSettingsStore } from "./modules/settings";
 import { createStorageController } from "./modules/storage";
+import { createStorageRecovery } from "./modules/storageRecovery";
 import { createLauncherEvents } from "./modules/launcherEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -21,6 +22,7 @@ import LogDetailDrawer from "./components/LogDetailDrawer.vue";
 import ModpackInstallDrawer from "./components/ModpackInstallDrawer.vue";
 import SettingsSectionPanel from "./components/SettingsSectionPanel.vue";
 import GameDirectoryVersionsPanel from "./components/GameDirectoryVersionsPanel.vue";
+import StorageRecoveryPanel from "./components/StorageRecoveryPanel.vue";
 import brandIcon from "./assets/brand/nacl-icon.svg";
 import type {
   DiagnosticReport,
@@ -101,6 +103,7 @@ const memoryReport = ref<MemoryReport | null>(null);
 const memoryState = ref<"loading" | "ready" | "unavailable">("loading");
 const settingsBackendAvailable = ref(false);
 const bootstrapError = ref("");
+const applicationInitializing = ref(false);
 const availableUpdate = ref<{ version: string; releaseUrl: string } | null>(null);
 const updateCheckError = ref("");
 const launcherStore = createSettingsStore<LauncherSettings>({
@@ -147,7 +150,7 @@ const gameLanguages = ref<Array<[string, string]>>([]);
 const storageController = createStorageController(
   settings => invoke<StoragePathConfiguration>("update_storage_paths", { settings }),
   {
-    canChange: () => settingsBackendAvailable.value && installState.value === "idle"
+    canChange: () => settingsBackendAvailable.value && !applicationInitializing.value && installState.value === "idle"
       && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,
     changed: async () => {
       selectedInstanceId.value = null;
@@ -160,6 +163,14 @@ const storageController = createStorageController(
   },
 );
 const { paths: appPaths, settings: storagePaths, busy: storageBusy, error: storagePathError } = storageController;
+const storageRecovery = createStorageRecovery({
+  read: () => invoke<StoragePathConfiguration>("read_storage_path_configuration"),
+  persist: settings => invoke<StoragePathConfiguration>("update_storage_paths", { settings }),
+  restart: initializeApplication,
+  canChange: () => !applicationInitializing.value && installState.value === "idle"
+    && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,
+});
+const { configuration: recoveryConfiguration, busy: recoveryBusy, error: recoveryError, saved: recoverySaved } = storageRecovery;
 const instances = ref<LauncherInstance[]>([]);
 const deletedInstances = ref<LauncherInstance[]>([]);
 const deletedInstancesError = ref("");
@@ -1395,10 +1406,10 @@ async function loadMemoryReport() {
   }
 }
 
-async function loadAppBootstrap() {
+async function loadAppBootstrap(): Promise<boolean> {
   try {
     const bootstrap = await invoke<AppBootstrap>("bootstrap_app");
-    if (disposed) return;
+    if (disposed) return false;
     launcherSettings.value = bootstrap.settings;
     downloadSettings.value = bootstrap.downloadSettings;
     storageController.hydrate({ paths: bootstrap.paths, storagePaths: bootstrap.storagePaths });
@@ -1408,9 +1419,43 @@ async function loadAppBootstrap() {
     setPage(["home", "instances", "downloads"].includes(bootstrap.settings.defaultPage) ? bootstrap.settings.defaultPage : "home");
     settingsBackendAvailable.value = true;
     bootstrapError.value = "";
+    return true;
   } catch (error) {
     settingsBackendAvailable.value = false;
-    bootstrapError.value = `${typeof error === "string" ? error : "读取配置失败"}。设置写入已禁用，原文件保留；请修复配置后重新启动。`;
+    bootstrapError.value = `${typeof error === "string" ? error : "读取配置失败"}。普通设置写入已禁用，原文件保留。可检查下方存储目录，或修复配置后重新读取。`;
+    return false;
+  }
+}
+
+async function initializeApplication(): Promise<boolean> {
+  if (disposed || applicationInitializing.value) return false;
+  applicationInitializing.value = true;
+  try {
+    if (!await loadAppBootstrap()) {
+      instancesState.value = "unavailable";
+      javaDetectionState.value = "unavailable";
+      if (!disposed) await storageRecovery.load();
+      return false;
+    }
+    if (disposed) return false;
+    await syncInstallStatus();
+    if (disposed) return false;
+    await loadInstances();
+    if (disposed) return false;
+    await loadDeletedInstances();
+    if (disposed) return false;
+    await loadOfflineProfile();
+    if (disposed) return false;
+    await loadMicrosoftAccount();
+    if (disposed) return false;
+    await Promise.all([loadStorage(), loadGameDirectoryVersions()]);
+    if (disposed) return false;
+    void checkLauncherUpdates();
+    if (launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
+    else javaDetectionState.value = "ready";
+    return true;
+  } finally {
+    applicationInitializing.value = false;
   }
 }
 
@@ -1500,17 +1545,7 @@ onMounted(async () => {
     window.addEventListener("keydown", handleGlobalKeydown);
     await launcherEvents.start();
     if (disposed) return;
-    await loadAppBootstrap();
-    if (disposed) return;
-    await syncInstallStatus();
-    if (disposed) return;
-    await loadInstances();
-    if (disposed) return;
-    await loadDeletedInstances();
-    if (disposed) return;
-    await loadOfflineProfile();
-    if (disposed) return;
-    await loadMicrosoftAccount();
+    await initializeApplication();
   } finally {
     await nextTick();
     if (!disposed) window.requestAnimationFrame(() => {
@@ -1518,10 +1553,6 @@ onMounted(async () => {
     });
   }
   if (disposed) return;
-  void checkLauncherUpdates();
-  if (settingsBackendAvailable.value) void loadGameDirectoryVersions();
-  if (launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
-  else javaDetectionState.value = "ready";
   void loadMemoryReport();
 });
 
@@ -1533,6 +1564,7 @@ onBeforeUnmount(() => {
   launcherStore.dispose();
   downloadStore.dispose();
   storageController.dispose();
+  storageRecovery.dispose();
   launcherEvents.stop();
 });
 
@@ -1627,7 +1659,7 @@ watch(
         <div class="context-label">{{ pageContext.label }}</div>
         <select v-if="(currentPage === 'home' || currentPage === 'instances') && storagePaths.gameDirectories.length > 1"
           class="game-root-picker" aria-label="当前游戏目录" :title="appPaths?.minecraftRoot" :value="storagePaths.activeGameDirectory"
-          :disabled="storageBusy || importingVersion !== null || launchState !== 'idle' || installState !== 'idle'"
+          :disabled="applicationInitializing || storageBusy || importingVersion !== null || launchState !== 'idle' || installState !== 'idle'"
           @change="storageController.selectGameDirectory(($event.target as HTMLSelectElement).value)">
           <option v-for="directory in storagePaths.gameDirectories" :key="directory.path" :value="directory.path">{{ directory.path }}</option>
         </select>
@@ -1733,6 +1765,9 @@ watch(
       </div>
       <div v-if="settingsSaveError && currentPage !== 'settings'" class="inline-error" role="alert">{{ settingsSaveError }}</div>
       <div v-if="bootstrapError" class="inline-error" role="alert">{{ bootstrapError }}</div>
+      <StorageRecoveryPanel v-if="bootstrapError" :configuration="recoveryConfiguration"
+        :busy="recoveryBusy || applicationInitializing" :error="recoveryError" :saved="recoverySaved"
+        @restore="storageRecovery.restore" @retry="initializeApplication" />
       <div v-if="storagePathError && currentPage !== 'settings'" class="inline-error" role="alert">{{ storagePathError }}</div>
       <div v-if="launchWarning && (currentPage === 'home' || currentPage === 'instances')" class="muted-note" role="status">{{ launchWarning }}</div>
       <div v-if="updateCheckError && currentPage === 'settings' && settingsSection === 'general'" class="muted-note">{{ updateCheckError }}</div>
@@ -2296,7 +2331,7 @@ watch(
         <SettingsSectionPanel
           :settings="launcherSettings"
           :section="settingsSection"
-          :saving="settingsSaveState === 'saving' || maintenanceState === 'working' || storageBusy || importingVersion !== null || !settingsBackendAvailable"
+          :saving="applicationInitializing || settingsSaveState === 'saving' || maintenanceState === 'working' || storageBusy || importingVersion !== null || !settingsBackendAvailable"
           :error="settingsSaveError || storagePathError || bootstrapError"
           :java-runtimes="javaRuntimes"
           :java-detection-state="javaDetectionState"
@@ -2319,7 +2354,7 @@ watch(
         />
         <GameDirectoryVersionsPanel v-if="settingsSection === 'storage'"
           :versions="discoveredVersions" :issues="gameDirectoryDiscovery?.issues ?? []" :choices="gameDirectoryChoices"
-          :loading="discoveryState === 'loading'" :busy="storageBusy || importingVersion !== null || !settingsBackendAvailable"
+          :loading="discoveryState === 'loading'" :busy="applicationInitializing || storageBusy || importingVersion !== null || !settingsBackendAvailable"
           :error="discoveryError" @refresh="loadGameDirectoryVersions" @add="addDiscoveredVersion"
           @choose="(version, choice) => gameDirectoryChoices[version] = choice" />
       </section>

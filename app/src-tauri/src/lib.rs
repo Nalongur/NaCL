@@ -382,6 +382,11 @@ fn storage_report() -> Result<launcher_core::system::StorageReport, String> {
 }
 
 #[tauri::command]
+fn read_storage_path_configuration() -> Result<launcher_core::data::StoragePathConfiguration, String> {
+    launcher_core::data::read_storage_path_configuration().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn update_storage_paths(
     install: tauri::State<'_, InstallTaskState>,
     content: tauri::State<'_, ContentTaskState>,
@@ -977,6 +982,7 @@ pub fn run() {
             update_content_batch,
             update_download_settings,
             update_storage_paths,
+            read_storage_path_configuration,
             discover_game_versions,
             import_game_version,
             update_settings
