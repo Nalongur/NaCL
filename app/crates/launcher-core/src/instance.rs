@@ -862,7 +862,7 @@ pub(crate) fn create_instance_with_language_in(
         fs::create_dir(&game_dir).map_err(|source| io_error("创建游戏目录", &game_dir, source))?;
         created_game_dir = true;
         if initialize_language {
-            crate::language::initialize_default_language(&game_dir, &launcher_settings.default_game_language)
+            crate::language::initialize_default_language_for_version(&game_dir, &launcher_settings.default_game_language, game_version, None)
                 .map_err(|source| io_error("初始化游戏语言", &game_dir, source))?;
             initialized_options = true;
         }
@@ -969,6 +969,10 @@ pub fn duplicate_instance_in(
         let excluded_refs: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
         let legacy_state = paths.instances_dir.join(&source.id).join(".nacl");
         let is_legacy = source.version_directory.is_none();
+        let metadata = source.version_directory.as_ref()
+            .map(|name| source_game.join(format!("{name}.json")))
+            .unwrap_or_else(|| paths.versions_dir.join(format!("{}.json", source.cached_profile())));
+        let asset_index = read_language_asset_index(paths, &metadata);
         let mut duplicate = source;
         duplicate.id.clone_from(&id);
         duplicate.schema_version = SHARED_INSTANCE_SCHEMA_VERSION;
@@ -980,7 +984,7 @@ pub fn duplicate_instance_in(
             .map_err(|error| io_error("创建副本暂存目录", &versions, error))?;
         copy_tree(&source_game, game_staging.path(), &excluded_refs, false)?;
         let language = load_or_create_settings(paths)?.default_game_language;
-        crate::language::initialize_default_language(game_staging.path(), &language)
+        crate::language::initialize_default_language_for_version(game_staging.path(), &language, &duplicate.game_version, asset_index.as_deref())
             .map_err(|source| io_error("初始化副本游戏语言", game_staging.path(), source))?;
         if is_legacy && legacy_state.is_dir() {
             let state = game_staging.path().join(".nacl");
@@ -1020,6 +1024,23 @@ pub fn duplicate_instance_in(
         let _ = fs::remove_dir_all(rollback_path);
     }
     result
+}
+
+fn read_language_asset_index(paths: &AppPaths, metadata: &Path) -> Option<String> {
+    let metadata_info = fs::symlink_metadata(metadata).ok()?;
+    if !metadata_info.file_type().is_file() || metadata_info.len() > 8 * 1024 * 1024 { return None; }
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(metadata).ok()?).ok()?;
+    let id = value.pointer("/assetIndex/id")?.as_str()?;
+    if id.is_empty() || id == "." || id == ".." || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return None; }
+    let index_dir = paths.assets_dir.join("indexes");
+    let path = index_dir.join(format!("{id}.json"));
+    let info = fs::symlink_metadata(&path).ok()?;
+    if !info.file_type().is_file() || info.len() > 32 * 1024 * 1024 { return None; }
+    let asset_root = fs::canonicalize(&paths.assets_dir).ok()?;
+    let canonical_dir = fs::canonicalize(&index_dir).ok()?;
+    let canonical_path = fs::canonicalize(&path).ok()?;
+    if !canonical_dir.starts_with(&asset_root) || canonical_path.parent() != Some(canonical_dir.as_path()) { return None; }
+    fs::read_to_string(canonical_path).ok()
 }
 
 pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult<LauncherSettings> {
@@ -1281,6 +1302,21 @@ fn valid_loader_value(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_snapshot_without_language_uses_source_asset_index_format() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let source = super::create_instance_in(&paths, super::CreateInstanceRequest { name: "snapshot".into(), game_version: "16w20a".into() }).unwrap();
+        let source_game = source.game_path(&paths).unwrap();
+        fs::write(source_game.join("options.txt"), "gamma:0.5\n").unwrap();
+        fs::write(source_game.join(format!("{}.json", source.version_name().unwrap())), r#"{"assetIndex":{"id":"snapshot-index"}}"#).unwrap();
+        fs::create_dir_all(paths.assets_dir.join("indexes")).unwrap();
+        fs::write(paths.assets_dir.join("indexes/snapshot-index.json"), r#"{"objects":{"minecraft/lang/zh_CN.lang":{}}}"#).unwrap();
+        let copy = super::duplicate_instance_in(&paths, &source.id).unwrap();
+        assert_eq!(fs::read_to_string(copy.game_path(&paths).unwrap().join("options.txt")).unwrap(), "gamma:0.5\nlang:zh_CN\n");
+        assert_eq!(fs::read_to_string(source_game.join("options.txt")).unwrap(), "gamma:0.5\n");
+    }
     use super::{
         create_instance_in, delete_instance_in, duplicate_instance_in, list_deleted_instances_in,
         list_instances_in, permanently_delete_instance_in, restore_instance_in, select_instance_in,

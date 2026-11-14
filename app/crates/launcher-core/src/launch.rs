@@ -434,6 +434,45 @@ pub struct LaunchPlan {
     metadata: VersionMetadata,
 }
 
+/// Converts a validated Windows DOS/UNC path for Java without changing filesystem checks.
+pub fn java_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let is_unc = wide.len() >= unc.len()
+            && wide
+                .iter()
+                .zip(&unc)
+                .all(|(&a, &b)| a == b || (a >= 97 && a <= 122 && a - 32 == b));
+        let result = if is_unc {
+            [vec![b'\\' as u16, b'\\' as u16], wide[unc.len()..].to_vec()].concat()
+        } else if wide.starts_with(&prefix)
+            && wide.len() >= 7
+            && ((wide[4] >= b'A' as u16 && wide[4] <= b'Z' as u16)
+                || (wide[4] >= b'a' as u16 && wide[4] <= b'z' as u16))
+            && wide[5] == b':' as u16
+            && wide[6] == b'\\' as u16
+        {
+            wide[4..].to_vec()
+        } else {
+            wide
+        };
+        PathBuf::from(std::ffi::OsString::from_wide(&result))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Formats already-validated paths for the Java class loader without changing filesystem checks.
+pub fn java_classpath(paths: &[PathBuf]) -> Result<std::ffi::OsString, std::env::JoinPathsError> {
+    std::env::join_paths(paths.iter().map(|path| java_path(path)))
+}
+
 pub fn inspect_launch_plan(
     paths: &AppPaths,
     instance: &InstanceConfig,
@@ -549,7 +588,7 @@ fn launch_game_in(
     let natives_directory = instance_root.join(".nacl").join("natives");
     prepare_natives(paths, &metadata.libraries, &natives_directory)?;
     let classpath = plan.classpath;
-    let classpath_value = std::env::join_paths(&classpath)
+    let classpath_value = java_classpath(&classpath)
         .map_err(|source| {
             io_error(
                 "生成 classpath",
@@ -565,11 +604,11 @@ fn launch_game_in(
         ("${version_name}", metadata_id.to_owned()),
         (
             "${game_directory}",
-            game_directory.to_string_lossy().into_owned(),
+            java_path(&game_directory).to_string_lossy().into_owned(),
         ),
         (
             "${assets_root}",
-            paths.assets_dir.to_string_lossy().into_owned(),
+            java_path(&paths.assets_dir).to_string_lossy().into_owned(),
         ),
         ("${assets_index_name}", metadata.asset_index.id.clone()),
         ("${auth_uuid}", identity.uuid.clone()),
@@ -588,7 +627,7 @@ fn launch_game_in(
         ),
         (
             "${natives_directory}",
-            natives_directory.to_string_lossy().into_owned(),
+            java_path(&natives_directory).to_string_lossy().into_owned(),
         ),
         ("${launcher_name}", LAUNCHER_NAME.to_string()),
         ("${launcher_version}", LAUNCHER_VERSION.to_string()),
@@ -599,7 +638,9 @@ fn launch_game_in(
         ),
         (
             "${library_directory}",
-            paths.libraries_dir.to_string_lossy().into_owned(),
+            java_path(&paths.libraries_dir)
+                .to_string_lossy()
+                .into_owned(),
         ),
         ("${resolution_width}", instance.display.width.to_string()),
         ("${resolution_height}", instance.display.height.to_string()),
@@ -1132,6 +1173,37 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> LaunchError
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn java_path_normalizes_native_and_assets_paths_without_modifying_unc() {
+        assert_eq!(
+            super::java_path(std::path::Path::new(r"\\?\P:\game\.nacl\natives")),
+            std::path::PathBuf::from(r"P:\game\.nacl\natives")
+        );
+        assert_eq!(
+            super::java_path(std::path::Path::new(r"\\?\UNC\server\share\assets")),
+            std::path::PathBuf::from(r"\\server\share\assets")
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn java_classpath_uses_standard_dos_and_unc_paths() {
+        let paths = vec![
+            std::path::PathBuf::from(r"\\?\C:\Games\Minecraft Test\client.jar"),
+            std::path::PathBuf::from(r"\\?\UNC\server\share\library.jar"),
+            std::path::PathBuf::from(r"C:\normal\library.jar"),
+        ];
+        let classpath = super::java_classpath(&paths).unwrap();
+        let actual: Vec<_> = std::env::split_paths(&classpath).collect();
+        assert_eq!(
+            actual,
+            vec![
+                std::path::PathBuf::from(r"C:\Games\Minecraft Test\client.jar"),
+                std::path::PathBuf::from(r"\\server\share\library.jar"),
+                std::path::PathBuf::from(r"C:\normal\library.jar"),
+            ]
+        );
+    }
     #[test]
     fn launch_plan_skips_libraries_disallowed_for_windows() {
         let root = tempfile::tempdir().unwrap();

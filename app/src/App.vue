@@ -520,7 +520,9 @@ const visibleSettings = computed(() =>
     if (row.name === "实例目录" && instance) {
       return {
         ...row,
-        value: instance.versionDirectory
+        value: instance.source === "external" && instance.gameDirectoryMode === "root"
+          ? appPaths.value?.minecraftRoot ?? ".minecraft"
+          : instance.versionDirectory
           ? `${appPaths.value?.minecraftRoot ?? ".minecraft"}\\versions\\${instance.versionDirectory}`
           : "待迁移",
       };
@@ -560,7 +562,9 @@ const visibleSettings = computed(() =>
     if (row.name === "文件状态") {
       return {
         ...row,
-        value: instance?.installation.state === "ready" ? "完整 · 已通过校验" : "安装不完整",
+        value: instance?.installation.state === "ready"
+          ? instance.source === "external" ? "已登记 · 启动前检查依赖" : "已安装 · 启动前检查依赖"
+          : "安装不完整",
         action: "查看",
       };
     }
@@ -1245,7 +1249,9 @@ async function restoreDeletedInstance(instanceId: string) {
 async function permanentlyDeleteInstance(instanceId: string) {
   const instance = deletedInstances.value.find((item) => item.id === instanceId);
   if (!instance || deletedInstancesBusy.value) return;
-  if (!window.confirm(`彻底删除“${instance.name}”及其存档？此操作无法撤销。`)) return;
+  if (!window.confirm(instance.source === "external"
+    ? `彻底删除“${instance.name}”的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
+    : `彻底删除“${instance.name}”及其存档？此操作无法撤销。`)) return;
   deletedInstancesBusy.value = true;
   deletedInstancesError.value = "";
   try {
@@ -1944,7 +1950,8 @@ watch(
             </button>
             <button v-if="!selectedInstance.versionDirectory" class="setting-action" :disabled="instanceSaveState === 'saving'" @click="changeInstanceLayout(false)">迁移布局</button>
             <button v-if="selectedInstance.canRollback" class="setting-action" :disabled="instanceSaveState === 'saving'" @click="changeInstanceLayout(true)">回退布局</button>
-            <button class="setting-action" :disabled="!selectedInstance.versionDirectory || instanceSaveState === 'saving'" @click="duplicateSelectedInstance">
+            <button class="setting-action" :disabled="!selectedInstance.versionDirectory || selectedInstance.source === 'external' || instanceSaveState === 'saving'"
+              :title="selectedInstance.source === 'external' ? '请在原启动器复制后，再添加该版本' : undefined" @click="duplicateSelectedInstance">
               复制
             </button>
             <button class="setting-action danger-action" :disabled="instanceSaveState === 'saving'" @click="deleteSelectedInstance">删除</button>
@@ -2480,7 +2487,8 @@ watch(
           <button type="button" :disabled="!instanceMenu.instance.versionDirectory || instanceMenu.instance.installation.state !== 'ready' || launchState !== 'idle'" @click="runInstanceMenuAction('launch')">启动</button>
           <button type="button" :disabled="instanceSaveState === 'saving'" @click="runInstanceMenuAction('settings')">实例设置</button>
           <button type="button" :disabled="!instanceMenu.instance.versionDirectory" @click="runInstanceMenuAction('directory')">打开游戏目录</button>
-          <button type="button" :disabled="!instanceMenu.instance.versionDirectory || instanceSaveState === 'saving'" @click="runInstanceMenuAction('duplicate')">复制实例</button>
+          <button type="button" :disabled="!instanceMenu.instance.versionDirectory || instanceMenu.instance.source === 'external' || instanceSaveState === 'saving'"
+            :title="instanceMenu.instance.source === 'external' ? '请在原启动器复制后，再添加该版本' : undefined" @click="runInstanceMenuAction('duplicate')">复制实例</button>
         </div>
       </div>
     </Teleport>

@@ -60,7 +60,7 @@ const selectedJavaIsKnown = computed(
     ),
 );
 const memoryMaximumMb = computed(
-  () => props.memoryReport?.maximumAssignableMb ?? 32768,
+  () => Math.min(props.memoryReport?.maximumAssignableMb ?? 32768, 32768),
 );
 const memoryUsagePercent = computed(() => {
   const totalMb = (props.memoryReport?.totalBytes ?? 0) / (1024 * 1024);
@@ -96,7 +96,7 @@ function formatMemory(megabytes: number) {
 
 function useRecommendedMemory() {
   if (!props.memoryReport) return;
-  draft.value.defaultMemoryMb = props.memoryReport.recommendedMb;
+  draft.value.defaultMemoryMb = Math.max(1024, Math.min(props.memoryReport.recommendedMb, memoryMaximumMb.value));
   update();
 }
 </script>

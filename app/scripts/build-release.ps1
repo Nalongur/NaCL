@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([switch]$NoBundle)
+param(
+    [switch]$NoBundle,
+    [string]$ArtifactsDirectory
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -7,6 +10,55 @@ $appDir = Split-Path $PSScriptRoot -Parent
 $repoDir = Split-Path $appDir -Parent
 $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $savedTarget = $env:CARGO_TARGET_DIR
+$customArtifacts = $null
+if ($PSBoundParameters.ContainsKey('ArtifactsDirectory')) {
+    if ([string]::IsNullOrWhiteSpace($ArtifactsDirectory)) { throw 'ArtifactsDirectory cannot be empty.' }
+    $candidate = if ([IO.Path]::IsPathRooted($ArtifactsDirectory)) { $ArtifactsDirectory } else { Join-Path $appDir $ArtifactsDirectory }
+    $customArtifacts = [IO.Path]::GetFullPath($candidate).TrimEnd('\', '/')
+    $protected = @(
+        (Join-Path $appDir 'src'), (Join-Path $appDir 'src-tauri'),
+        (Join-Path $appDir 'crates'), (Join-Path $repoDir '.git')
+    )
+    foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA)) {
+        if ($base) { $protected += Join-Path $base 'NaCL' }
+    }
+    if ($env:APPDATA) {
+        $storageFile = Join-Path $env:APPDATA 'NaCL/config/storage-paths.json'
+        if (Test-Path -LiteralPath $storageFile -PathType Leaf) {
+            $storage = Get-Content -LiteralPath $storageFile -Raw | ConvertFrom-Json
+            foreach ($key in @('activeGameDirectory', 'instancesDirectory', 'cacheDirectory')) {
+                $property = $storage.PSObject.Properties[$key]
+                if ($property -and $property.Value) { $protected += [string]$property.Value }
+            }
+            $directories = $storage.PSObject.Properties['gameDirectories']
+            if ($directories -and $directories.Value) {
+                foreach ($entry in $directories.Value) {
+                    foreach ($key in @('path', 'legacyInstancesDirectory')) {
+                        $property = $entry.PSObject.Properties[$key]
+                        if ($property -and $property.Value) { $protected += [string]$property.Value }
+                    }
+                }
+            }
+        }
+    }
+    if ($customArtifacts -eq [IO.Path]::GetPathRoot($customArtifacts).TrimEnd('\', '/') -or
+        $customArtifacts -eq [IO.Path]::GetFullPath($repoDir).TrimEnd('\', '/') -or
+        $customArtifacts -eq [IO.Path]::GetFullPath($appDir).TrimEnd('\', '/') -or
+        $customArtifacts -match '(?i)(?:^|[\\/])\.minecraft(?:[\\/]|$)') {
+        throw 'ArtifactsDirectory cannot be a source root or Minecraft game directory.'
+    }
+    foreach ($path in $protected) {
+        $normalized = [IO.Path]::GetFullPath($path).TrimEnd('\', '/')
+        if ($customArtifacts -eq $normalized -or
+            $customArtifacts.StartsWith($normalized + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $normalized.StartsWith($customArtifacts + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'ArtifactsDirectory overlaps source files or a configured data directory.'
+        }
+    }
+    if (Test-Path -LiteralPath $customArtifacts) {
+        throw 'ArtifactsDirectory already exists; refusing to overwrite existing artifacts.'
+    }
+}
 $mappings = @(
     @{ Path = $env:USERPROFILE; Replacement = '/build/home' },
     @{ Path = [Environment]::GetFolderPath('UserProfile'); Replacement = '/build/home' },
@@ -61,7 +113,7 @@ try {
         }
 
         $version = (Get-Content -LiteralPath (Join-Path $appDir 'package.json') -Raw | ConvertFrom-Json).version
-        $artifacts = Join-Path $appDir ('target/privacy-artifacts/' + $version)
+        $artifacts = if ($customArtifacts) { $customArtifacts } else { Join-Path $appDir ('target/privacy-artifacts/' + $version) }
         New-Item -ItemType Directory -Force -Path $artifacts | Out-Null
         Copy-Item -LiteralPath $exe -Destination (Join-Path $artifacts ('NaCL_' + $version + '_windows-x64-portable.exe'))
 

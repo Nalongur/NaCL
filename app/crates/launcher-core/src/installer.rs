@@ -578,7 +578,7 @@ where
             name: request.name,
             game_version: request.version_id,
         },
-        initialize_language,
+        false,
     )?;
     instance.loader = loader_config;
     instance.installation.state = InstallationState::Ready;
@@ -590,6 +590,16 @@ where
     let created_instance_id = instance.id.clone();
     let game = instance.game_path(&paths)?;
     let published = instance::write_version_files(&paths, &instance, &game)
+        .and_then(|()| {
+            if initialize_language {
+                crate::language::initialize_default_language_for_version(
+                    &game, &launcher_settings.default_game_language, &instance.game_version, Some(&asset_contents),
+                ).map_err(|source| instance::InstanceError::Io {
+                    action: "初始化游戏语言", path: game.clone(), source,
+                })?;
+            }
+            Ok(())
+        })
         .and_then(|()| instance::update_instance_in(&paths, instance));
     let instance = match published {
         Ok(instance) => instance,

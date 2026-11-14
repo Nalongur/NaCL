@@ -15,6 +15,10 @@ pub fn initialize_default_language(game_dir: &Path, language: &str) -> io::Resul
     if !validate_default_language(language) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported language"));
     }
+    write_default_language(game_dir, language)
+}
+
+fn write_default_language(game_dir: &Path, language: &str) -> io::Result<()> {
     let dir_metadata = fs::symlink_metadata(game_dir)?;
     if !dir_metadata.is_dir() || is_link(&dir_metadata) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "game directory is not a regular directory"));
@@ -44,6 +48,39 @@ pub fn initialize_default_language(game_dir: &Path, language: &str) -> io::Resul
     Ok(())
 }
 
+pub fn initialize_default_language_for_version(game_dir: &Path, language: &str, version: &str, asset_index: Option<&str>) -> io::Result<()> {
+    if !validate_default_language(language) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported language"));
+    }
+    let index_style = asset_index.and_then(|text| {
+        let json: serde_json::Value = serde_json::from_str(text).ok()?;
+        let keys = json.get("objects")?.as_object()?.keys();
+        let mut upper = false;
+        let mut lower = false;
+        for key in keys {
+            let Some(name) = key.strip_prefix("minecraft/lang/") else { continue };
+            let Some(code) = name.strip_suffix(".lang").or_else(|| name.strip_suffix(".json")) else { continue };
+            let bytes = code.as_bytes();
+            if bytes.len() != 5 || bytes[2] != b'_' || !bytes[..2].iter().all(u8::is_ascii_lowercase) { continue; }
+            upper |= bytes[3..].iter().all(u8::is_ascii_uppercase);
+            lower |= bytes[3..].iter().all(u8::is_ascii_lowercase);
+        }
+        match (upper, lower) { (true, false) => Some(true), (false, true) => Some(false), _ => None }
+    });
+    let release_style = || {
+        let parts: Vec<_> = version.split('.').collect();
+        if !(2..=3).contains(&parts.len()) || parts.iter().any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) { return false; }
+        let major = parts[0].parse::<u32>().ok();
+        let minor = parts[1].parse::<u32>().ok();
+        matches!((major, minor), (Some(1), Some(0..=10)))
+    };
+    let value = if index_style.unwrap_or_else(release_style) {
+        let (lang, region) = language.split_once('_').expect("validated language code");
+        format!("{lang}_{}", region.to_ascii_uppercase())
+    } else { language.to_owned() };
+    write_default_language(game_dir, &value)
+}
+
 fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     { use std::os::windows::fs::MetadataExt; metadata.file_attributes() & 0x400 != 0 }
@@ -54,6 +91,32 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::initialize_default_language;
+    #[test]
+    fn release_110_uses_uppercase_region_code() {
+        let dir = tempfile::tempdir().unwrap();
+        super::initialize_default_language_for_version(dir.path(), "zh_cn", "1.10.2", None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("options.txt")).unwrap(), "lang:zh_CN\n");
+    }
+    #[test]
+    fn release_111_uses_lowercase_region_code() {
+        let dir = tempfile::tempdir().unwrap();
+        super::initialize_default_language_for_version(dir.path(), "zh_cn", "1.11", None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("options.txt")).unwrap(), "lang:zh_cn\n");
+    }
+    #[test]
+    fn asset_index_selects_case_for_snapshots_and_existing_language_is_untouched() {
+        let old = tempfile::tempdir().unwrap();
+        let index = r#"{"objects":{"minecraft/lang/zh_CN.lang":{},"minecraft/lang/ja_JP.lang":{}}}"#;
+        super::initialize_default_language_for_version(old.path(), "en_us", "16w20a", Some(index)).unwrap();
+        assert_eq!(std::fs::read_to_string(old.path().join("options.txt")).unwrap(), "lang:en_US\n");
+        let current = tempfile::tempdir().unwrap();
+        let index = r#"{"objects":{"minecraft/lang/zh_cn.lang":{}}}"#;
+        super::initialize_default_language_for_version(current.path(), "zh_cn", "16w32a", Some(index)).unwrap();
+        assert_eq!(std::fs::read_to_string(current.path().join("options.txt")).unwrap(), "lang:zh_cn\n");
+        std::fs::write(current.path().join("options.txt"), b"lang:ja_JP\r\ngamma:0.5\r\n").unwrap();
+        super::initialize_default_language_for_version(current.path(), "zh_cn", "1.21.1", Some(index)).unwrap();
+        assert_eq!(std::fs::read(current.path().join("options.txt")).unwrap(), b"lang:ja_JP\r\ngamma:0.5\r\n");
+    }
     #[test]
     fn initializes_missing_options_with_chosen_language() {
         let dir = tempfile::tempdir().unwrap();

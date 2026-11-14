@@ -1498,7 +1498,15 @@ where
         extract_modpack_overrides(archive_path, &staging)?;
         move_staged_tree(&staging, &game_root)?;
         let language = crate::data::load_or_create_settings(paths)?.default_game_language;
-        crate::language::initialize_default_language(&game_root, &language)
+        let asset_index = instance.version_name().ok()
+            .and_then(|name| fs::read_to_string(game_root.join(format!("{name}.json"))).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value.pointer("/assetIndex/id").and_then(|id| id.as_str()).map(str::to_owned))
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && id != "." && id != "..")
+            .map(|id| paths.assets_dir.join("indexes").join(format!("{id}.json")))
+            .filter(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024))
+            .and_then(|path| fs::read_to_string(path).ok());
+        crate::language::initialize_default_language_for_version(&game_root, &language, &instance.game_version, asset_index.as_deref())
             .map_err(|source| io_error("初始化整合包游戏语言", &game_root, source))?;
 
         let metadata_path = root.join(".nacl").join("modpack.json");
@@ -2422,15 +2430,23 @@ mod tests {
     fn modpack_options_preserve_language_or_receive_default() {
         use crate::data::{load_or_create_download_settings, AppPaths};
         use crate::instance::{create_instance_with_language_in, CreateInstanceRequest};
-        for (input, expected) in [
-            ("lang:ja_jp\ngamma:0.5\n", "lang:ja_jp\ngamma:0.5\n"),
-            ("gamma:0.5\n", "gamma:0.5\nlang:zh_cn\n"),
+        for (input, expected, version, old_index) in [
+            ("lang:ja_jp\ngamma:0.5\n", "lang:ja_jp\ngamma:0.5\n", "1.21.1", false),
+            ("gamma:0.5\n", "gamma:0.5\nlang:zh_cn\n", "1.21.1", false),
+            ("gamma:0.5\n", "gamma:0.5\nlang:zh_CN\n", "16w20a", true),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let paths = AppPaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
             let instance = create_instance_with_language_in(&paths, CreateInstanceRequest {
-                name: "pack".into(), game_version: "1.21.1".into(),
+                name: "pack".into(), game_version: version.into(),
             }, false).unwrap();
+            if old_index {
+                let game = instance.game_path(&paths).unwrap();
+                std::fs::write(game.join("pack.json"), r#"{"assetIndex":{"id":"fixture"}}"#).unwrap();
+                let indexes = paths.assets_dir.join("indexes");
+                std::fs::create_dir_all(&indexes).unwrap();
+                std::fs::write(indexes.join("fixture.json"), r#"{"objects":{"minecraft/lang/zh_CN.lang":{}}}"#).unwrap();
+            }
             let archive_path = temp.path().join("pack.mrpack");
             let file = std::fs::File::create(&archive_path).unwrap();
             let mut archive = zip::ZipWriter::new(file);
