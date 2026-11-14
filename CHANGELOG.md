@@ -8,16 +8,20 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - 开发版默认游戏根目录和缓存改为可执行文件同目录的 `.minecraft` 与 `cache`，支持登记和切换多个游戏根目录，保留旧目录记录与自定义缓存，不自动迁移数据。
 - 增加只读发现和添加已有 PCL 版本；外部记录的删除与恢复不移动游戏文件，复制、自动修复及共享根目录导出受限。
-- 新实例默认语言为简体中文，可选择其他语言；已有语言保留，旧版游戏和实际启动仍待验收。
+- 新实例默认语言为简体中文，可选择其他语言；已有语言保留，按资源索引或已知版本处理语言代码大小写。原版与 Fabric 的 1.21.1 中文标题界面已验证，旧版真实游戏仍待验收。
 - Development builds default to `.minecraft` and `cache` beside the executable, support multiple registered game roots, and retain legacy paths without moving data. Existing PCL versions can be discovered and registered with explicit game-directory choice; external-instance operations are restricted to protect game files.
-- New instances default to Simplified Chinese, with a selectable language and preservation of existing choices. Older game versions and real launches remain to be verified.
+- New instances default to Simplified Chinese, with selectable languages and preservation of existing choices. Language-code casing follows the asset index or known release version. Chinese title screens were verified for vanilla and Fabric on 1.21.1; older games remain unverified.
+- 修复 Windows 扩展路径传入 Java classpath 和 JNA 路径参数造成的类加载与本地库加载失败；文件系统路径校验保持原有边界。
+- Fixed Java class and JNA native-library loading when Windows extended paths reach Java arguments, while retaining filesystem path validation.
 - 接通正式版本更新提示、系统通知、失败后的本地诊断和启动器日志维护；遵循对应的设置开关。
 - 修复自动 Java 检测门控、首选路径反馈、窗口尺寸与 Windows 最大化处理；下载重试、连接超时与并发限速采用实际下载策略。
 - 拆分账号、设置保存与事件生命周期逻辑；设置保存失败保留原生效值并反馈错误。
-- 增加 Windows 构建测试 CI，保留公开内容检查。仍需完成远程 CI、真实账号、通知、游戏与发布产物验收，应用版本保持 0.5.0。
+- 增加 Windows 构建测试 CI，保留公开内容检查。本地便携版、NSIS、MSI 构建及可执行文件路径隐私扫描通过；远程 CI、真实账号、通知显示和安装行为仍待验收，应用版本保持 0.5.0。
 - Connected stable-release notices, system notifications, local failure diagnostics and launcher-log maintenance to their settings.
 - Fixed Java discovery gating, preferred-path errors, display parameters and download-policy consumers; extracted account, persistence and event lifecycle modules and added Windows CI.
-- Development remains under review; the application version is still 0.5.0. Real-account, game, notification, remote CI and release-artifact acceptance are pending.
+- Development remains under review; the application version is still 0.5.0. Local portable, NSIS and MSI builds and executable path-privacy checks passed; real-account, notification-display, remote CI and installation acceptance remain pending.
+- 已知未修复：默认游戏或缓存无法初始化时，界面尚缺可用的存储恢复入口。详见[开发状态](docs/DEVELOPMENT-STATUS.md)。
+- Known issue: the UI cannot yet recover storage paths when the default game or cache directory fails to initialize. See the [development status](docs/DEVELOPMENT-STATUS.md).
 
 ## [0.5.0] - 2026-11-13
 

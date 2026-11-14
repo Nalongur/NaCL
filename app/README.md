@@ -25,7 +25,8 @@ app/
 └─ Cargo.toml            # Rust workspace
 ```
 
-构建产物统一进入 `app/target/` 和 `app/dist/`，不放入源码模块中。
+构建产物默认进入 `app/target/` 和 `app/dist/`，不放入源码模块中。
+本地隔离验证可显式设置 `CARGO_TARGET_DIR` 或发布脚本的产物目录参数。
 
 ## Windows 用户数据
 
@@ -55,7 +56,10 @@ Microsoft 登录通过系统浏览器完成；刷新令牌使用 Windows 用户�
 账号令牌不写入 `settings.json`。可以登记和切换多个游戏根目录；选择已有 `.minecraft`
 时直接使用所选目录，不再追加一层 `.minecraft`。旧目录登记和自定义缓存保留，更改路径不会自动迁移旧数据。
 发现已有版本为只读操作；添加时选择游戏根目录或版本目录。外部版本删除和恢复只处理 NaCL 记录，
-复制、自动修复及共享根目录导出受限。新实例默认简体中文，已有语言不被覆盖；旧版游戏与真实运行仍待验收。
+复制、自动修复及共享根目录导出受限。新实例默认简体中文，可在全局设置选择其他语言，已有语言不被覆盖；
+已验证 1.21.1 原版与 Fabric 的中文标题界面，旧版游戏与更广组合仍待验收。
+当前存在启动存储恢复问题：默认游戏根或缓存无法初始化时，界面尚不能改选路径；
+安装到受保护目录的完整恢复体验尚未完成。具体限制见[开发状态](../docs/DEVELOPMENT-STATUS.md)。
 具体数据与联网说明见[隐私说明](../PRIVACY.md)。
 
 ## 开发与验证
@@ -72,5 +76,14 @@ npm.cmd run tauri dev
 ```
 
 Windows CI 执行构建和自动测试，发布打包使用 `npm.cmd run release`。
+需要保留既有产物时，可从 `app/` 显式指定一个尚不存在的输出目录：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -ArtifactsDirectory target/review-artifacts
+```
+
+该参数拒绝已存在的目标、受保护目录和经过重解析点的路径；不改变默认产物位置，
+也不跳过可执行文件路径隐私扫描。构建本身不会安装、发布产物或修改版本号。
+
 自动检查不能替代真实账号、桌面交互和游戏运行验收。设置的实际生效语义与
 默认 `.minecraft` 布局的各入口正在逐项核查；进度见[开发状态](../docs/DEVELOPMENT-STATUS.md)。
