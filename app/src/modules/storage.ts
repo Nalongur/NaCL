@@ -9,7 +9,7 @@ const pathKey = (path: string) => path.replace(/^\\\\\?\\/, '').replace(/\\/g, '
 
 /** Owns effective storage configuration; a failed switch never replaces the current paths. */
 export function createStorageController(
-  persist: (settings: StoragePathSettings) => Promise<StoragePathConfiguration>,
+  persist: (settings: StoragePathSettings, expected: StoragePathSettings) => Promise<StoragePathConfiguration>,
   options: { canChange?: () => boolean; changed?: () => Promise<void> } = {},
 ) {
   const paths = ref<AppPaths | null>(null);
@@ -35,7 +35,7 @@ export function createStorageController(
     busy.value = true;
     error.value = '';
     try {
-      const configuration = await persist(next);
+      const configuration = await persist(next, settings.value);
       if (disposed) return false;
       hydrate(configuration);
       try { await options.changed?.(); }

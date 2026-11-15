@@ -148,7 +148,7 @@ const { settings: downloadSettings, error: downloadSaveError } = downloadStore;
 const downloadSaveState = computed(() => downloadStore.saving.value ? "saving" : "idle");
 const gameLanguages = ref<Array<[string, string]>>([]);
 const storageController = createStorageController(
-  settings => invoke<StoragePathConfiguration>("update_storage_paths", { settings }),
+  (settings, expected) => invoke<StoragePathConfiguration>("update_storage_paths", { settings, expected }),
   {
     canChange: () => settingsBackendAvailable.value && !applicationInitializing.value && installState.value === "idle"
       && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,
@@ -165,7 +165,7 @@ const storageController = createStorageController(
 const { paths: appPaths, settings: storagePaths, busy: storageBusy, error: storagePathError } = storageController;
 const storageRecovery = createStorageRecovery({
   read: () => invoke<StoragePathConfiguration>("read_storage_path_configuration"),
-  persist: settings => invoke<StoragePathConfiguration>("update_storage_paths", { settings }),
+  persist: (settings, expected) => invoke<StoragePathConfiguration>("update_storage_paths", { settings, expected }),
   restart: initializeApplication,
   canChange: () => !applicationInitializing.value && installState.value === "idle"
     && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,

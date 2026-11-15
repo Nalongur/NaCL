@@ -3,7 +3,7 @@ import type { StoragePathConfiguration, StoragePathSettings } from '../types.ts'
 
 type RecoveryActions = {
   read: () => Promise<StoragePathConfiguration>;
-  persist: (settings: StoragePathSettings) => Promise<StoragePathConfiguration>;
+  persist: (settings: StoragePathSettings, expected: StoragePathSettings) => Promise<StoragePathConfiguration>;
   restart: () => Promise<boolean>;
   canChange?: () => boolean;
 };
@@ -51,7 +51,7 @@ export function createStorageRecovery(actions: RecoveryActions) {
     error.value = '';
     saved.value = false;
     try {
-      const persisted = await actions.persist(next);
+      const persisted = await actions.persist(next, current.storagePaths);
       if (disposed) return false;
       configuration.value = persisted;
       saved.value = true;

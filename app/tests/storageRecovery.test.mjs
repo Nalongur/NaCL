@@ -47,6 +47,22 @@ test('unreadable configuration cannot be replaced with recovery defaults', async
   assert.equal(recovery.configuration.value, null);
 });
 
+test('recovery submits its read snapshot and preserves it when the backend reports a conflict', async () => {
+  let expected;
+  let restarts = 0;
+  const recovery = createStorageRecovery({
+    read: async () => initial,
+    persist: async (_next, snapshot) => { expected = snapshot; throw '存储配置已更改，请重新读取'; },
+    restart: async () => { restarts++; return true; },
+  });
+  await recovery.load();
+  assert.equal(await recovery.restore('Q:/Games/.minecraft', 'R:/Cache'), false);
+  assert.deepEqual(expected, initial.storagePaths);
+  assert.equal(recovery.saved.value, false);
+  assert.equal(restarts, 0);
+  assert.equal(recovery.error.value, '存储配置已更改，请重新读取');
+});
+
 test('failed directory validation preserves the old configuration without restarting', async () => {
   let restarted = false;
   const recovery = createStorageRecovery({

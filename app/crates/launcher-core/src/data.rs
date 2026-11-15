@@ -441,16 +441,34 @@ pub fn read_storage_path_configuration_in(
 }
 
 pub fn update_storage_paths(settings: StoragePathSettings) -> DataResult<StoragePathConfiguration> {
-    let defaults = AppPaths::installation_defaults()?;
-    update_storage_paths_in(&defaults, settings)
+    update_storage_paths_if_unchanged(settings, None)
+}
+
+pub fn update_storage_paths_if_unchanged(
+    settings: StoragePathSettings,
+    expected: Option<StoragePathSettings>,
+) -> DataResult<StoragePathConfiguration> {
+    update_storage_paths_if_unchanged_in(&AppPaths::installation_defaults()?, settings, expected)
 }
 
 pub fn update_storage_paths_in(
     defaults: &AppPaths,
-    mut settings: StoragePathSettings,
+    settings: StoragePathSettings,
 ) -> DataResult<StoragePathConfiguration> {
-    // Validate the previous file before replacing it; unreadable or corrupt state is not a reset request.
-    load_storage_paths(defaults)?;
+    update_storage_paths_if_unchanged_in(defaults, settings, None)
+}
+
+pub fn update_storage_paths_if_unchanged_in(
+    defaults: &AppPaths,
+    mut settings: StoragePathSettings,
+    expected: Option<StoragePathSettings>,
+) -> DataResult<StoragePathConfiguration> {
+    let _lock = lock_storage_paths(defaults)?;
+    // Unreadable or corrupt state is not a reset request.
+    let current = load_storage_paths(defaults)?;
+    if expected.as_ref().is_some_and(|expected| expected != &current) {
+        return Err(DataError::InvalidSettingsValue("存储配置已更改，请重新读取"));
+    }
     if settings.schema_version != STORAGE_PATHS_SCHEMA_VERSION {
         return Err(DataError::InvalidSettingsValue("不支持的存储路径配置版本"));
     }
@@ -490,6 +508,51 @@ pub fn update_storage_paths_in(
         paths,
         storage_paths: settings,
     })
+}
+
+fn lock_storage_paths(defaults: &AppPaths) -> DataResult<fs::File> {
+    fs::create_dir_all(&defaults.config_dir)
+        .map_err(|source| io_error("create config directory", &defaults.config_dir, source))?;
+    let metadata = fs::symlink_metadata(&defaults.config_dir)
+        .map_err(|source| io_error("inspect config directory", &defaults.config_dir, source))?;
+    if !metadata.is_dir() || is_reparse(&metadata) {
+        return Err(DataError::InvalidSettingsValue("配置目录必须是普通目录"));
+    }
+    let path = defaults.config_dir.join(".storage-paths.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => {
+            return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(io_error("inspect storage lock", &path, source)),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000).share_mode(0x0000_0001 | 0x0000_0002);
+    }
+    let lock = options.open(&path).map_err(|source| io_error("open storage lock", &path, source))?;
+    let metadata = lock.metadata().map_err(|source| io_error("inspect storage lock", &path, source))?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
+    }
+    lock.try_lock().map_err(|source| io_error("lock storage configuration", &path, source.into()))?;
+    Ok(lock)
+}
+
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 fn verify_storage_writable(paths: &AppPaths) -> DataResult<()> {
@@ -1310,6 +1373,110 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn stale_storage_snapshot_cannot_discard_a_concurrent_registration() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+        );
+        let snapshot = super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths;
+        let mut concurrent = snapshot.clone();
+        concurrent.game_directories.push(super::GameDirectory {
+            path: root.path().join("registered"), legacy_instances_directory: None,
+        });
+        super::update_storage_paths_in(&defaults, concurrent.clone()).unwrap();
+        let saved = std::fs::read(&defaults.storage_paths_file).unwrap();
+        let candidate = root.path().join("candidate");
+        let mut stale = snapshot.clone();
+        stale.game_directories.push(super::GameDirectory {
+            path: candidate.clone(), legacy_instances_directory: None,
+        });
+        stale.active_game_directory = Some(candidate.clone());
+        let error = super::update_storage_paths_if_unchanged_in(&defaults, stale, Some(snapshot)).unwrap_err();
+        assert!(error.to_string().contains("存储配置已更改，请重新读取"));
+        assert_eq!(std::fs::read(&defaults.storage_paths_file).unwrap(), saved);
+        assert!(!candidate.exists());
+        assert_eq!(super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths, concurrent);
+    }
+
+    #[test]
+    fn matching_storage_snapshot_updates_and_independent_lock_blocks_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+        );
+        let snapshot = super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths;
+        let mut updated = snapshot.clone();
+        let candidate = root.path().join("selected");
+        updated.game_directories.push(super::GameDirectory {
+            path: candidate.clone(), legacy_instances_directory: None,
+        });
+        updated.active_game_directory = Some(candidate);
+        let result = super::update_storage_paths_if_unchanged_in(&defaults, updated.clone(), Some(snapshot)).unwrap();
+        assert_eq!(result.storage_paths, updated);
+        let saved = std::fs::read(&defaults.storage_paths_file).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .open(defaults.config_dir.join(".storage-paths.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let mut blocked = updated.clone();
+        blocked.cache_directory = Some(root.path().join("blocked-cache"));
+        assert!(super::update_storage_paths_in(&defaults, blocked).is_err());
+        assert_eq!(std::fs::read(&defaults.storage_paths_file).unwrap(), saved);
+        assert!(!root.path().join("blocked-cache").exists());
+        drop(lock);
+        assert_eq!(super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths, updated);
+    }
+
+    #[test]
+    fn storage_lock_blocks_a_separate_process() {
+        const CHILD_ROOT: &str = "NACL_TEST_STORAGE_LOCK_CHILD_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = std::path::PathBuf::from(root);
+            let defaults = super::AppPaths::from_installation_roots(
+                root.join("roaming"), root.join("local"), root.join("install"),
+            );
+            let mut settings = super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths;
+            settings.cache_directory = Some(root.join("child-cache"));
+            assert!(super::update_storage_paths_in(&defaults, settings).is_err());
+            assert!(!root.join("child-cache").exists());
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+        );
+        let settings = super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths;
+        super::update_storage_paths_in(&defaults, settings).unwrap();
+        let saved = std::fs::read(&defaults.storage_paths_file).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .open(defaults.config_dir.join(".storage-paths.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "data::tests::storage_lock_blocks_a_separate_process", "--nocapture"])
+            .env(CHILD_ROOT, root.path()).output().unwrap();
+        assert!(child.status.success(), "child failed: {} {}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        assert_eq!(std::fs::read(&defaults.storage_paths_file).unwrap(), saved);
+        assert!(!root.path().join("child-cache").exists());
+    }
+
+    #[test]
+    fn rejects_non_file_storage_lock_without_initializing_candidate() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = super::AppPaths::from_installation_roots(
+            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+        );
+        std::fs::create_dir_all(defaults.config_dir.join(".storage-paths.lock")).unwrap();
+        let mut candidate = super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths;
+        let game = root.path().join("candidate");
+        candidate.game_directories.push(super::GameDirectory {
+            path: game.clone(), legacy_instances_directory: None,
+        });
+        candidate.active_game_directory = Some(game.clone());
+        assert!(super::update_storage_paths_in(&defaults, candidate).is_err());
+        assert!(!game.exists());
+        assert!(!defaults.storage_paths_file.exists());
+    }
+
     #[test]
     fn failed_new_root_initialization_does_not_replace_saved_configuration() {
         let root = tempfile::tempdir().unwrap();

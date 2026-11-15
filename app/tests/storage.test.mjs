@@ -10,10 +10,12 @@ const initial = {
 };
 
 test('failed game-directory selection preserves the effective directory and reports the failure', async () => {
-  const storage = createStorageController(async () => { throw 'directory is read only'; });
+  let expected;
+  const storage = createStorageController(async (_next, snapshot) => { expected = snapshot; throw 'directory is read only'; });
   storage.hydrate(initial);
   assert.equal(await storage.selectGameDirectory('Q:/Other/.minecraft'), false);
   assert.equal(storage.paths.value.minecraftRoot, 'P:/Games/.minecraft');
   assert.equal(storage.settings.value.activeGameDirectory, 'P:/Games/.minecraft');
   assert.equal(storage.error.value, 'directory is read only');
+  assert.deepEqual(expected, initial.storagePaths);
 });

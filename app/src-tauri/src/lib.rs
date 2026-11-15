@@ -392,6 +392,7 @@ fn update_storage_paths(
     content: tauri::State<'_, ContentTaskState>,
     games: tauri::State<'_, GameTaskState>,
     settings: launcher_core::data::StoragePathSettings,
+    expected: Option<launcher_core::data::StoragePathSettings>,
 ) -> Result<launcher_core::data::StoragePathConfiguration, String> {
     // Match layout changes: games is always acquired before content.
     let game_tasks = games.0.lock().map_err(|_| "游戏任务状态不可用".to_string())?;
@@ -402,7 +403,7 @@ fn update_storage_paths(
     install.0.compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| "请先结束安装或修复任务，再切换目录".to_string())?;
     let _reset = InstallTaskReset(Arc::clone(&install.0));
-    launcher_core::data::update_storage_paths(settings).map_err(|error| error.to_string())
+    launcher_core::data::update_storage_paths_if_unchanged(settings, expected).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
