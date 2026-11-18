@@ -658,10 +658,10 @@ async fn repair_instance(
         .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| "已有安装或修复任务正在运行".to_string())?;
     let control = Arc::clone(&state.0);
-    let reset_control = Arc::clone(&state.0);
+    let reset = InstallTaskReset(Arc::clone(&control));
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset_on_exit = InstallTaskReset(Arc::clone(&control));
+        let _reset_on_exit = reset;
         launcher_core::maintenance::repair_instance_controlled(
             &instance_id,
             |progress| {
@@ -676,7 +676,6 @@ async fn repair_instance(
         .map_err(|error| error.to_string())
     })
     .await;
-    reset_control.store(0, Ordering::SeqCst);
     joined.map_err(|error| error.to_string())?
 }
 
@@ -722,18 +721,19 @@ async fn list_loader_versions(
 async fn install_modpack(
     app: tauri::AppHandle,
     state: tauri::State<'_, InstallTaskState>,
+    expected_game_root: Option<std::path::PathBuf>,
     request: launcher_core::content::InstallModpackRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let storage = hold_storage_paths()?;
+    let storage = hold_install_paths(expected_game_root.as_deref())?;
     state
         .0
         .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| "已有安装任务正在运行".to_string())?;
     let control = Arc::clone(&state.0);
-    let reset_control = Arc::clone(&state.0);
+    let reset = InstallTaskReset(Arc::clone(&control));
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset_on_exit = InstallTaskReset(Arc::clone(&control));
+        let _reset_on_exit = reset;
         let result = launcher_core::content::install_modpack_controlled(
             request,
             |progress| {
@@ -754,7 +754,6 @@ async fn install_modpack(
         result
     })
     .await;
-    reset_control.store(0, Ordering::SeqCst);
     joined.map_err(|error| error.to_string())?
 }
 
@@ -762,18 +761,19 @@ async fn install_modpack(
 async fn install_instance(
     app: tauri::AppHandle,
     state: tauri::State<'_, InstallTaskState>,
+    expected_game_root: Option<std::path::PathBuf>,
     request: launcher_core::installer::InstallInstanceRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let storage = hold_storage_paths()?;
+    let storage = hold_install_paths(expected_game_root.as_deref())?;
     state
         .0
         .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| "已有安装任务正在运行".to_string())?;
     let control = Arc::clone(&state.0);
-    let reset_control = Arc::clone(&state.0);
+    let reset = InstallTaskReset(Arc::clone(&control));
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset_on_exit = InstallTaskReset(Arc::clone(&control));
+        let _reset_on_exit = reset;
         let result = launcher_core::installer::install_instance_controlled(
             request,
             |progress| {
@@ -794,7 +794,6 @@ async fn install_instance(
         result
     })
     .await;
-    reset_control.store(0, Ordering::SeqCst);
     joined.map_err(|error| error.to_string())?
 }
 
@@ -1064,6 +1063,18 @@ fn hold_storage_paths() -> Result<std::fs::File, String> {
     launcher_core::data::hold_storage_paths().map_err(|error| error.to_string())
 }
 
+fn hold_install_paths(expected: Option<&std::path::Path>) -> Result<std::fs::File, String> {
+    let guard = hold_storage_paths()?;
+    if let Some(expected) = expected {
+        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
+        let actual = paths.minecraft_root.canonicalize().map_err(|error| error.to_string())?;
+        if expected.canonicalize().ok().as_ref() != Some(&actual) {
+            return Err("活动游戏目录已更改，请重新打开启动器，核对目录后再安装".into());
+        }
+    }
+    Ok(guard)
+}
+
 fn acquire_content_task(
     state: &ContentTaskState,
     instance_id: &str,
@@ -1197,23 +1208,37 @@ mod tests {
 
     #[test]
     fn content_task_blocks_root_switch_in_another_process() {
-        use launcher_core::{data, instance};
-        use std::{env, path::Path, process::Command};
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::write(root.join("nacl-task-fixture"), "isolated storage task test").unwrap();
+        run_storage_test_child("task", root);
+    }
 
-        const ROLE: &str = "NACL_TEST_ROOT_SWITCH_ROLE";
-        fn run_child(role: &str, root: &Path) {
-            let child = Command::new(env::current_exe().unwrap())
-                .args(["--exact", "tests::content_task_blocks_root_switch_in_another_process"])
-                .env(ROLE, role).env("APPDATA", root).env("LOCALAPPDATA", root.join("local"))
-                .output().unwrap();
-            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
-        }
-        let Ok(role) = env::var(ROLE) else {
-            let fixture = tempfile::tempdir().unwrap();
-            run_child("task", fixture.path());
+    fn run_storage_test_child(role: &str, root: &std::path::Path) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::storage_task_child"])
+            .current_dir(root)
+            .env("NACL_TEST_ROOT_SWITCH_ROLE", role)
+            .env("APPDATA", root.join("roaming")).env("LOCALAPPDATA", root.join("local"))
+            .output().unwrap();
+        assert!(child.status.success(), "{} {}", String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr));
+    }
+
+    #[test]
+    #[ignore = "child process for the isolated storage task test"]
+    fn storage_task_child() {
+        use launcher_core::{data, instance};
+        use std::{env, path::PathBuf};
+
+        let root = env::current_dir().unwrap();
+        if std::fs::read(root.join("nacl-task-fixture")).as_deref().ok() != Some(b"isolated storage task test") {
             return;
-        };
-        let root = std::path::PathBuf::from(env::var_os("APPDATA").unwrap());
+        }
+        assert_eq!(PathBuf::from(env::var_os("APPDATA").unwrap()), root.join("roaming"));
+        assert_eq!(PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()), root.join("local"));
+        let role = env::var("NACL_TEST_ROOT_SWITCH_ROLE").unwrap();
+        assert!(matches!(role.as_str(), "task" | "busy" | "idle"));
         let candidate = root.join("second");
         let mut settings = data::read_storage_path_configuration().unwrap().storage_paths;
         if role == "task" {
@@ -1226,9 +1251,11 @@ mod tests {
                 name: "Content test".into(), game_version: "1.21.1".into(),
             }).unwrap();
             let task = super::acquire_content_task(&super::ContentTaskState::default(), &instance.id).unwrap();
-            run_child("busy", &root);
+            run_storage_test_child("busy", &root);
             drop(task);
-            run_child("idle", &root);
+            run_storage_test_child("idle", &root);
+            assert!(super::hold_install_paths(Some(&root.join("first"))).is_err());
+            assert!(super::hold_install_paths(Some(&candidate)).is_ok());
             return;
         }
         let original = settings.clone();

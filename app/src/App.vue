@@ -1066,6 +1066,11 @@ async function installSelectedVersion(request: {
   loader: LoaderKind;
   loaderVersion: string | null;
 }) {
+  const expectedGameRoot = appPaths.value?.minecraftRoot;
+  if (!expectedGameRoot) {
+    installError.value = "尚未读取游戏目录，请重新打开启动器后重试";
+    return;
+  }
   const backendState = await invoke<string>("get_install_status").catch(() => "idle");
   if (backendState !== "idle") {
     installState.value = backendState === "paused" ? "paused" : "installing";
@@ -1079,7 +1084,7 @@ async function installSelectedVersion(request: {
   installProgress.value = null;
   try {
     const created = await invoke<LauncherInstance>("install_instance", {
-      request,
+      expectedGameRoot, request,
     });
     instances.value = [...instances.value, created].sort((left, right) =>
       left.name.localeCompare(right.name, "zh-CN"),
@@ -1105,6 +1110,11 @@ async function installModpack(request: {
   versionId: string | null;
   localPath: string | null;
 }) {
+  const expectedGameRoot = appPaths.value?.minecraftRoot;
+  if (!expectedGameRoot) {
+    installError.value = "尚未读取游戏目录，请重新打开启动器后重试";
+    return;
+  }
   const backendState = await invoke<string>("get_install_status").catch(() => "idle");
   if (backendState !== "idle") {
     installState.value = backendState === "paused" ? "paused" : "installing";
@@ -1117,7 +1127,7 @@ async function installModpack(request: {
   installError.value = "";
   installProgress.value = null;
   try {
-    const created = await invoke<LauncherInstance>("install_modpack", { request });
+    const created = await invoke<LauncherInstance>("install_modpack", { expectedGameRoot, request });
     instances.value = [...instances.value, created].sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
     selectedInstanceId.value = created.id;
     launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
