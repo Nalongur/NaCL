@@ -463,7 +463,8 @@ pub fn update_storage_paths_if_unchanged_in(
     mut settings: StoragePathSettings,
     expected: Option<StoragePathSettings>,
 ) -> DataResult<StoragePathConfiguration> {
-    let _lock = lock_storage_paths(defaults)?;
+    let lock = open_storage_lock(defaults)?;
+    lock.try_lock().map_err(|error| storage_lock_error(defaults, error))?;
     // Unreadable or corrupt state is not a reset request.
     let current = load_storage_paths(defaults)?;
     if expected.as_ref().is_some_and(|expected| expected != &current) {
@@ -510,7 +511,24 @@ pub fn update_storage_paths_if_unchanged_in(
     })
 }
 
-fn lock_storage_paths(defaults: &AppPaths) -> DataResult<fs::File> {
+/// Hold this guard from before resolving a task's paths until its last use of them.
+pub fn hold_storage_paths() -> DataResult<fs::File> {
+    let defaults = AppPaths::installation_defaults()?;
+    let lock = open_storage_lock(&defaults)?;
+    lock.try_lock_shared().map_err(|error| storage_lock_error(&defaults, error))?;
+    Ok(lock)
+}
+
+fn storage_lock_error(defaults: &AppPaths, error: fs::TryLockError) -> DataError {
+    match error {
+        fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue(
+            "启动器正在使用或更改存储目录，请在任务结束后重试",
+        ),
+        fs::TryLockError::Error(source) => io_error("lock storage configuration", &defaults.config_dir, source),
+    }
+}
+
+fn open_storage_lock(defaults: &AppPaths) -> DataResult<fs::File> {
     fs::create_dir_all(&defaults.config_dir)
         .map_err(|source| io_error("create config directory", &defaults.config_dir, source))?;
     let metadata = fs::symlink_metadata(&defaults.config_dir)
@@ -539,7 +557,6 @@ fn lock_storage_paths(defaults: &AppPaths) -> DataResult<fs::File> {
     if !metadata.is_file() || is_reparse(&metadata) {
         return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
     }
-    lock.try_lock().map_err(|source| io_error("lock storage configuration", &path, source.into()))?;
     Ok(lock)
 }
 
