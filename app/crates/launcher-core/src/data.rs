@@ -519,6 +519,25 @@ pub fn hold_storage_paths() -> DataResult<fs::File> {
     Ok(lock)
 }
 
+/// Exclusively reserve both download destinations until installation or cleanup finishes.
+pub fn lock_install_directories(paths: &AppPaths) -> DataResult<Vec<fs::File>> {
+    let mut guards = Vec::new();
+    let mut directories = Vec::new();
+    for directory in [&paths.minecraft_root, &paths.cache_dir] {
+        let canonical = directory.canonicalize()
+            .map_err(|source| io_error("resolve install directory", directory, source))?;
+        if directories.contains(&canonical) { continue; }
+        let file = open_lock_file(&canonical.join(".nacl-install.lock"))?;
+        file.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue("游戏目录或缓存已有安装、修复或清理任务，请稍后重试"),
+            fs::TryLockError::Error(source) => io_error("lock install directory", directory, source),
+        })?;
+        directories.push(canonical);
+        guards.push(file);
+    }
+    Ok(guards)
+}
+
 fn storage_lock_error(defaults: &AppPaths, error: fs::TryLockError) -> DataError {
     match error {
         fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue(
@@ -536,14 +555,17 @@ fn open_storage_lock(defaults: &AppPaths) -> DataResult<fs::File> {
     if !metadata.is_dir() || is_reparse(&metadata) {
         return Err(DataError::InvalidSettingsValue("配置目录必须是普通目录"));
     }
-    let path = defaults.config_dir.join(".storage-paths.lock");
-    match fs::symlink_metadata(&path) {
+    open_lock_file(&defaults.config_dir.join(".storage-paths.lock"))
+}
+
+fn open_lock_file(path: &Path) -> DataResult<fs::File> {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => {
             return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(io_error("inspect storage lock", &path, source)),
+        Err(source) => return Err(io_error("inspect storage lock", path, source)),
     }
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -552,8 +574,8 @@ fn open_storage_lock(defaults: &AppPaths) -> DataResult<fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000).share_mode(0x0000_0001 | 0x0000_0002);
     }
-    let lock = options.open(&path).map_err(|source| io_error("open storage lock", &path, source))?;
-    let metadata = lock.metadata().map_err(|source| io_error("inspect storage lock", &path, source))?;
+    let lock = options.open(path).map_err(|source| io_error("open storage lock", path, source))?;
+    let metadata = lock.metadata().map_err(|source| io_error("inspect storage lock", path, source))?;
     if !metadata.is_file() || is_reparse(&metadata) {
         return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
     }
@@ -1130,6 +1152,27 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> DataError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_guard_reserves_each_destination_and_releases_after_partial_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = super::AppPaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
+        paths.initialize().unwrap();
+        let original_root = paths.minecraft_root.clone();
+        let original_cache = paths.cache_dir.clone();
+        let first = super::lock_install_directories(&paths).unwrap();
+        paths.minecraft_root = temp.path().join("other-root");
+        std::fs::create_dir(&paths.minecraft_root).unwrap();
+        assert!(super::lock_install_directories(&paths).is_err());
+        paths.cache_dir = paths.minecraft_root.clone();
+        let independent = super::lock_install_directories(&paths).unwrap();
+        drop(independent);
+        paths.minecraft_root = original_root;
+        assert!(super::lock_install_directories(&paths).is_err());
+        drop(first);
+        paths.cache_dir = original_cache;
+        assert!(super::lock_install_directories(&paths).is_ok());
+    }
+
     #[test]
     fn read_only_storage_preserves_legacy_registration_without_rewriting() {
         let root = tempfile::tempdir().unwrap();

@@ -448,6 +448,7 @@ fn clean_temporary_downloads(state: tauri::State<'_, InstallTaskState>) -> Resul
     if state.0.load(Ordering::SeqCst) != 0 {
         return Err("安装任务运行期间不能清理临时下载文件".to_string());
     }
+    let _guards = hold_install_paths(None)?;
     launcher_core::system::clean_temporary_downloads().map_err(|error| error.to_string())
 }
 
@@ -652,7 +653,7 @@ async fn repair_instance(
     state: tauri::State<'_, InstallTaskState>,
     instance_id: String,
 ) -> Result<launcher_core::maintenance::RepairInstanceReport, String> {
-    let storage = hold_storage_paths()?;
+    let storage = hold_install_paths(None)?;
     state
         .0
         .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -1063,16 +1064,18 @@ fn hold_storage_paths() -> Result<std::fs::File, String> {
     launcher_core::data::hold_storage_paths().map_err(|error| error.to_string())
 }
 
-fn hold_install_paths(expected: Option<&std::path::Path>) -> Result<std::fs::File, String> {
+fn hold_install_paths(expected: Option<&std::path::Path>) -> Result<Vec<std::fs::File>, String> {
     let guard = hold_storage_paths()?;
+    let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
     if let Some(expected) = expected {
-        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
         let actual = paths.minecraft_root.canonicalize().map_err(|error| error.to_string())?;
         if expected.canonicalize().ok().as_ref() != Some(&actual) {
             return Err("活动游戏目录已更改，请重新打开启动器，核对目录后再安装".into());
         }
     }
-    Ok(guard)
+    let mut guards = launcher_core::data::lock_install_directories(&paths).map_err(|error| error.to_string())?;
+    guards.push(guard);
+    Ok(guards)
 }
 
 fn acquire_content_task(
@@ -1238,7 +1241,11 @@ mod tests {
         assert_eq!(PathBuf::from(env::var_os("APPDATA").unwrap()), root.join("roaming"));
         assert_eq!(PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()), root.join("local"));
         let role = env::var("NACL_TEST_ROOT_SWITCH_ROLE").unwrap();
-        assert!(matches!(role.as_str(), "task" | "busy" | "idle"));
+        assert!(matches!(role.as_str(), "task" | "busy" | "idle" | "install-busy"));
+        if role == "install-busy" {
+            assert!(super::hold_install_paths(None).is_err(), "overlapping installs accepted");
+            return;
+        }
         let candidate = root.join("second");
         let mut settings = data::read_storage_path_configuration().unwrap().storage_paths;
         if role == "task" {
@@ -1255,6 +1262,9 @@ mod tests {
             drop(task);
             run_storage_test_child("idle", &root);
             assert!(super::hold_install_paths(Some(&root.join("first"))).is_err());
+            let install = super::hold_install_paths(Some(&candidate)).unwrap();
+            run_storage_test_child("install-busy", &root);
+            drop(install);
             assert!(super::hold_install_paths(Some(&candidate)).is_ok());
             return;
         }
