@@ -21,6 +21,7 @@ pub enum DataError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    InstallDirectoryBusy,
     InvalidSettingsValue(&'static str),
     SerializeSettings(serde_json::Error),
 }
@@ -53,6 +54,7 @@ impl fmt::Display for DataError {
                 "settings file {} is invalid: {source}",
                 path.display()
             ),
+            Self::InstallDirectoryBusy => formatter.write_str("游戏目录或缓存已有安装、修复或清理任务，请稍后重试"),
             Self::InvalidSettingsValue(message) => {
                 write!(formatter, "settings value is invalid: {message}")
             }
@@ -529,7 +531,7 @@ pub fn lock_install_directories(paths: &AppPaths) -> DataResult<Vec<fs::File>> {
         if directories.contains(&canonical) { continue; }
         let file = open_lock_file(&canonical.join(".nacl-install.lock"))?;
         file.try_lock().map_err(|error| match error {
-            fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue("游戏目录或缓存已有安装、修复或清理任务，请稍后重试"),
+            fs::TryLockError::WouldBlock => DataError::InstallDirectoryBusy,
             fs::TryLockError::Error(source) => io_error("lock install directory", directory, source),
         })?;
         directories.push(canonical);
