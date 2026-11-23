@@ -236,6 +236,7 @@ const {
 const launchState = ref<"idle" | "preparing" | "running">("idle");
 const launchedInstanceId = ref<string | null>(null);
 const launchError = ref("");
+const failureLogSection = ref<LogSection>("launcher");
 const launchWarning = ref("");
 const lastLaunch = ref<LaunchResult | null>(null);
 const lastExitCode = ref<number | null>(null);
@@ -684,6 +685,7 @@ async function startSelectedGame() {
   launchState.value = "preparing";
   launchedInstanceId.value = instance.id;
   launchError.value = "";
+  failureLogSection.value = "launcher";
   launchWarning.value = "";
   lastExitCode.value = null;
   try {
@@ -717,13 +719,13 @@ async function startSelectedGame() {
     launchState.value = "idle";
     launchedInstanceId.value = null;
     launchError.value = typeof error === "string" ? error : "启动游戏失败";
-    logSection.value = "game";
     void loadLogs();
   }
 }
 
-async function openGameLogs() {
-  logSection.value = "game";
+async function openFailureLogs() {
+  logSection.value = failureLogSection.value;
+  logSearch.value = "";
   currentPage.value = "logs";
   await loadLogs();
 }
@@ -1538,7 +1540,7 @@ const launcherEvents = createLauncherEvents({
     launchedInstanceId.value = null;
     lastExitCode.value = result.exitCode;
     if (result.exitCode !== 0) {
-      logSection.value = "game";
+      failureLogSection.value = "game";
       launchError.value = result.exitCode === null
         ? "游戏进程已结束，未返回退出码"
         : `游戏异常退出（代码 ${result.exitCode}），请查看游戏日志`;
@@ -1850,7 +1852,7 @@ watch(
               >
                 {{ javaDownloadState === "downloading" ? "正在下载 Java…" : `下载 Java ${requiredJavaMajor}` }}
               </button>
-              <button class="text-action" @click="openGameLogs">查看游戏日志</button>
+              <button class="text-action" @click="openFailureLogs">{{ failureLogSection === "game" ? "查看游戏日志" : "查看启动器日志" }}</button>
             </div>
             <div v-else-if="javaDetectionState === 'ready' && javaRuntimes.length === 0" class="inline-error launch-error">
               <span>{{ javaError || "未检测到 Java。安装游戏时可自动下载，也可现在安装常用的 Java 21。" }}</span>
@@ -2022,7 +2024,7 @@ watch(
           >
             {{ javaDownloadState === "downloading" ? "正在下载 Java…" : `下载 Java ${requiredJavaMajor}` }}
           </button>
-          <button class="text-action" @click="openGameLogs">查看游戏日志</button>
+          <button class="text-action" @click="openFailureLogs">{{ failureLogSection === "game" ? "查看游戏日志" : "查看启动器日志" }}</button>
         </div>
 
         <nav class="instance-tabs" aria-label="实例设置分类">
