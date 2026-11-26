@@ -826,7 +826,7 @@ async function updateLauncherSettings(settings: LauncherSettings) {
   const scanWasEnabled = launcherSettings.value.autoDetectJava;
   if (await launcherStore.save(settings)) {
     theme.value = launcherSettings.value.theme;
-    if (!scanWasEnabled && launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
+    if (scanWasEnabled !== launcherSettings.value.autoDetectJava) void loadJavaRuntimes(true);
   }
 }
 
@@ -1337,13 +1337,18 @@ async function startWindowResize(
   }
 }
 
-async function loadJavaRuntimes() {
+let javaScanGeneration = 0;
+async function loadJavaRuntimes(configured = false) {
+  const generation = ++javaScanGeneration;
   javaDetectionState.value = "loading";
   javaError.value = "";
   try {
-    javaRuntimes.value = await invoke<JavaRuntime[]>("detect_java_runtimes");
+    const runtimes = await invoke<JavaRuntime[]>("detect_java_runtimes", { configured });
+    if (disposed || generation !== javaScanGeneration) return;
+    javaRuntimes.value = runtimes;
     javaDetectionState.value = "ready";
   } catch (error) {
+    if (disposed || generation !== javaScanGeneration) return;
     javaDetectionState.value = "unavailable";
     javaError.value =
       typeof error === "string" ? error : "Java 检测暂不可用";
@@ -1463,8 +1468,7 @@ async function initializeApplication(): Promise<boolean> {
     await Promise.all([loadStorage(), loadGameDirectoryVersions()]);
     if (disposed) return false;
     void checkLauncherUpdates();
-    if (launcherSettings.value.autoDetectJava) void loadJavaRuntimes();
-    else javaDetectionState.value = "ready";
+    void loadJavaRuntimes(true);
     return true;
   } finally {
     applicationInitializing.value = false;

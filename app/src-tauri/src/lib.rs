@@ -2,10 +2,16 @@ mod notifications;
 mod window_behavior;
 
 #[tauri::command]
-async fn detect_java_runtimes() -> Result<Vec<launcher_core::java::JavaRuntime>, String> {
-    tauri::async_runtime::spawn_blocking(launcher_core::java::detect_java_runtimes)
+async fn detect_java_runtimes(configured: Option<bool>) -> Result<Vec<launcher_core::java::JavaRuntime>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if configured == Some(true) {
+            launcher_core::java::configured_java_inventory().map_err(|error| error.to_string())
+        } else {
+            Ok(launcher_core::java::detect_java_runtimes())
+        }
+    })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

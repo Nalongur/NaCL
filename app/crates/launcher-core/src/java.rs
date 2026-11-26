@@ -125,6 +125,10 @@ struct AdoptiumPackage {
 }
 
 pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
+    collect_runtimes(system_candidates())
+}
+
+fn system_candidates() -> Vec<JavaCandidate> {
     let mut candidates = Vec::new();
 
     if let Some(java_home) = env::var_os("JAVA_HOME") {
@@ -149,7 +153,22 @@ pub fn detect_java_runtimes() -> Vec<JavaRuntime> {
         candidates.extend(scan_root(&root, source, max_depth, managed));
     }
 
-    collect_runtimes(candidates)
+    candidates
+}
+
+/// Inventory shown in settings. A stale preference must not hide other usable runtimes.
+pub fn configured_java_inventory() -> Result<Vec<JavaRuntime>, JavaError> {
+    let paths = AppPaths::resolve()?;
+    let settings = load_or_create_settings(&paths)?;
+    let mut candidates = if settings.auto_detect_java {
+        system_candidates()
+    } else {
+        scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true)
+    };
+    if let Some(executable) = settings.preferred_java_path {
+        candidates.push(JavaCandidate { executable, source: "手动选择".into(), managed: false });
+    }
+    Ok(collect_runtimes(candidates))
 }
 
 /// Automatic discovery respects the settings; explicit manual detection remains unrestricted.
