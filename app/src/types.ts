@@ -417,7 +417,6 @@ export interface LaunchResult {
   logFile: string;
 }
 
-export interface GameExited {
-  instanceId: string;
+export interface GameExited extends Pick<LaunchResult, "instanceId" | "processId" | "startedEpochMs"> {
   exitCode: number | null;
 }

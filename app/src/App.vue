@@ -41,6 +41,7 @@ import type {
   MinecraftVersion,
   MemoryReport,
   LaunchResult,
+  GameExited,
   Page,
   SettingsSection,
   StorageReport,
@@ -713,6 +714,7 @@ async function startSelectedGame() {
       launchedInstanceId.value === instance.id
     ) {
       launchState.value = "running";
+      void reconcileGameState();
     }
     void loadLogs();
   } catch (error) {
@@ -782,20 +784,29 @@ function handleSettingAction(row: SettingRow) {
   openInstanceEditor(row.section);
 }
 
+function applyGameExit(result: GameExited) {
+  const launch = lastLaunch.value;
+  if (disposed || launchState.value !== "running" || !launch
+    || result.instanceId !== launch.instanceId || result.processId !== launch.processId
+    || result.startedEpochMs !== launch.startedEpochMs) return;
+  launchState.value = "idle";
+  launchedInstanceId.value = null;
+  lastExitCode.value = result.exitCode;
+  if (result.exitCode !== 0) {
+    failureLogSection.value = "game";
+    launchError.value = result.exitCode === null
+      ? "游戏进程已结束，未返回退出码"
+      : `游戏异常退出（代码 ${result.exitCode}），请查看游戏日志`;
+  }
+  void loadLogs();
+}
+
 async function reconcileGameState() {
   const instanceId = launchedInstanceId.value;
   if (!instanceId || launchState.value !== "running") return;
   try {
-    const running = await invoke<boolean>("is_game_running", { instanceId });
-    if (
-      !running &&
-      launchState.value === "running" &&
-      launchedInstanceId.value === instanceId
-    ) {
-      launchState.value = "idle";
-      launchedInstanceId.value = null;
-      void loadLogs();
-    }
+    const exit = await invoke<GameExited | null>("game_exit_result", { instanceId });
+    if (exit) applyGameExit(exit);
   } catch {
     // The exit event remains the primary signal; polling only repairs missed events.
   }
@@ -1539,19 +1550,7 @@ const launcherEvents = createLauncherEvents({
   clearInterval: id => window.clearInterval(id),
 }, {
   installProgress: progress => { installProgress.value = progress; },
-  gameExited: result => {
-    if (result.instanceId !== launchedInstanceId.value) return;
-    launchState.value = "idle";
-    launchedInstanceId.value = null;
-    lastExitCode.value = result.exitCode;
-    if (result.exitCode !== 0) {
-      failureLogSection.value = "game";
-      launchError.value = result.exitCode === null
-        ? "游戏进程已结束，未返回退出码"
-        : `游戏异常退出（代码 ${result.exitCode}），请查看游戏日志`;
-    }
-    void loadLogs();
-  },
+  gameExited: applyGameExit,
   reconcile: reconcileGameState,
   error: () => { launchError.value = "任务状态监听不可用，请重新打开启动器"; },
 });

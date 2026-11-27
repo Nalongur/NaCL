@@ -116,10 +116,9 @@ async fn launch_game(
             .0
             .lock()
             .map_err(|_| "游戏进程状态不可用".to_string())?;
-        if running.contains_key(&request.instance_id) {
+        if !running.reserve_launch(&request.instance_id) {
             return Err("该实例已经在运行".to_string());
         }
-        running.insert(request.instance_id.clone(), 0);
     }
 
     let instance_id = request.instance_id.clone();
@@ -133,16 +132,15 @@ async fn launch_game(
                     &format!("实例 {instance_id} 启动失败：{error}"),
                 );
                 if let Ok(mut running) = processes.lock() {
-                    running.remove(&instance_id);
+                    running.active.remove(&instance_id);
                 }
                 report_task_failure(&app, launcher_core::logs::FailureKind::Launch);
                 return Err(error.to_string());
             }
         };
         let result = launched.result.clone();
-        if let Ok(mut running) = processes.lock() {
-            running.insert(instance_id.clone(), result.process_id);
-        }
+        let process_id = result.process_id;
+        let started_epoch_ms = result.started_epoch_ms;
         let _ = launcher_core::logs::append_launcher_log(
             "info",
             &format!("实例 {instance_id} 已启动，进程 {}", result.process_id),
@@ -151,23 +149,18 @@ async fn launch_game(
             let _storage = storage;
             let mut child = launched.child;
             let exit_code = child.wait().ok().and_then(|status| status.code());
+            let exit = GameExited { instance_id, process_id, started_epoch_ms, exit_code };
             if let Ok(mut running) = processes.lock() {
-                running.remove(&instance_id);
+                running.finish(&exit);
             }
+            let _ = app.emit("game-exited", &exit);
             let _ = launcher_core::logs::append_launcher_log(
                 "info",
-                &format!("实例 {instance_id} 已退出，退出码 {exit_code:?}"),
+                &format!("实例 {} 已退出，退出码 {exit_code:?}", exit.instance_id),
             );
             if exit_code != Some(0) {
                 report_task_failure(&app, launcher_core::logs::FailureKind::GameExit);
             }
-            let _ = app.emit(
-                "game-exited",
-                GameExited {
-                    instance_id,
-                    exit_code,
-                },
-            );
         });
         Ok(result)
     })
@@ -191,7 +184,16 @@ fn is_game_running(
         .0
         .lock()
         .map_err(|_| "游戏进程状态不可用".to_string())?;
-    Ok(running.contains_key(&instance_id))
+    Ok(running.active.contains(&instance_id))
+}
+
+#[tauri::command]
+fn game_exit_result(
+    state: tauri::State<'_, GameTaskState>,
+    instance_id: String,
+) -> Result<Option<GameExited>, String> {
+    let games = state.0.lock().map_err(|_| "游戏进程状态不可用".to_string())?;
+    Ok(games.last_exits.get(&instance_id).cloned())
 }
 
 #[tauri::command]
@@ -291,14 +293,14 @@ async fn change_instance_layout(
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let (game_guard, content_guard, install_guard) = {
     let mut running = games.0.lock().map_err(|_| "游戏进程状态不可用".to_string())?;
-    if running.contains_key(&instance_id) {
+    if running.active.contains(&instance_id) {
         return Err("请先退出游戏".into());
     }
     installs.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| "请先结束安装或修复任务".to_string())?;
     let install_guard = InstallTaskReset(Arc::clone(&installs.0));
     let content_guard = acquire_content_task(&content, &instance_id)?;
-    running.insert(instance_id.clone(), 0);
+    running.active.insert(instance_id.clone());
     let game_guard = LayoutGameGuard { games: Arc::clone(&games.0), id: instance_id };
     (game_guard, content_guard, install_guard)
     };
@@ -314,14 +316,14 @@ async fn change_instance_layout(
 }
 
 struct LayoutGameGuard {
-    games: Arc<Mutex<HashMap<String, u32>>>,
+    games: Arc<Mutex<GameProcesses>>,
     id: String,
 }
 
 impl Drop for LayoutGameGuard {
     fn drop(&mut self) {
         if let Ok(mut games) = self.games.lock() {
-            games.remove(&self.id);
+            games.active.remove(&self.id);
         }
     }
 }
@@ -402,7 +404,7 @@ fn update_storage_paths(
     // Match layout changes: games is always acquired before content.
     let game_tasks = games.0.lock().map_err(|_| "游戏任务状态不可用".to_string())?;
     let content_tasks = content.0.lock().map_err(|_| "内容任务状态不可用".to_string())?;
-    if !content_tasks.is_empty() || !game_tasks.is_empty() {
+    if !content_tasks.is_empty() || !game_tasks.active.is_empty() {
         return Err("请先结束游戏和内容任务，再切换目录".into());
     }
     install.0.compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
@@ -964,6 +966,7 @@ pub fn run() {
             install_modpack,
             install_content,
             import_local_content,
+            game_exit_result,
             is_game_running,
             launch_game,
             launch_preflight,
@@ -1004,7 +1007,7 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "windows")]
 fn configure_edit_menu(webview: &tauri::webview::PlatformWebview) -> windows_core::Result<()> {
@@ -1167,7 +1170,28 @@ impl Drop for InstallTaskReset {
 }
 
 #[derive(Default)]
-struct GameTaskState(Arc<Mutex<HashMap<String, u32>>>);
+struct GameTaskState(Arc<Mutex<GameProcesses>>);
+
+#[derive(Default)]
+struct GameProcesses {
+    active: HashSet<String>,
+    last_exits: HashMap<String, GameExited>,
+}
+
+impl GameProcesses {
+    fn reserve_launch(&mut self, id: &str) -> bool {
+        if !self.active.insert(id.to_owned()) {
+            return false;
+        }
+        self.last_exits.remove(id);
+        true
+    }
+
+    fn finish(&mut self, exit: &GameExited) {
+        self.active.remove(&exit.instance_id);
+        self.last_exits.insert(exit.instance_id.clone(), exit.clone());
+    }
+}
 
 #[derive(Default)]
 struct AuthTaskState(Arc<AtomicBool>);
@@ -1194,6 +1218,26 @@ mod tests {
     use super::InstallTaskReset;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn polling_observes_the_exit_until_the_same_instance_launches_again() {
+        let mut games = super::GameProcesses::default();
+        assert!(games.reserve_launch("first"));
+        assert!(!games.reserve_launch("first"));
+        let exit = super::GameExited {
+            instance_id: "first".into(),
+            process_id: 24,
+            started_epoch_ms: 1200,
+            exit_code: Some(1),
+        };
+        games.finish(&exit);
+        assert!(games.active.is_empty());
+        assert!(games.reserve_launch("other"));
+        let recorded = games.last_exits.get("first").unwrap();
+        assert_eq!((recorded.process_id, recorded.started_epoch_ms, recorded.exit_code), (24, 1200, Some(1)));
+        assert!(games.reserve_launch("first"));
+        assert!(!games.last_exits.contains_key("first"));
+    }
 
     #[test]
     fn content_tasks_lock_game_directory_across_instances_and_states() {
@@ -1313,5 +1357,7 @@ mod tests {
 #[serde(rename_all = "camelCase")]
 struct GameExited {
     instance_id: String,
+    process_id: u32,
+    started_epoch_ms: u128,
     exit_code: Option<i32>,
 }
