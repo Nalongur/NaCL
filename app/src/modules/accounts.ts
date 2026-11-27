@@ -4,7 +4,7 @@ import type { MicrosoftAccount, OfflineProfile } from '../types.ts';
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
 /** Owns identity selection, auth requests, editor state and obsolete async results. */
-export function createAccounts(invoke: Invoke, confirm: (message: string) => boolean) {
+export function createAccounts(invoke: Invoke, confirm: (message: string) => boolean | Promise<boolean>) {
   const offlineProfile = ref<OfflineProfile | null>(null);
   const offlineEditorOpen = ref(false);
   const offlineUsername = ref('');
@@ -58,8 +58,8 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
     }
   }
   async function logoutMicrosoft() {
-    if (disposed || microsoftLoginState.value !== 'idle' || !microsoftAccount.value
-      || !confirm('退出 Microsoft 正版账号并删除本机保存的登录凭据？')) return;
+    if (disposed || microsoftLoginState.value !== 'idle' || !microsoftAccount.value) return;
+    if (!await confirm('退出 Microsoft 正版账号并删除本机保存的登录凭据？') || disposed) return;
     const generation = ++microsoftGeneration;
     microsoftLoginState.value = 'signing-out';
     microsoftLoginError.value = '';

@@ -8,7 +8,7 @@ import { createStorageController } from "./modules/storage";
 import { createStorageRecovery } from "./modules/storageRecovery";
 import { createLauncherEvents } from "./modules/launcherEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import DownloadStrategyPanel from "./components/DownloadStrategyPanel.vue";
 import ContentBrowserDrawer from "./components/ContentBrowserDrawer.vue";
@@ -224,7 +224,7 @@ const maintenanceState = ref<"idle" | "working" | "done" | "error">("idle");
 const logSearch = ref("");
 const logSection = ref<LogSection>("game");
 const helpSection = ref<HelpSection>("diagnostics");
-const accounts = createAccounts(invoke, message => window.confirm(message));
+const accounts = createAccounts(invoke, confirm);
 const {
   offlineProfile, offlineEditorOpen, offlineUsername, offlineProfileState, offlineProfileError,
   microsoftAccount, accountMode, microsoftLoginState, microsoftLoginError,
@@ -696,7 +696,7 @@ async function startSelectedGame() {
     });
     if (disposed) return;
     if (launcherSettings.value.compatibilityWarnings && warnings.length
-      && !window.confirm(`${warnings.join("\n")}\n仍要启动游戏？`)) {
+      && !await confirm(`${warnings.join("\n")}\n仍要启动游戏？`)) {
       launchState.value = "idle";
       launchedInstanceId.value = null;
       return;
@@ -893,9 +893,10 @@ function closeLogPanel() {
 }
 
 async function deleteActiveLog() {
-  if (!activeLog.value || !window.confirm(`删除日志“${activeLog.value.name}”？`)) return;
+  const log = activeLog.value;
+  if (!log || !await confirm(`删除日志“${log.name}”？`)) return;
   try {
-    await invoke("delete_log", { name: activeLog.value.name });
+    await invoke("delete_log", { name: log.name });
     closeLogPanel();
     await loadLogs();
   } catch (error) {
@@ -1164,7 +1165,7 @@ async function resumeInstall() {
 }
 
 async function cancelInstall() {
-  if (!window.confirm("取消当前安装？已完成并校验的共享文件会保留，之后可复用。")) return;
+  if (!await confirm("取消当前安装？已完成并校验的共享文件会保留，之后可复用。")) return;
   try {
     installCancelledByUser.value = true;
     await invoke("cancel_install");
@@ -1180,7 +1181,7 @@ async function changeInstanceLayout(rollback: boolean) {
   const message = rollback
     ? "请先退出 PCL 和 NaCL 中正在运行的该实例。回退会把当前游戏数据带回旧布局，PCL 中的副本将独立保存。继续？"
     : `将“${instance.name}”迁移到 ${appPaths.value?.minecraftRoot ?? ".minecraft"}？旧游戏目录会作为备份保留。`;
-  if (!window.confirm(message)) return;
+  if (!await confirm(message)) return;
   instanceSaveState.value = "saving";
   instanceSaveError.value = "";
   try {
@@ -1222,7 +1223,7 @@ async function deleteSelectedInstance() {
     instanceSaveError.value = "游戏正在运行，无法移动此实例到回收区";
     return;
   }
-  if (!window.confirm(instance.source === "external"
+  if (!await confirm(instance.source === "external"
     ? `移除“${instance.name}”的 NaCL 记录？原版本文件、存档和 PCL 配置会保留。`
     : `将实例“${instance.name}”及其存档移到回收区？共享目录中的 PCL 版本也会移出。`)) return;
   instanceSaveState.value = "saving";
@@ -1272,7 +1273,7 @@ async function restoreDeletedInstance(instanceId: string) {
 async function permanentlyDeleteInstance(instanceId: string) {
   const instance = deletedInstances.value.find((item) => item.id === instanceId);
   if (!instance || deletedInstancesBusy.value) return;
-  if (!window.confirm(instance.source === "external"
+  if (!await confirm(instance.source === "external"
     ? `彻底删除“${instance.name}”的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
     : `彻底删除“${instance.name}”及其存档？此操作无法撤销。`)) return;
   deletedInstancesBusy.value = true;

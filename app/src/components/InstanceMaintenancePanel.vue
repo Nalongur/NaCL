@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
+import { confirm, save } from "@tauri-apps/plugin-dialog";
 import type {
   CrashAnalysis,
   ExportInstanceReport,
@@ -41,7 +41,7 @@ async function scanFiles() {
 }
 
 async function repairFiles() {
-  if (!window.confirm("将重新校验并补全客户端、加载器、依赖库和资源文件。继续吗？")) return;
+  if (!await confirm("将重新校验并补全客户端、加载器、依赖库和资源文件。继续吗？")) return;
   scanState.value = "repairing";
   error.value = "";
   try {

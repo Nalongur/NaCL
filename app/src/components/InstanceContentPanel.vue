@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type { ContentUpdate, LauncherInstance, ManagedContent, WorldInfo } from "../types";
 import ContentBrowserDrawer from "./ContentBrowserDrawer.vue";
 
@@ -78,7 +78,7 @@ async function setEnabled(item: ManagedContent, enabled: boolean) {
 }
 
 async function remove(item: ManagedContent) {
-  if (!window.confirm(`移除“${item.name}”？文件会先移入实例的 NaCL 回收目录。`)) return;
+  if (!await confirm(`移除“${item.name}”？文件会先移入实例的 NaCL 回收目录。`)) return;
   actionItemId.value = item.id;
   error.value = "";
   try {
@@ -170,12 +170,12 @@ function toggleAllVisible() {
 }
 
 async function runBatch(action: "enable" | "disable" | "update" | "remove") {
-  if (selectedIds.value.length === 0) return;
-  if (action === "remove" && !window.confirm(`移除选中的 ${selectedIds.value.length} 项？文件会先移入 NaCL 回收目录。`)) return;
+  const request = { instanceId: props.instance.id, itemIds: [...selectedIds.value] };
+  if (request.itemIds.length === 0) return;
+  if (action === "remove" && !await confirm(`移除选中的 ${request.itemIds.length} 项？文件会先移入 NaCL 回收目录。`)) return;
   batchState.value = action;
   error.value = "";
   try {
-    const request = { instanceId: props.instance.id, itemIds: selectedIds.value };
     if (action === "update") {
       items.value = await invoke<ManagedContent[]>("update_content_batch", { request });
       await checkUpdates();
