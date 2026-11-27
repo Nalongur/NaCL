@@ -71,17 +71,19 @@ async function analyzeCrash() {
 }
 
 async function exportFiles() {
-  const destination = await save({
-    title: "导出 NaCL 实例",
-    defaultPath: `${props.instance.name}.zip`,
-    filters: [{ name: "ZIP 归档", extensions: ["zip"] }],
-  });
-  if (!destination) return;
+  if (exportState.value === "running") return;
+  const instance = props.instance;
   exportState.value = "running";
   error.value = "";
   try {
+    const destination = await save({
+      title: "导出 NaCL 实例",
+      defaultPath: `${instance.name}.zip`,
+      filters: [{ name: "ZIP 归档", extensions: ["zip"] }],
+    });
+    if (!destination) return;
     exportReport.value = await invoke<ExportInstanceReport>("export_instance", {
-      instanceId: props.instance.id,
+      instanceId: instance.id,
       destination,
     });
   } catch (reason) {
