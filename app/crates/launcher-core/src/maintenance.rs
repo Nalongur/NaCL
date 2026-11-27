@@ -82,6 +82,7 @@ pub enum MaintenanceError {
     Installer(InstallError),
     InvalidMetadata(String),
     UnsafeDestination(PathBuf),
+    DestinationExists(PathBuf),
     Io {
         action: &'static str,
         path: PathBuf,
@@ -105,6 +106,7 @@ impl fmt::Display for MaintenanceError {
             Self::UnsafeDestination(path) => {
                 write!(formatter, "导出目标不安全：{}", path.display())
             }
+            Self::DestinationExists(path) => write!(formatter, "文件已存在，请选择其他导出文件名：{}", path.display()),
             Self::Io {
                 action,
                 path,
@@ -510,6 +512,9 @@ pub fn export_instance_in(
     if canonical_parent.starts_with(&canonical_root) {
         return Err(MaintenanceError::UnsafeDestination(destination));
     }
+    if destination.exists() {
+        return Err(MaintenanceError::DestinationExists(destination));
+    }
 
     let mut temporary = NamedTempFile::new_in(parent)
         .map_err(|source| io_error("创建导出临时文件", parent, source))?;
@@ -518,12 +523,15 @@ pub fn export_instance_in(
         .as_file_mut()
         .sync_all()
         .map_err(|source| io_error("同步实例导出文件", temporary.path(), source))?;
-    if destination.exists() {
-        return Err(MaintenanceError::UnsafeDestination(destination));
-    }
     temporary
-        .persist(&destination)
-        .map_err(|error| io_error("完成实例导出", &destination, error.error))?;
+        .persist_noclobber(&destination)
+        .map_err(|error| {
+            if error.error.kind() == io::ErrorKind::AlreadyExists {
+                MaintenanceError::DestinationExists(destination.clone())
+            } else {
+                io_error("完成实例导出", &destination, error.error)
+            }
+        })?;
     Ok(ExportInstanceReport {
         destination,
         files,
