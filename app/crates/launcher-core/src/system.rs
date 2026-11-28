@@ -101,7 +101,7 @@ pub fn diagnostics() -> Result<DiagnosticReport, SystemError> {
         app_version: env!("CARGO_PKG_VERSION"),
         operating_system: std::env::consts::OS,
         architecture: std::env::consts::ARCH,
-        java_runtime_count: java::detect_java_runtimes().len(),
+        java_runtime_count: java::configured_java_inventory_in(&paths)?.len(),
         instance_count: instance::list_instances_in(&paths)?.len(),
         roaming_data_path: paths.roaming_root,
         local_data_path: paths.local_root,

@@ -159,7 +159,11 @@ fn system_candidates() -> Vec<JavaCandidate> {
 /// Inventory shown in settings. A stale preference must not hide other usable runtimes.
 pub fn configured_java_inventory() -> Result<Vec<JavaRuntime>, JavaError> {
     let paths = AppPaths::resolve()?;
-    let settings = load_or_create_settings(&paths)?;
+    Ok(configured_java_inventory_in(&paths)?)
+}
+
+pub(crate) fn configured_java_inventory_in(paths: &AppPaths) -> Result<Vec<JavaRuntime>, DataError> {
+    let settings = load_or_create_settings(paths)?;
     let mut candidates = if settings.auto_detect_java {
         system_candidates()
     } else {
