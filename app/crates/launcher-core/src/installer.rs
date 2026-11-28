@@ -346,32 +346,35 @@ where
         .as_ref()
         .map_or(8, |java| java.major_version);
 
-    if let Some(required_java) = metadata.java_version.as_ref() {
-        let has_compatible_runtime = java::runtimes_for_automatic_use(&paths, &launcher_settings)
+    let loader_kind = request.loader.unwrap_or(GameLoader::Vanilla);
+    let needs_processor = matches!(loader_kind, GameLoader::Forge | GameLoader::NeoForge);
+    let mut selected_java = None;
+    if metadata.java_version.is_some() || needs_processor {
+        selected_java = java::runtimes_for_automatic_use(&paths, &launcher_settings)
             .map_err(InstallError::Java)?
-            .iter()
-            .any(|runtime| runtime.major_version == Some(required_java.major_version));
-        if !has_compatible_runtime {
+            .into_iter()
+            .find(|runtime| runtime.major_version == Some(required_java_major));
+        if selected_java.is_none() {
             if launcher_settings.manage_runtimes {
                 progress(InstallProgress {
                     stage: InstallStage::Metadata,
                     completed_files: 0,
                     total_files: 0,
-                    current_file: format!("Java {} 运行环境", required_java.major_version),
+                    current_file: format!("Java {required_java_major} 运行环境"),
                     downloaded_bytes: 0,
                     download_speed_bytes_per_second: 0,
                     download_engine: DownloadEngine::Streaming,
                     active_connections: 0,
                 });
-                java::install_managed_runtime_controlled(
-                    required_java.major_version,
+                selected_java = Some(java::install_managed_runtime_controlled(
+                    required_java_major,
                     &control,
                     &|update| {
                         progress(InstallProgress {
                             stage: InstallStage::Metadata,
                             completed_files: 0,
                             total_files: 0,
-                            current_file: format!("Java {} 运行环境", required_java.major_version),
+                            current_file: format!("Java {required_java_major} 运行环境"),
                             downloaded_bytes: update.downloaded_bytes,
                             download_speed_bytes_per_second: update.speed_bytes_per_second,
                             download_engine: update.engine,
@@ -382,9 +385,9 @@ where
                 .map_err(|error| match error {
                     JavaError::Cancelled => InstallError::Cancelled,
                     error => InstallError::Java(error),
-                })?;
+                })?);
             } else {
-                return Err(InstallError::JavaRequired(required_java.major_version));
+                return Err(InstallError::JavaRequired(required_java_major));
             }
         }
     }
@@ -438,7 +441,6 @@ where
         &control,
     )?;
 
-    let loader_kind = request.loader.unwrap_or(GameLoader::Vanilla);
     let mut loader_config = LoaderConfig::vanilla();
     let mut loader_artifact_count = 0;
     if loader_kind != GameLoader::Vanilla {
@@ -459,7 +461,7 @@ where
                 loader_kind,
                 &request.version_id,
                 loader_version,
-                required_java_major,
+                &selected_java.as_ref().ok_or(InstallError::JavaRequired(required_java_major))?.path,
                 &metadata_value,
                 &download_settings,
                 &progress,
@@ -667,7 +669,7 @@ fn install_processor_loader<F, C>(
     loader: GameLoader,
     game_version: &str,
     loader_version: &str,
-    required_java_major: u16,
+    java_executable: &str,
     base_profile: &serde_json::Value,
     download_settings: &DownloadSettings,
     progress: &F,
@@ -714,10 +716,6 @@ where
         },
     )?;
 
-    let runtime = java::detect_java_runtimes()
-        .into_iter()
-        .find(|runtime| runtime.major_version == Some(required_java_major))
-        .ok_or(InstallError::JavaRequired(required_java_major))?;
     let launcher_profiles = paths.cache_dir.join("launcher_profiles.json");
     if !launcher_profiles.is_file() {
         fs::write(&launcher_profiles, b"{\"profiles\":{}}\n")
@@ -731,7 +729,7 @@ where
     let error_output = output
         .try_clone()
         .map_err(|source| io_error("复制加载器安装日志句柄", &process_log, source))?;
-    let mut command = Command::new(&runtime.path);
+    let mut command = Command::new(java_executable);
     command
         .arg("-jar")
         .arg(&installer_path)
