@@ -8,9 +8,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - 开发版默认游戏根目录和缓存改为可执行文件同目录的 `.minecraft` 与 `cache`，支持登记和切换多个游戏根目录，保留旧目录记录与自定义缓存，不自动迁移数据。
 - 增加只读发现和添加已有 PCL 版本；外部记录的删除与恢复不移动游戏文件，复制、自动修复及共享根目录导出受限。
-- 新实例默认语言为简体中文，可选择其他语言；已有语言保留，按资源索引或已知版本处理语言代码大小写。原版与 Fabric 的 1.21.1 中文标题界面已验证，旧版真实游戏仍待验收。
+- 新实例默认语言为简体中文，可选择其他语言；已有语言保留，按资源索引或已知版本处理语言代码大小写。已在原版 1.10.2、原版及 Fabric 1.21.1 的真实标题界面验证中文。修复同一层的不同平台依赖相互覆盖导致 1.10.2 无法启动的问题。
 - Development builds default to `.minecraft` and `cache` beside the executable, support multiple registered game roots, and retain legacy paths without moving data. Existing PCL versions can be discovered and registered with explicit game-directory choice; external-instance operations are restricted to protect game files.
-- New instances default to Simplified Chinese, with selectable languages and preservation of existing choices. Language-code casing follows the asset index or known release version. Chinese title screens were verified for vanilla and Fabric on 1.21.1; older games remain unverified.
+- New instances default to Simplified Chinese and preserve existing language preferences. Language-code casing follows the asset index or known release version. Chinese title screens were verified on vanilla 1.10.2 and on vanilla and Fabric 1.21.1. Platform-specific libraries declared in the same profile now coexist, fixing a startup failure on 1.10.2.
 - 修复 Windows 扩展路径传入 Java classpath 和 JNA 路径参数造成的类加载与本地库加载失败；文件系统路径校验保持原有边界。
 - Fixed Java class and JNA native-library loading when Windows extended paths reach Java arguments, while retaining filesystem path validation.
 - 接通正式版本更新提示、系统通知、失败后的本地诊断和启动器日志维护；遵循对应的设置开关。

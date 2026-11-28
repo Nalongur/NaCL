@@ -402,18 +402,18 @@ fn merge_profile(base: &mut serde_json::Value, child: serde_json::Value) -> Resu
         if key == "libraries" {
             let mut libs = base.remove(key).unwrap_or_else(|| serde_json::json!([]));
             let target = libs.as_array_mut().ok_or("父版本 libraries 格式无效")?;
-            for lib in value.as_array().ok_or("版本 libraries 格式无效")? {
-                let id = library_identity(lib)?;
-                let mut index = 0;
-                while index < target.len() {
-                    if library_identity(&target[index])? == id {
-                        target.remove(index);
-                    } else {
-                        index += 1;
-                    }
+            let additions = value.as_array().ok_or("版本 libraries 格式无效")?;
+            let replaced = additions.iter().map(library_identity)
+                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            // A single layer may specify several platform variants of the same library.
+            // Only inherited entries participate in replacement.
+            let inherited = std::mem::take(target);
+            for lib in inherited {
+                if !replaced.contains(&library_identity(&lib)?) {
+                    target.push(lib);
                 }
-                target.push(lib.clone());
             }
+            target.extend(additions.iter().cloned());
             base.insert(key.clone(), libs);
         } else if key == "arguments" {
             let mut args = base.remove(key).unwrap_or_else(|| serde_json::json!({}));
@@ -544,6 +544,26 @@ pub fn resolve_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keeps_same_layer_platform_variants_when_replacing_inherited_library() {
+        use serde_json::json;
+
+        let variants = json!([
+            {"name": "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209",
+             "rules": [{"action": "allow"}, {"action": "disallow", "os": {"name": "osx"}}]},
+            {"name": "org.lwjgl.lwjgl:lwjgl:2.9.2-nightly-20140822",
+             "rules": [{"action": "allow", "os": {"name": "osx"}}]}
+        ]);
+        let layer = json!({"libraries": variants});
+        let mut root = json!({});
+        merge_profile(&mut root, layer.clone()).unwrap();
+        assert_eq!(root["libraries"], variants);
+
+        let mut inherited = json!({"libraries": [{"name": "org.lwjgl.lwjgl:lwjgl:2.8.5"}]});
+        merge_profile(&mut inherited, layer).unwrap();
+        assert_eq!(inherited["libraries"], variants);
+    }
+
     #[test]
     fn child_replaces_same_classifier_even_when_packaging_differs() {
         let root = tempfile::tempdir().unwrap();
