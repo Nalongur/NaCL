@@ -487,7 +487,7 @@ where
             offset += count as u64;
             attempt_bytes += count as u64;
             let total = downloaded.fetch_add(count as u64, Ordering::Relaxed) + count as u64;
-            limiter.throttle(count as u64);
+            limiter.throttle(count as u64, control)?;
             let speed = transfer_rate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -551,7 +551,7 @@ where
         file.write_all(&buffer[..count])
             .map_err(|source| io_error("写入流式临时文件", request.temporary_path, source))?;
         total = total.saturating_add(count as u64);
-        limiter.throttle(count as u64);
+        limiter.throttle(count as u64, control)?;
         progress(TransferUpdate {
             downloaded_bytes: total,
             speed_bytes_per_second: transfer_rate.record(count as u64),
@@ -805,9 +805,13 @@ impl RateLimiter {
         }
     }
 
-    fn throttle(&self, bytes: u64) {
+    fn throttle(
+        &self,
+        bytes: u64,
+        control: &(impl Fn() -> DownloadControl + Sync),
+    ) -> Result<(), DownloadError> {
         if self.bytes_per_second == 0 {
-            return;
+            return Ok(());
         }
         let duration = Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
         let target = {
@@ -822,8 +826,12 @@ impl RateLimiter {
             *next += duration;
             *next
         };
-        if let Some(delay) = target.checked_duration_since(Instant::now()) {
-            thread::sleep(delay);
+        loop {
+            wait_for_control(control)?;
+            let Some(delay) = target.checked_duration_since(Instant::now()) else {
+                return Ok(());
+            };
+            thread::sleep(delay.min(Duration::from_millis(100)));
         }
     }
 }
@@ -1251,6 +1259,40 @@ mod tests {
         assert!(!ranges
             .iter()
             .any(|range| range == &format!("bytes=0-{}", piece_size - 1)));
+    }
+
+    #[test]
+    fn streaming_cancellation_interrupts_a_low_rate_wait() {
+        let _guard = network_test_guard();
+        let server = TestServer::start(test_data(4096), ServerMode::IgnoreRange);
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path().join("download.part");
+        let first_write_observed = OnceLock::new();
+        let result = download(
+            &test_client(),
+            DownloadRequest {
+                label: "limited",
+                url: &server.url,
+                expected_size: 4096,
+                identity: "limited-v1",
+                temporary_path: &temporary,
+            },
+            DownloadOptions { segment_connections: 1, speed_limit_kib_per_second: 1, ..test_options() },
+            &|| {
+                if temporary.metadata().is_ok_and(|file| file.len() > 0)
+                    && first_write_observed.get_or_init(std::time::Instant::now).elapsed()
+                        >= Duration::from_millis(150)
+                {
+                    DownloadControl::Cancelled
+                } else {
+                    DownloadControl::Running
+                }
+            },
+            &|_| {},
+        );
+        assert!(matches!(result, Err(super::DownloadError::Cancelled)));
+        assert!(first_write_observed.get().unwrap().elapsed() < Duration::from_secs(2),
+            "cancellation waited for the rate limit");
     }
 
     #[test]
