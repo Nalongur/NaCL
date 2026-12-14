@@ -11,7 +11,8 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
   const offlineProfileState = ref<'idle' | 'saving'>('idle');
   const offlineProfileError = ref('');
   const microsoftAccount = ref<MicrosoftAccount | null>(null);
-  const accountMode = ref<'microsoft' | 'offline'>('microsoft');
+  const accountMode = ref<'microsoft' | 'offline'>('offline');
+  const accountsReady = ref(false);
   const microsoftLoginState = ref<'idle' | 'waiting' | 'signing-out'>('idle');
   const microsoftLoginError = ref('');
   let disposed = false;
@@ -24,6 +25,11 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
   const activeMinecraftCape = computed(() =>
     microsoftAccount.value?.capes.find(cape => cape.state.toLowerCase() === 'active') ?? null);
   const usingMicrosoftAccount = computed(() => accountMode.value === 'microsoft' && microsoftAccount.value !== null);
+  const launchIdentity = computed(() => {
+    if (!accountsReady.value || microsoftLoginState.value !== 'idle' || offlineProfileState.value !== 'idle') return null;
+    if (usingMicrosoftAccount.value) return { mode: 'microsoft' as const, profile: microsoftAccount.value };
+    return offlineProfile.value ? { mode: 'offline' as const, profile: offlineProfile.value } : null;
+  });
   const currentAccountName = computed(() => usingMicrosoftAccount.value
     ? microsoftAccount.value?.minecraftName ?? 'Microsoft' : offlineProfile.value?.username ?? '未登录');
   const currentAccountStatus = computed(() => usingMicrosoftAccount.value
@@ -128,7 +134,15 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
       microsoftLoginError.value = typeof error === 'string' ? error : '无法读取 Microsoft 账号';
     }
   }
-  function dispose() { disposed = true; }
+  async function loadAccounts() {
+    accountsReady.value = false;
+    await Promise.all([loadOfflineProfile(), loadMicrosoftAccount()]);
+    if (!disposed) accountsReady.value = true;
+  }
+  function dispose() {
+    disposed = true;
+    accountsReady.value = false;
+  }
 
   return {
     offlineProfile, offlineEditorOpen, offlineUsername, offlineProfileState, offlineProfileError,
@@ -136,6 +150,6 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
     activeMinecraftSkin, activeMinecraftCape, usingMicrosoftAccount, currentAccountName, currentAccountStatus,
     openOfflineEditor, closeOfflineEditor, connectMicrosoft, logoutMicrosoft,
     useOfflineAccount, useMicrosoftAccount, skinLayerStyle, saveOfflineProfile,
-    loadOfflineProfile, loadMicrosoftAccount, dispose,
+    loadOfflineProfile, loadMicrosoftAccount, loadAccounts, accountsReady, launchIdentity, dispose,
   };
 }

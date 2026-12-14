@@ -228,11 +228,11 @@ const helpSection = ref<HelpSection>("diagnostics");
 const accounts = createAccounts(invoke, confirm);
 const {
   offlineProfile, offlineEditorOpen, offlineUsername, offlineProfileState, offlineProfileError,
-  microsoftAccount, accountMode, microsoftLoginState, microsoftLoginError,
+  microsoftAccount, accountsReady, launchIdentity, microsoftLoginState, microsoftLoginError,
   activeMinecraftSkin, activeMinecraftCape, usingMicrosoftAccount, currentAccountName, currentAccountStatus,
   openOfflineEditor, closeOfflineEditor, connectMicrosoft, logoutMicrosoft,
   useOfflineAccount, useMicrosoftAccount, skinLayerStyle, saveOfflineProfile,
-  loadOfflineProfile, loadMicrosoftAccount,
+  loadAccounts,
 } = accounts;
 const launchState = ref<"idle" | "preparing" | "running">("idle");
 const launchedInstanceId = ref<string | null>(null);
@@ -475,6 +475,7 @@ const javaSummary = computed(() => {
   return architecture ? `${version} · ${architecture}` : version;
 });
 
+const accountBusy = computed(() => !accountsReady.value || microsoftLoginState.value !== "idle" || offlineProfileState.value !== "idle");
 const launchButtonText = computed(() => {
   if (!selectedInstance.value) return "添加实例";
   if (selectedInstance.value.installation.state !== "ready") return "安装不完整";
@@ -485,11 +486,13 @@ const launchButtonText = computed(() => {
   ) {
     return "游戏运行中";
   }
-  if (usingMicrosoftAccount.value) return "正版启动";
-  return offlineProfile.value ? "离线启动" : "先登录再启动";
+  if (accountBusy.value) return "正在读取账号";
+  if (launchIdentity.value?.mode === "microsoft") return "正版启动";
+  return launchIdentity.value ? "离线启动" : "创建离线档案";
 });
 
 const launchButtonTitle = computed(() => {
+  if (accountBusy.value) return "请等待账号准备完成";
   if (selectedInstance.value?.installation.state !== "ready") {
     return "请从下载页重新安装";
   }
@@ -674,14 +677,12 @@ function beginAddInstance() {
 async function startSelectedGame() {
   const instance = selectedInstance.value;
   if (!instance || instance.installation.state !== "ready") return;
-  if (accountMode.value === "microsoft" && !microsoftAccount.value) {
-    await connectMicrosoft();
-    if (!microsoftAccount.value) return;
-  } else if (accountMode.value === "offline" && !offlineProfile.value) {
+  if (accountBusy.value || launchState.value !== "idle") return;
+  const identity = launchIdentity.value;
+  if (!identity) {
     openOfflineEditor();
     return;
   }
-  if (launchState.value !== "idle") return;
 
   launchState.value = "preparing";
   launchedInstanceId.value = instance.id;
@@ -702,10 +703,12 @@ async function startSelectedGame() {
       launchedInstanceId.value = null;
       return;
     }
+    if (disposed) return;
+    if (identity !== launchIdentity.value) throw "启动账号已变更，请确认后重新启动";
     const result = await invoke<LaunchResult>("launch_game", {
       request: {
         instanceId: instance.id,
-        account: usingMicrosoftAccount.value ? "microsoft" : "offline",
+        account: identity.mode,
       },
     });
     lastLaunch.value = result;
@@ -1473,9 +1476,7 @@ async function initializeApplication(): Promise<boolean> {
     if (disposed) return false;
     await loadDeletedInstances();
     if (disposed) return false;
-    await loadOfflineProfile();
-    if (disposed) return false;
-    await loadMicrosoftAccount();
+    await loadAccounts();
     if (disposed) return false;
     await Promise.all([loadStorage(), loadGameDirectoryVersions()]);
     if (disposed) return false;
@@ -1827,7 +1828,7 @@ watch(
               <button
                 v-if="selectedInstance"
                 class="launch-button"
-                :disabled="selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
+                :disabled="accountBusy || selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
                 :title="launchButtonTitle"
                 @click="startSelectedGame"
               >
@@ -2008,7 +2009,7 @@ watch(
             <button class="setting-action danger-action" :disabled="instanceSaveState === 'saving'" @click="deleteSelectedInstance">删除</button>
             <button
               class="launch-button"
-              :disabled="selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
+              :disabled="accountBusy || selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
               :title="launchButtonTitle"
               @click="startSelectedGame"
             >

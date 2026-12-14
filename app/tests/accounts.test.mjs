@@ -2,6 +2,41 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAccounts } from '../src/modules/accounts.ts';
 
+test('offline launch waits for both saved accounts and never requests Microsoft login', async () => {
+  const calls = [];
+  const pending = Promise.withResolvers();
+  const accounts = createAccounts(async command => {
+    calls.push(command);
+    if (command === 'get_offline_profile') return { username: 'Fixture' };
+    if (command === 'get_microsoft_account') return pending.promise;
+    throw new Error('unexpected command');
+  }, () => false);
+  const loading = accounts.loadAccounts();
+  await Promise.resolve();
+  assert.equal(accounts.offlineProfile.value.username, 'Fixture');
+  assert.equal(accounts.accountsReady.value, false);
+  assert.equal(accounts.launchIdentity.value, null);
+  pending.resolve(null);
+  await loading;
+  assert.equal(accounts.accountsReady.value, true);
+  assert.equal(accounts.launchIdentity.value.mode, 'offline');
+  assert.deepEqual(calls, ['get_offline_profile', 'get_microsoft_account']);
+});
+
+test('a mode switch invalidates an existing launch selection during preflight', async () => {
+  const accounts = createAccounts(async command => command === 'get_offline_profile'
+    ? { username: 'Fixture' }
+    : { minecraftName: 'Online', skins: [], capes: [] }, () => false);
+  await accounts.loadAccounts();
+  const identity = accounts.launchIdentity.value;
+  assert.equal(identity.mode, 'microsoft');
+  accounts.useOfflineAccount();
+  assert.notEqual(accounts.launchIdentity.value, identity);
+  assert.equal(accounts.launchIdentity.value.mode, 'offline');
+  accounts.dispose();
+  assert.equal(accounts.launchIdentity.value, null);
+});
+
 test('a login that completes after disposal cannot change the selected identity', async () => {
   let complete;
   const accounts = createAccounts(() => new Promise(resolve => { complete = resolve; }), () => true);
