@@ -1,165 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  ContentKind,
-  ContentProject,
-  ContentSearchPage,
-  ContentVersion,
-  LauncherInstance,
-  ManagedContent,
-  WorldInfo,
-} from "../types";
+import type { ManagedContent } from "../types";
+import { useContentBrowser, type BrowserProps } from "../modules/contentBrowser";
 import FlatIcon from "./FlatIcon.vue";
 
-const props = defineProps<{
-  open: boolean;
-  instance: LauncherInstance;
-  initialKind: Exclude<ContentKind, "modpack">;
-  worldName: string | null;
-}>();
-
+const props = defineProps<BrowserProps>();
 const emit = defineEmits<{
   close: [];
   installed: [items: ManagedContent[]];
 }>();
 
-const kind = ref<Exclude<ContentKind, "modpack">>("mod");
-const query = ref("");
-const results = ref<ContentProject[]>([]);
-const totalHits = ref(0);
-const state = ref<"idle" | "loading" | "ready" | "error">("idle");
-const error = ref("");
-const selectedProject = ref<ContentProject | null>(null);
-const versions = ref<ContentVersion[]>([]);
-const selectedVersionId = ref("");
-const versionState = ref<"idle" | "loading" | "ready" | "error">("idle");
-const installState = ref<"idle" | "installing">("idle");
-const worlds = ref<WorldInfo[]>([]);
-const selectedWorld = ref("");
-
-const selectedVersion = computed(() =>
-  versions.value.find((version) => version.id === selectedVersionId.value) ?? null,
-);
-const requiredDependencies = computed(() =>
-  selectedVersion.value?.dependencies.filter((dependency) => dependency.dependencyType === "required") ?? [],
-);
-const targetWorld = computed(() =>
-  props.worldName
-  ?? selectedWorld.value
-  ?? "",
-);
-
-const kindLabels: Record<Exclude<ContentKind, "modpack">, string> = {
-  mod: "Mod",
-  resourcepack: "资源包",
-  shader: "光影包",
-  datapack: "数据包",
-};
-
-async function search() {
-  state.value = "loading";
-  error.value = "";
-  selectedProject.value = null;
-  try {
-    const page = await invoke<ContentSearchPage>("search_content", {
-      request: {
-        query: query.value.trim(),
-        kind: kind.value,
-        gameVersion: props.instance.gameVersion,
-        loader: props.instance.loader.kind,
-        offset: 0,
-        limit: 30,
-      },
-    });
-    results.value = page.hits;
-    totalHits.value = page.totalHits;
-    state.value = "ready";
-  } catch (reason) {
-    state.value = "error";
-    error.value = typeof reason === "string" ? reason : "无法搜索社区内容";
-  }
-}
-
-async function loadWorlds() {
-  try {
-    worlds.value = await invoke<WorldInfo[]>("list_instance_worlds", {
-      instanceId: props.instance.id,
-    });
-    const preferred = props.worldName ?? selectedWorld.value;
-    selectedWorld.value = worlds.value.some((world) => world.name === preferred)
-      ? preferred
-      : worlds.value[0]?.name ?? "";
-  } catch {
-    worlds.value = [];
-    selectedWorld.value = "";
-  }
-}
-
-async function selectKind(nextKind: Exclude<ContentKind, "modpack">) {
-  if (kind.value === nextKind) return;
-  kind.value = nextKind;
-  query.value = "";
-  if (nextKind === "datapack") await loadWorlds();
-  await search();
-}
-
-async function selectProject(project: ContentProject) {
-  selectedProject.value = project;
-  versions.value = [];
-  selectedVersionId.value = "";
-  versionState.value = "loading";
-  error.value = "";
-  try {
-    versions.value = await invoke<ContentVersion[]>("list_content_versions", {
-      projectId: project.projectId,
-      gameVersion: props.instance.gameVersion,
-      loader: props.instance.loader.kind,
-      kind: kind.value,
-    });
-    selectedVersionId.value =
-      versions.value.find((version) => version.versionType === "release")?.id
-      ?? versions.value[0]?.id
-      ?? "";
-    versionState.value = "ready";
-  } catch (reason) {
-    versionState.value = "error";
-    error.value = typeof reason === "string" ? reason : "无法读取项目版本";
-  }
-}
-
-async function installSelected() {
-  if (!selectedVersion.value || !selectedProject.value) return;
-  installState.value = "installing";
-  error.value = "";
-  try {
-    const items = await invoke<ManagedContent[]>("install_content", {
-      request: {
-        instanceId: props.instance.id,
-        versionId: selectedVersion.value.id,
-        kind: kind.value,
-        worldName: kind.value === "datapack" ? targetWorld.value : null,
-      },
-    });
-    emit("installed", items);
-    emit("close");
-  } catch (reason) {
-    error.value = typeof reason === "string" ? reason : "内容安装失败";
-  } finally {
-    installState.value = "idle";
-  }
-}
-
-watch(
-  () => [props.open, props.instance.id, props.initialKind] as const,
-  async ([open]) => {
-    if (!open) return;
-    kind.value = props.initialKind;
-    query.value = "";
-    await loadWorlds();
-    await search();
-  },
-);
+const {
+  kind, query, results, totalHits, state, error, selectedProject, versions,
+  selectedVersionId, versionState, installState, worlds, selectedWorld, worldsLoading,
+  selectedVersion, requiredDependencies, targetWorld, kindLabels, leaveProject,
+  search, selectKind, selectProject, installSelected,
+} = useContentBrowser(props, invoke, items => emit("installed", items), () => emit("close"));
 </script>
 
 <template>
@@ -196,6 +52,7 @@ watch(
             </option>
           </select>
         </label>
+        <div v-else-if="worldsLoading" class="datapack-world-empty">正在读取存档…</div>
         <div v-else-if="kind === 'datapack'" class="datapack-world-empty">
           该实例还没有可用存档，请先进入游戏创建世界。
         </div>
@@ -228,7 +85,7 @@ watch(
         </div>
 
         <div v-else class="content-detail">
-          <button type="button" class="text-action" @click="selectedProject = null">返回搜索结果</button>
+          <button type="button" class="text-action" @click="leaveProject">返回搜索结果</button>
           <div class="content-detail-title">
             <img v-if="selectedProject.iconUrl" :src="selectedProject.iconUrl" alt="" referrerpolicy="no-referrer" />
             <div>
