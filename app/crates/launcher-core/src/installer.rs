@@ -9,6 +9,7 @@ use crate::instance::{
 };
 use crate::java::{self, JavaError};
 use crate::loaders::{self, LoaderError};
+use crate::platform::{library_allowed, windows_arch, Rule};
 use crate::versions::{self, VersionError};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -96,7 +97,6 @@ struct DownloadArtifact {
 
 #[derive(Debug, Deserialize)]
 struct Library {
-    #[allow(dead_code)]
     name: String,
     downloads: LibraryDownloads,
     #[serde(default)]
@@ -110,19 +110,6 @@ struct LibraryDownloads {
     artifact: Option<DownloadArtifact>,
     #[serde(default)]
     classifiers: HashMap<String, DownloadArtifact>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Rule {
-    action: String,
-    os: Option<RuleOs>,
-    features: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RuleOs {
-    name: Option<String>,
-    arch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,7 +403,7 @@ where
     for library in metadata
         .libraries
         .into_iter()
-        .filter(library_allowed_on_windows)
+        .filter(|library| library_allowed(&library.name, &library.rules))
     {
         if let Some(artifact) = library.downloads.artifact {
             library_downloads.push(spec_from_library(&paths, artifact)?);
@@ -1095,37 +1082,6 @@ fn valid_profile_id(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || ".-_+".contains(character))
 }
 
-fn library_allowed_on_windows(library: &Library) -> bool {
-    if library.rules.is_empty() {
-        return true;
-    }
-    let mut allowed = false;
-    for rule in &library.rules {
-        if rule.features.is_some() {
-            continue;
-        }
-        let matches_os = rule.os.as_ref().is_none_or(|os| {
-            os.name.as_deref().is_none_or(|name| name == "windows")
-                && os.arch.as_deref().is_none_or(|arch| {
-                    arch.eq_ignore_ascii_case(windows_arch())
-                        || (arch == "x86" && windows_arch() == "64")
-                })
-        });
-        if matches_os {
-            allowed = rule.action == "allow";
-        }
-    }
-    allowed
-}
-
-fn windows_arch() -> &'static str {
-    if cfg!(target_pointer_width = "64") {
-        "64"
-    } else {
-        "32"
-    }
-}
-
 fn download_group<F>(
     downloads: &[DownloadSpec],
     stage: InstallStage,
@@ -1380,8 +1336,8 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> InstallErro
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_loader_client_alias, find_installed_loader_profile, library_allowed_on_windows,
-        safe_relative_path, valid_profile_id, Library, LibraryDownloads, Rule, RuleOs,
+        ensure_loader_client_alias, find_installed_loader_profile, library_allowed,
+        safe_relative_path, valid_profile_id, Library, LibraryDownloads,
     };
     use crate::data::AppPaths;
     use crate::instance::GameLoader;
@@ -1410,16 +1366,9 @@ mod tests {
                 classifiers: HashMap::new(),
             },
             natives: HashMap::new(),
-            rules: vec![Rule {
-                action: "allow".to_string(),
-                os: Some(RuleOs {
-                    name: Some("windows".to_string()),
-                    arch: None,
-                }),
-                features: None,
-            }],
+            rules: serde_json::from_str(r#"[{"action":"allow","os":{"name":"windows"}}]"#).unwrap(),
         };
-        assert!(library_allowed_on_windows(&library));
+        assert!(library_allowed(&library.name, &library.rules));
     }
 
     #[test]

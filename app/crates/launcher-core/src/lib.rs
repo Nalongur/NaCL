@@ -13,6 +13,7 @@ pub mod launch;
 pub mod loaders;
 pub mod logs;
 pub mod maintenance;
+mod platform;
 pub mod system;
 pub mod versions;
 pub mod updates;

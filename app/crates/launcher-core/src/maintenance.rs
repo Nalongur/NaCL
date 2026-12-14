@@ -1,3 +1,4 @@
+use crate::platform::{library_allowed, windows_arch, Rule};
 use crate::data::{load_or_create_settings, AppPaths, DataError};
 use crate::installer::{
     self, InstallControl, InstallError, InstallInstanceRequest, InstallProgress,
@@ -170,8 +171,7 @@ struct Artifact {
 
 #[derive(Debug, Deserialize)]
 struct Library {
-    #[serde(rename = "name")]
-    _name: String,
+    name: String,
     downloads: LibraryDownloads,
     #[serde(default)]
     natives: HashMap<String, String>,
@@ -184,19 +184,6 @@ struct LibraryDownloads {
     artifact: Option<Artifact>,
     #[serde(default)]
     classifiers: HashMap<String, Artifact>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Rule {
-    action: String,
-    os: Option<RuleOs>,
-    features: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RuleOs {
-    name: Option<String>,
-    arch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -626,7 +613,7 @@ fn scan_game_files(
     for library in metadata
         .libraries
         .into_iter()
-        .filter(library_allowed_on_windows)
+        .filter(|library| library_allowed(&library.name, &library.rules))
     {
         if let Some(artifact) = library.downloads.artifact {
             if let Some(expected_file) = expected_library(paths, artifact, "library") {
@@ -782,36 +769,6 @@ fn expected_library(
 
 fn insert_expected(expected: &mut HashMap<PathBuf, ExpectedFile>, file: ExpectedFile) {
     expected.insert(file.path.clone(), file);
-}
-
-fn library_allowed_on_windows(library: &Library) -> bool {
-    if library.rules.is_empty() {
-        return true;
-    }
-    let mut allowed = false;
-    for rule in &library.rules {
-        if rule.features.is_some() {
-            continue;
-        }
-        let matches = rule.os.as_ref().is_none_or(|os| {
-            os.name.as_deref().is_none_or(|name| name == "windows")
-                && os.arch.as_deref().is_none_or(|arch| {
-                    arch == std::env::consts::ARCH
-                        || (arch == "x86_64" && std::env::consts::ARCH == "x86_64")
-                })
-        });
-        if matches {
-            allowed = rule.action == "allow";
-        }
-    }
-    allowed
-}
-
-fn windows_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86" => "32",
-        _ => "64",
-    }
 }
 
 fn safe_relative_path(value: &str) -> Result<PathBuf, MaintenanceError> {
