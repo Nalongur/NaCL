@@ -2045,10 +2045,12 @@ watch(
 
         <InstanceContentPanel
           v-if="currentTab === 'content'"
+          :key="selectedInstance.id"
           :instance="selectedInstance"
         />
         <InstanceMaintenancePanel
           v-else-if="currentTab === 'files'"
+          :key="'files-' + selectedInstance.id"
           :instance="selectedInstance"
         />
         <div v-else class="settings-list">

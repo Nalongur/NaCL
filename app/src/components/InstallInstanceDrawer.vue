@@ -8,6 +8,7 @@ import type {
   MinecraftVersion,
 } from "../types";
 import FlatIcon from "./FlatIcon.vue";
+import { useLoaderCatalog } from "../modules/loaderCatalog";
 
 const props = defineProps<{
   open: boolean;
@@ -33,11 +34,10 @@ const emit = defineEmits<{
 }>();
 
 const name = ref("");
-const loader = ref<LoaderKind>("vanilla");
-const loaderVersion = ref("");
-const loaderCatalog = ref<LoaderCatalog | null>(null);
-const loaderState = ref<"idle" | "loading" | "ready" | "error">("idle");
-const loaderError = ref("");
+const { loader, loaderVersion, loaderCatalog, loaderState, loaderError } = useLoaderCatalog(
+  () => props.open ? props.version?.id : undefined,
+  (loader, gameVersion) => invoke<LoaderCatalog>("list_loader_versions", { loader, gameVersion }),
+);
 const nameInput = ref<HTMLInputElement | null>(null);
 const canSubmit = computed(
   () => Boolean(
@@ -68,49 +68,16 @@ const loaderLabels: Record<LoaderKind, string> = {
   neoforge: "NeoForge",
 };
 
-async function loadLoaderCatalog() {
-  loaderCatalog.value = null;
-  loaderVersion.value = "";
-  loaderError.value = "";
-  if (!props.version || loader.value === "vanilla") {
-    loaderState.value = "ready";
-    return;
-  }
-  loaderState.value = "loading";
-  try {
-    const catalog = await invoke<LoaderCatalog>("list_loader_versions", {
-      loader: loader.value,
-      gameVersion: props.version.id,
-    });
-    loaderCatalog.value = catalog;
-    loaderVersion.value =
-      catalog.versions.find((version) => version.recommended)?.version
-      ?? catalog.versions.find((version) => version.stable)?.version
-      ?? catalog.versions[0]?.version
-      ?? "";
-    loaderState.value = "ready";
-    if (!loaderVersion.value) loaderError.value = "该 Minecraft 版本没有可用的加载器版本";
-  } catch (error) {
-    loaderState.value = "error";
-    loaderError.value = typeof error === "string" ? error : "无法读取加载器版本";
-  }
-}
-
 watch(
   () => [props.open, props.version?.id] as const,
   ([open]) => {
+    loader.value = "vanilla";
     if (!open || !props.version) return;
     name.value = `Minecraft ${props.version.id}`;
-    loader.value = "vanilla";
-    loaderVersion.value = "";
-    loaderCatalog.value = null;
-    loaderState.value = "ready";
-    loaderError.value = "";
     void nextTick(() => nameInput.value?.select());
   },
 );
 
-watch(loader, () => void loadLoaderCatalog());
 </script>
 
 <template>
