@@ -1,8 +1,6 @@
 use crate::platform::{library_allowed, windows_arch, Rule};
-use crate::data::{load_or_create_settings, AppPaths, DataError};
-use crate::installer::{
-    self, InstallControl, InstallError, InstallInstanceRequest, InstallProgress,
-};
+use crate::data::{AppPaths, DataError};
+use crate::installer::{self, InstallControl, InstallError, InstallProgress};
 use crate::instance::{self, GameLoader, InstanceConfig, InstanceError};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -228,39 +226,8 @@ where
         return Err(MaintenanceError::UnsupportedOperation("已有游戏版本由原启动器维护，请使用原启动器补全文件"));
     }
     let before = scan_instance_files_in(&paths, &instance)?;
-    let settings = load_or_create_settings(&paths)?;
-    let previous_selection = settings.selected_instance_id;
-    let loader_version =
-        match instance.loader.kind {
-            GameLoader::Vanilla => None,
-            _ => {
-                Some(instance.loader.version.clone().ok_or_else(|| {
-                    MaintenanceError::InvalidMetadata("缺少加载器版本".to_string())
-                })?)
-            }
-        };
-    let temporary = installer::install_instance_controlled(
-        InstallInstanceRequest {
-            name: format!("NaCL 修复校验 {}", instance.name),
-            version_id: instance.game_version.clone(),
-            loader: Some(instance.loader.kind),
-            loader_version,
-        },
-        progress,
-        control,
-    )?;
-
-    let after_result = (|| {
-        let game = instance.game_path(&paths)?;
-        instance::write_version_files(&paths, &instance, &game)?;
-        scan_instance_files_in(&paths, &instance)
-    })();
-    let cleanup_result = instance::delete_instance_in(&paths, &temporary.id);
-    if let Some(selection) = previous_selection {
-        let _ = instance::select_instance_in(&paths, &selection);
-    }
-    cleanup_result?;
-    let after = after_result?;
+    installer::repair_files(&paths, &instance, progress, control)?;
+    let after = scan_instance_files_in(&paths, &instance)?;
     Ok(RepairInstanceReport {
         repaired_files: before.issues.len().saturating_sub(after.issues.len()),
         before,

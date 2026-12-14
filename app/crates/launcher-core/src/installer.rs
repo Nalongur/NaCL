@@ -280,11 +280,125 @@ where
     C: Fn() -> InstallControl + Sync + Send,
 {
     let paths = AppPaths::resolve()?;
+    let prepared = prepare_install(&paths, &request, &progress, control)?;
+    let mut instance = instance::create_instance_with_language_in(
+        &paths,
+        CreateInstanceRequest {
+            name: request.name,
+            game_version: request.version_id,
+        },
+        false,
+    )?;
+    instance.loader = prepared.loader;
+    instance.installation.state = InstallationState::Ready;
+    instance.installation.installed_epoch_ms = Some(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis()),
+    );
+    let created_instance_id = instance.id.clone();
+    let game = instance.game_path(&paths)?;
+    let published = instance::write_version_files(&paths, &instance, &game)
+        .and_then(|()| {
+            if initialize_language {
+                crate::language::initialize_default_language_for_version(
+                    &game,
+                    &prepared.default_language,
+                    &instance.game_version,
+                    Some(&prepared.asset_contents),
+                )
+                .map_err(|source| instance::InstanceError::Io {
+                    action: "初始化游戏语言",
+                    path: game.clone(),
+                    source,
+                })?;
+            }
+            Ok(())
+        })
+        .and_then(|()| instance::update_instance_in(&paths, instance));
+    let instance = match published {
+        Ok(instance) => instance,
+        Err(error) => {
+            let _ = instance::delete_instance_in(&paths, &created_instance_id);
+            return Err(error.into());
+        }
+    };
+    report_complete(&progress, &instance.name, prepared.total_files);
+    Ok(instance)
+}
+
+pub(crate) fn repair_files<F, C>(
+    paths: &AppPaths,
+    instance: &InstanceConfig,
+    progress: F,
+    control: C,
+) -> Result<(), InstallError>
+where
+    F: Fn(InstallProgress) + Sync + Send,
+    C: Fn() -> InstallControl + Sync + Send,
+{
+    if instance.source == instance::InstanceSource::External {
+        return Err(LoaderError::InvalidProfile("外部实例由原启动器维护".into()).into());
+    }
+    let request = InstallInstanceRequest {
+        name: instance.name.clone(),
+        version_id: instance.game_version.clone(),
+        loader: Some(instance.loader.kind),
+        loader_version: instance.loader.version.clone(),
+    };
+    let prepared = prepare_install(paths, &request, &progress, control)?;
+    if prepared
+        .loader
+        .profile_id
+        .as_deref()
+        .unwrap_or(&request.version_id)
+        != instance.cached_profile()
+    {
+        return Err(LoaderError::InvalidProfile("修复配置与原实例不匹配".into()).into());
+    }
+    let game = instance.version_path(paths)?;
+    instance::write_version_files(paths, instance, &game)?;
+    report_complete(&progress, &instance.name, prepared.total_files);
+    Ok(())
+}
+
+fn report_complete(progress: &impl Fn(InstallProgress), name: &str, total_files: usize) {
+    progress(InstallProgress {
+        stage: InstallStage::Complete,
+        completed_files: total_files,
+        total_files,
+        current_file: name.to_owned(),
+        downloaded_bytes: 0,
+        download_speed_bytes_per_second: 0,
+        download_engine: DownloadEngine::Streaming,
+        active_connections: 0,
+    });
+}
+
+struct PreparedInstall {
+    loader: LoaderConfig,
+    total_files: usize,
+    default_language: String,
+    asset_contents: String,
+}
+
+// Repairs stop after preparing dependencies and rewriting the existing version.
+// They must never select, register or recycle a temporary player instance.
+fn prepare_install<F, C>(
+    paths: &AppPaths,
+    request: &InstallInstanceRequest,
+    progress: F,
+    control: C,
+) -> Result<PreparedInstall, InstallError>
+where
+    F: Fn(InstallProgress) + Sync + Send,
+    C: Fn() -> InstallControl + Sync + Send,
+{
     paths.initialize()?;
-    let download_settings = load_or_create_download_settings(&paths)?;
+    let download_settings = load_or_create_download_settings(paths)?;
     let ignore_download_update = |_: DownloadUpdate| {};
-    let launcher_settings = load_or_create_settings(&paths)?;
-    let catalog = versions::load_version_catalog(false)?;
+    let launcher_settings = load_or_create_settings(paths)?;
+    let catalog = versions::load_version_catalog_in(paths, false)?;
     let version = catalog
         .versions
         .into_iter()
@@ -337,7 +451,7 @@ where
     let needs_processor = matches!(loader_kind, GameLoader::Forge | GameLoader::NeoForge);
     let mut selected_java = None;
     if metadata.java_version.is_some() || needs_processor {
-        selected_java = java::runtimes_for_automatic_use(&paths, &launcher_settings)
+        selected_java = java::runtimes_for_automatic_use(paths, &launcher_settings)
             .map_err(InstallError::Java)?
             .into_iter()
             .find(|runtime| runtime.major_version == Some(required_java_major));
@@ -406,12 +520,12 @@ where
         .filter(|library| library_allowed(&library.name, &library.rules))
     {
         if let Some(artifact) = library.downloads.artifact {
-            library_downloads.push(spec_from_library(&paths, artifact)?);
+            library_downloads.push(spec_from_library(paths, artifact)?);
         }
         if let Some(classifier) = library.natives.get("windows") {
             let classifier = classifier.replace("${arch}", windows_arch());
             if let Some(artifact) = library.downloads.classifiers.get(&classifier) {
-                library_downloads.push(spec_from_library(&paths, artifact.clone())?);
+                library_downloads.push(spec_from_library(paths, artifact.clone())?);
             }
         }
     }
@@ -446,7 +560,7 @@ where
                 &metadata_value,
             )?,
             GameLoader::Forge | GameLoader::NeoForge => install_processor_loader(
-                &paths,
+                paths,
                 loader_kind,
                 &request.version_id,
                 loader_version,
@@ -516,7 +630,7 @@ where
         temporary
             .persist(&effective_path)
             .map_err(|error| io_error("替换加载器启动配置", &effective_path, error.error))?;
-        ensure_loader_client_alias(&paths, &request.version_id, profile_id)?;
+        ensure_loader_client_alias(paths, &request.version_id, profile_id)?;
         loader_config = plan.config;
     }
 
@@ -566,59 +680,12 @@ where
         download_engine: DownloadEngine::Streaming,
         active_connections: 0,
     });
-    let mut instance = instance::create_instance_with_language_in(
-        &paths,
-        CreateInstanceRequest {
-            name: request.name,
-            game_version: request.version_id,
-        },
-        false,
-    )?;
-    instance.loader = loader_config;
-    instance.installation.state = InstallationState::Ready;
-    instance.installation.installed_epoch_ms = Some(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_millis()),
-    );
-    let created_instance_id = instance.id.clone();
-    let game = instance.game_path(&paths)?;
-    let published = instance::write_version_files(&paths, &instance, &game)
-        .and_then(|()| {
-            if initialize_language {
-                crate::language::initialize_default_language_for_version(
-                    &game,
-                    &launcher_settings.default_game_language,
-                    &instance.game_version,
-                    Some(&asset_contents),
-                )
-                .map_err(|source| instance::InstanceError::Io {
-                    action: "初始化游戏语言",
-                    path: game.clone(),
-                    source,
-                })?;
-            }
-            Ok(())
-        })
-        .and_then(|()| instance::update_instance_in(&paths, instance));
-    let instance = match published {
-        Ok(instance) => instance,
-        Err(error) => {
-            let _ = instance::delete_instance_in(&paths, &created_instance_id);
-            return Err(error.into());
-        }
-    };
-    progress(InstallProgress {
-        stage: InstallStage::Complete,
-        completed_files: library_downloads.len() + asset_downloads.len() + loader_artifact_count,
+    Ok(PreparedInstall {
+        loader: loader_config,
         total_files: library_downloads.len() + asset_downloads.len() + loader_artifact_count,
-        current_file: instance.name.clone(),
-        downloaded_bytes: 0,
-        download_speed_bytes_per_second: 0,
-        download_engine: DownloadEngine::Streaming,
-        active_connections: 0,
-    });
-    Ok(instance)
+        default_language: launcher_settings.default_game_language,
+        asset_contents,
+    })
 }
 
 fn build_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client, InstallError> {
@@ -1434,6 +1501,59 @@ mod tests {
             find_installed_loader_profile(&paths, GameLoader::Forge, "1.21.1", "1.21.1-52.1.16")
                 .expect("nested profile");
         assert_eq!(profile["id"], profile_id);
+    }
+
+    #[test]
+    fn repairing_from_cache_preserves_selection_and_does_not_create_deleted_instances() {
+        use crate::instance::{
+            create_instance_in, list_deleted_instances_in, list_instances_in, CreateInstanceRequest,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("data"), root.path().join("local"));
+        let new_instance = |name: &str| {
+            create_instance_in(
+                &paths,
+                CreateInstanceRequest {
+                    name: name.into(),
+                    game_version: "1.21.1".into(),
+                },
+            )
+            .unwrap()
+        };
+        let target = new_instance("Target");
+        let selected = new_instance("Selected");
+        crate::instance::select_instance_in(&paths, &selected.id).unwrap();
+        let game = target.version_path(&paths).unwrap();
+        fs::write(game.join("options.txt"), b"lang:fr_fr").unwrap();
+        let catalog = serde_json::json!({
+            "latest":{"release":"1.21.1","snapshot":"1.21.1"},
+            "versions":[{"id":"1.21.1","type":"release","url":"unused","releaseTime":"fixture"}]
+        });
+        fs::write(
+            paths.manifests_dir.join("version_manifest_v2.json"),
+            catalog.to_string(),
+        )
+        .unwrap();
+        let metadata = serde_json::json!({
+            "downloads":{"client":{"url":"unused"}}, "libraries":[],
+            "assetIndex":{"id":"test","url":"unused"}
+        });
+        fs::write(paths.versions_dir.join("1.21.1.json"), metadata.to_string()).unwrap();
+        fs::write(paths.versions_dir.join("1.21.1.jar"), b"client").unwrap();
+        let indexes = paths.assets_dir.join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(indexes.join("test.json"), r#"{"objects":{}}"#).unwrap();
+        super::repair_files(&paths, &target, |_| {}, || super::InstallControl::Running).unwrap();
+        assert_eq!(fs::read(game.join("Target.jar")).unwrap(), b"client");
+        assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"lang:fr_fr");
+        assert_eq!(list_instances_in(&paths).unwrap().len(), 2);
+        assert!(list_deleted_instances_in(&paths).unwrap().is_empty());
+        assert_eq!(
+            super::load_or_create_settings(&paths)
+                .unwrap()
+                .selected_instance_id,
+            Some(selected.id)
+        );
     }
 
     #[test]

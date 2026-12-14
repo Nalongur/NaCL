@@ -101,6 +101,13 @@ impl From<DataError> for VersionError {
 pub fn load_version_catalog(force_refresh: bool) -> Result<VersionCatalog, VersionError> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
+    load_version_catalog_in(&paths, force_refresh)
+}
+
+pub(crate) fn load_version_catalog_in(
+    paths: &AppPaths,
+    force_refresh: bool,
+) -> Result<VersionCatalog, VersionError> {
     let cache_path = paths.manifests_dir.join("version_manifest_v2.json");
 
     if !force_refresh && cache_is_fresh(&cache_path, Duration::from_secs(30 * 60)) {
