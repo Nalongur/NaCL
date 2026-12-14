@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 
+mod probe;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JavaRuntime {
@@ -78,7 +80,7 @@ impl fmt::Display for JavaError {
             }
             Self::ChecksumMismatch => write!(formatter, "Java 下载校验失败，文件可能不完整"),
             Self::Download(message) => write!(formatter, "Java 下载失败：{message}"),
-            Self::Cancelled => write!(formatter, "Java 下载已取消"),
+            Self::Cancelled => write!(formatter, "Java 运行环境任务已取消"),
             Self::Archive(error) => write!(formatter, "无法读取 Java 压缩包：{error}"),
             Self::UnsafeArchiveEntry => write!(formatter, "Java 压缩包包含不安全的文件路径"),
         }
@@ -162,7 +164,9 @@ pub fn configured_java_inventory() -> Result<Vec<JavaRuntime>, JavaError> {
     Ok(configured_java_inventory_in(&paths)?)
 }
 
-pub(crate) fn configured_java_inventory_in(paths: &AppPaths) -> Result<Vec<JavaRuntime>, DataError> {
+pub(crate) fn configured_java_inventory_in(
+    paths: &AppPaths,
+) -> Result<Vec<JavaRuntime>, DataError> {
     let settings = load_or_create_settings(paths)?;
     let mut candidates = if settings.auto_detect_java {
         system_candidates()
@@ -170,7 +174,11 @@ pub(crate) fn configured_java_inventory_in(paths: &AppPaths) -> Result<Vec<JavaR
         scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true)
     };
     if let Some(executable) = settings.preferred_java_path {
-        candidates.push(JavaCandidate { executable, source: "手动选择".into(), managed: false });
+        candidates.push(JavaCandidate {
+            executable,
+            source: "手动选择".into(),
+            managed: false,
+        });
     }
     Ok(collect_runtimes(candidates))
 }
@@ -180,33 +188,55 @@ pub fn runtimes_for_automatic_use(
     paths: &AppPaths,
     settings: &LauncherSettings,
 ) -> Result<Vec<JavaRuntime>, JavaError> {
+    automatic_runtimes_controlled(paths, settings, &|| DownloadControl::Running)
+}
+
+pub(crate) fn automatic_runtimes_controlled(
+    paths: &AppPaths,
+    settings: &LauncherSettings,
+    control: &impl Fn() -> DownloadControl,
+) -> Result<Vec<JavaRuntime>, JavaError> {
+    let cancelled = || control() == DownloadControl::Cancelled;
+    if cancelled() {
+        return Err(JavaError::Cancelled);
+    }
     let mut runtimes = Vec::new();
     if let Some(preferred) = &settings.preferred_java_path {
-        runtimes.push(inspect_java_runtime(preferred)?);
+        runtimes.push(inspect_manual(preferred, &cancelled)?);
     }
-    let discovered = if settings.auto_detect_java {
-        detect_java_runtimes()
+    let candidates = if settings.auto_detect_java {
+        system_candidates()
     } else {
-        collect_runtimes(scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true))
+        scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true)
     };
-    for runtime in discovered {
-        if !runtimes
-            .iter()
-            .any(|existing| existing.path.eq_ignore_ascii_case(&runtime.path))
-        {
-            runtimes.push(runtime);
-        }
+    let skip = runtimes.first().map(|runtime| runtime.path.to_lowercase());
+    runtimes.extend(collect_controlled(candidates, skip, &cancelled));
+    if cancelled() {
+        return Err(JavaError::Cancelled);
     }
     Ok(runtimes)
 }
 
 pub fn inspect_java_runtime(path: &Path) -> Result<JavaRuntime, JavaError> {
-    inspect_candidate(JavaCandidate {
-        executable: path.to_path_buf(),
-        source: "手动选择".to_string(),
-        managed: is_managed_path(path),
+    inspect_manual(path, &|| false)
+}
+
+fn inspect_manual(path: &Path, cancelled: &impl Fn() -> bool) -> Result<JavaRuntime, JavaError> {
+    inspect_candidate(
+        JavaCandidate {
+            executable: path.to_path_buf(),
+            source: "手动选择".to_string(),
+            managed: is_managed_path(path),
+        },
+        cancelled,
+    )
+    .ok_or_else(|| {
+        if cancelled() {
+            JavaError::Cancelled
+        } else {
+            JavaError::InvalidExecutable(path.to_path_buf())
+        }
     })
-    .ok_or_else(|| JavaError::InvalidExecutable(path.to_path_buf()))
 }
 
 pub fn install_managed_runtime(major: u16) -> Result<JavaRuntime, JavaError> {
@@ -232,7 +262,13 @@ where
         return Err(JavaError::RuntimeManagementDisabled);
     }
 
-    if let Some(runtime) = collect_runtimes(scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true))
+    let cancelled = || control() == DownloadControl::Cancelled;
+    let candidates = scan_root(&paths.runtimes_dir, "NaCL 托管", 5, true);
+    let runtimes = collect_controlled(candidates, None, &cancelled);
+    if cancelled() {
+        return Err(JavaError::Cancelled);
+    }
+    if let Some(runtime) = runtimes
         .into_iter()
         .find(|runtime| runtime.managed && runtime.major_version == Some(major))
     {
@@ -394,12 +430,21 @@ where
         source,
     })?;
 
-    inspect_candidate(JavaCandidate {
-        executable: destination.join("bin").join("java.exe"),
-        source: "NaCL 托管 · Eclipse Temurin".to_string(),
-        managed: true,
+    inspect_candidate(
+        JavaCandidate {
+            executable: destination.join("bin").join("java.exe"),
+            source: "NaCL 托管 · Eclipse Temurin".to_string(),
+            managed: true,
+        },
+        &cancelled,
+    )
+    .ok_or_else(|| {
+        if cancelled() {
+            JavaError::Cancelled
+        } else {
+            JavaError::InvalidExecutable(destination.join("bin").join("java.exe"))
+        }
     })
-    .ok_or_else(|| JavaError::InvalidExecutable(destination.join("bin").join("java.exe")))
 }
 
 fn known_installation_roots() -> Vec<(PathBuf, &'static str, usize, bool)> {
@@ -500,10 +545,21 @@ fn scan_root(root: &Path, source: &str, max_depth: usize, managed: bool) -> Vec<
 }
 
 fn collect_runtimes(candidates: Vec<JavaCandidate>) -> Vec<JavaRuntime> {
-    let mut seen = HashSet::new();
+    collect_controlled(candidates, None, &|| false)
+}
+
+fn collect_controlled(
+    candidates: Vec<JavaCandidate>,
+    skip: Option<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Vec<JavaRuntime> {
+    let mut seen: HashSet<_> = skip.into_iter().collect();
     let mut runtimes = Vec::new();
 
     for candidate in candidates {
+        if cancelled() {
+            break;
+        }
         if !candidate.executable.is_file() {
             continue;
         }
@@ -511,15 +567,18 @@ fn collect_runtimes(candidates: Vec<JavaCandidate>) -> Vec<JavaRuntime> {
             .executable
             .canonicalize()
             .unwrap_or_else(|_| candidate.executable.clone());
-        let identity = executable.to_string_lossy().to_lowercase();
+        let identity = display_path(&executable).to_lowercase();
         if !seen.insert(identity) {
             continue;
         }
-        if let Some(runtime) = inspect_candidate(JavaCandidate {
-            executable,
-            source: candidate.source,
-            managed: candidate.managed,
-        }) {
+        if let Some(runtime) = inspect_candidate(
+            JavaCandidate {
+                executable,
+                source: candidate.source,
+                managed: candidate.managed,
+            },
+            cancelled,
+        ) {
             runtimes.push(runtime);
         }
     }
@@ -533,7 +592,10 @@ fn collect_runtimes(candidates: Vec<JavaCandidate>) -> Vec<JavaRuntime> {
     runtimes
 }
 
-fn inspect_candidate(candidate: JavaCandidate) -> Option<JavaRuntime> {
+fn inspect_candidate(
+    candidate: JavaCandidate,
+    cancelled: &impl Fn() -> bool,
+) -> Option<JavaRuntime> {
     if !candidate.executable.is_file() {
         return None;
     }
@@ -542,7 +604,7 @@ fn inspect_candidate(candidate: JavaCandidate) -> Option<JavaRuntime> {
         .canonicalize()
         .unwrap_or(candidate.executable);
     let home = java_home_from_executable(&executable)?;
-    let process = read_runtime_properties(&executable)?;
+    let process = read_runtime_properties(&executable, cancelled)?;
     let release = read_release_metadata(&home);
     let version = process.version.or_else(|| {
         release
@@ -579,7 +641,10 @@ struct RuntimeProperties {
     vendor: Option<String>,
 }
 
-fn read_runtime_properties(executable: &Path) -> Option<RuntimeProperties> {
+fn read_runtime_properties(
+    executable: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Option<RuntimeProperties> {
     let mut command = Command::new(executable);
     command.args(["-XshowSettings:properties", "-version"]);
     #[cfg(target_os = "windows")]
@@ -588,15 +653,8 @@ fn read_runtime_properties(executable: &Path) -> Option<RuntimeProperties> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = probe::run(command, Duration::from_secs(10), cancelled).ok()?;
+    let combined = String::from_utf8_lossy(&output);
     let mut properties = RuntimeProperties {
         version: property_value(&combined, "java.version"),
         architecture: property_value(&combined, "os.arch"),
@@ -704,6 +762,23 @@ mod tests {
         display_path, java_home_from_executable, java_major_version, property_value, release_value,
     };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn cancelled_install_skips_preferred_java_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::data::AppPaths::from_roots(
+            root.path().join("roaming"),
+            root.path().join("local"),
+        );
+        let settings = crate::data::LauncherSettings {
+            preferred_java_path: Some(root.path().join("missing-java.exe")),
+            ..Default::default()
+        };
+        let result = super::automatic_runtimes_controlled(&paths, &settings, &|| {
+            super::DownloadControl::Cancelled
+        });
+        assert!(matches!(result, Err(super::JavaError::Cancelled)));
+    }
 
     #[test]
     fn automatic_selection_reports_invalid_preferred_path() {

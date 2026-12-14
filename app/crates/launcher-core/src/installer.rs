@@ -451,8 +451,11 @@ where
     let needs_processor = matches!(loader_kind, GameLoader::Forge | GameLoader::NeoForge);
     let mut selected_java = None;
     if metadata.java_version.is_some() || needs_processor {
-        selected_java = java::runtimes_for_automatic_use(paths, &launcher_settings)
-            .map_err(InstallError::Java)?
+        selected_java = java::automatic_runtimes_controlled(paths, &launcher_settings, &control)
+            .map_err(|error| match error {
+                JavaError::Cancelled => InstallError::Cancelled,
+                other => InstallError::Java(other),
+            })?
             .into_iter()
             .find(|runtime| runtime.major_version == Some(required_java_major));
         if selected_java.is_none() {
