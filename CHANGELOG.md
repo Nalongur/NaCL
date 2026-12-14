@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 修复 Forge 和 NeoForge 安装中断后复用损坏客户端、启动时缺少依赖的问题。安装、启动与文件检查统一按当前 Windows 架构选择原生库。
+- 快速切换加载器、社区项目或实例时忽略旧请求结果。优化大日志读取和批量启停、移除内容时的重复扫描。
+- Fixed interrupted client recovery and missing runtime libraries for Forge and NeoForge. Installation, launch and file checks now agree on Windows native libraries.
+- Prevented late responses from overwriting newer loader and content selections. Bounded log reads and reduced repeated scans during batch enable, disable and removal.
 - 开发版默认游戏根目录和缓存改为可执行文件同目录的 `.minecraft` 与 `cache`，支持登记和切换多个游戏根目录，保留旧目录记录与自定义缓存，不自动迁移数据。
 - 增加只读发现和添加已有 PCL 版本；外部记录的删除与恢复不移动游戏文件，复制、自动修复及共享根目录导出受限。
 - 新实例默认语言为简体中文，可选择其他语言；已有语言保留，按资源索引或已知版本处理语言代码大小写。已在原版 1.10.2、原版及 Fabric 1.21.1 的真实标题界面验证中文。修复同一层的不同平台依赖相互覆盖导致 1.10.2 无法启动的问题。
