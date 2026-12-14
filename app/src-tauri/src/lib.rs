@@ -15,10 +15,14 @@ async fn detect_java_runtimes(configured: Option<bool>) -> Result<Vec<launcher_c
 }
 
 #[tauri::command]
-fn inspect_java_runtime(
+async fn inspect_java_runtime(
     path: std::path::PathBuf,
 ) -> Result<launcher_core::java::JavaRuntime, String> {
-    launcher_core::java::inspect_java_runtime(&path).map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::java::inspect_java_runtime(&path).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

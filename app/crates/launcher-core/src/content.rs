@@ -851,15 +851,64 @@ pub fn set_content_enabled(
     request: ContentActionRequest,
     enabled: bool,
 ) -> Result<Vec<ManagedContent>, ContentError> {
+    set_content_enabled_batch(
+        ContentBatchActionRequest {
+            instance_id: request.instance_id,
+            item_ids: vec![request.item_id],
+        },
+        enabled,
+    )
+}
+
+pub fn remove_content(request: ContentActionRequest) -> Result<Vec<ManagedContent>, ContentError> {
+    remove_content_batch(ContentBatchActionRequest {
+        instance_id: request.instance_id,
+        item_ids: vec![request.item_id],
+    })
+}
+
+pub fn set_content_enabled_batch(
+    request: ContentBatchActionRequest,
+    enabled: bool,
+) -> Result<Vec<ManagedContent>, ContentError> {
+    change_content_batch(request, |root, manifest, id| {
+        set_enabled_in(root, manifest, id, enabled)
+    })
+}
+
+pub fn remove_content_batch(
+    request: ContentBatchActionRequest,
+) -> Result<Vec<ManagedContent>, ContentError> {
+    change_content_batch(request, remove_in)
+}
+
+fn change_content_batch(
+    request: ContentBatchActionRequest,
+    change: impl Fn(&Path, &mut ContentManifest, &str) -> Result<(), ContentError>,
+) -> Result<Vec<ManagedContent>, ContentError> {
+    validate_batch(&request.item_ids)?;
     let paths = paths()?;
     let instance = instance_by_id(&paths, &request.instance_id)?;
     let root = instance.game_path(&paths)?;
     let mut manifest = load_manifest(&root)?;
+    // Persist each completed move, but only scan worlds and inspect mods once.
+    for id in &request.item_ids {
+        change(&root, &mut manifest, id)?;
+    }
+    list_instance_content(&request.instance_id)
+}
+
+fn set_enabled_in(
+    root: &Path,
+    manifest: &mut ContentManifest,
+    item_id: &str,
+    enabled: bool,
+) -> Result<(), ContentError> {
     let item = manifest
         .items
         .iter_mut()
-        .find(|item| item.id == request.item_id)
-        .ok_or_else(|| ContentError::ItemNotFound(request.item_id.clone()))?;
+        .find(|item| item.id == item_id)
+        .ok_or_else(|| ContentError::ItemNotFound(item_id.to_owned()))?;
     if !item.managed {
         return Err(ContentError::Incompatible(
             "请先将本地文件纳入 NaCL 管理".to_string(),
@@ -867,8 +916,8 @@ pub fn set_content_enabled(
     }
     if item.enabled != enabled {
         let enabled_path =
-            content_directory(&root, item.kind, item.world_name.as_deref())?.join(&item.file_name);
-        let disabled_directory = disabled_content_directory(&root, item)?;
+            content_directory(root, item.kind, item.world_name.as_deref())?.join(&item.file_name);
+        let disabled_directory = disabled_content_directory(root, item)?;
         fs::create_dir_all(&disabled_directory)
             .map_err(|source| io_error("创建禁用内容目录", &disabled_directory, source))?;
         let disabled_path = disabled_directory.join(&item.file_name);
@@ -886,21 +935,17 @@ pub fn set_content_enabled(
         fs::rename(source, destination)
             .map_err(|error| io_error("切换内容启用状态", source, error))?;
         item.enabled = enabled;
-        save_manifest(&root, &manifest)?;
+        save_manifest(root, manifest)?;
     }
-    list_instance_content(&request.instance_id)
+    Ok(())
 }
 
-pub fn remove_content(request: ContentActionRequest) -> Result<Vec<ManagedContent>, ContentError> {
-    let paths = paths()?;
-    let instance = instance_by_id(&paths, &request.instance_id)?;
-    let root = instance.game_path(&paths)?;
-    let mut manifest = load_manifest(&root)?;
+fn remove_in(root: &Path, manifest: &mut ContentManifest, item_id: &str) -> Result<(), ContentError> {
     let index = manifest
         .items
         .iter()
-        .position(|item| item.id == request.item_id)
-        .ok_or_else(|| ContentError::ItemNotFound(request.item_id.clone()))?;
+        .position(|item| item.id == item_id)
+        .ok_or_else(|| ContentError::ItemNotFound(item_id.to_owned()))?;
     if !manifest.items[index].managed {
         return Err(ContentError::Incompatible(
             "未托管文件只能从实例目录手动删除".to_string(),
@@ -908,9 +953,9 @@ pub fn remove_content(request: ContentActionRequest) -> Result<Vec<ManagedConten
     }
     let item = manifest.items.remove(index);
     let source = if item.enabled {
-        content_directory(&root, item.kind, item.world_name.as_deref())?.join(&item.file_name)
+        content_directory(root, item.kind, item.world_name.as_deref())?.join(&item.file_name)
     } else {
-        disabled_content_directory(&root, &item)?.join(&item.file_name)
+        disabled_content_directory(root, &item)?.join(&item.file_name)
     };
     if source.exists() {
         let trash =
@@ -924,40 +969,8 @@ pub fn remove_content(request: ContentActionRequest) -> Result<Vec<ManagedConten
         fs::rename(&source, &trash)
             .map_err(|error| io_error("移入内容回收目录", &source, error))?;
     }
-    save_manifest(&root, &manifest)?;
-    list_instance_content(&request.instance_id)
-}
-
-pub fn set_content_enabled_batch(
-    request: ContentBatchActionRequest,
-    enabled: bool,
-) -> Result<Vec<ManagedContent>, ContentError> {
-    validate_batch(&request.item_ids)?;
-    let mut items = Vec::new();
-    for item_id in request.item_ids {
-        items = set_content_enabled(
-            ContentActionRequest {
-                instance_id: request.instance_id.clone(),
-                item_id,
-            },
-            enabled,
-        )?;
-    }
-    Ok(items)
-}
-
-pub fn remove_content_batch(
-    request: ContentBatchActionRequest,
-) -> Result<Vec<ManagedContent>, ContentError> {
-    validate_batch(&request.item_ids)?;
-    let mut items = Vec::new();
-    for item_id in request.item_ids {
-        items = remove_content(ContentActionRequest {
-            instance_id: request.instance_id.clone(),
-            item_id,
-        })?;
-    }
-    Ok(items)
+    save_manifest(root, manifest)?;
+    Ok(())
 }
 
 pub fn update_content_batch(
@@ -2495,6 +2508,33 @@ mod tests {
             safe_file_name("sodium+1.21.jar").unwrap(),
             "sodium+1.21.jar"
         );
+    }
+
+    #[test]
+    fn content_changes_preserve_completed_moves_on_later_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("mods")).unwrap();
+        let mut manifest = ContentManifest::default();
+        for id in ["first", "second"] {
+            manifest.items.push(serde_json::from_value(serde_json::json!({
+                "id":id, "kind":"mod", "source":"local", "name":id,
+                "fileName":format!("{id}.jar"), "size":1, "enabled":true,
+                "managed":true, "installedEpochMs":0
+            })).unwrap());
+        }
+        std::fs::write(root.join("mods/first.jar"), b"x").unwrap();
+        super::set_enabled_in(root, &mut manifest, "first", false).unwrap();
+        assert!(super::set_enabled_in(root, &mut manifest, "second", false).is_err());
+        let mut saved = super::load_manifest(root).unwrap();
+        assert!(!saved.items[0].enabled);
+        assert!(saved.items[1].enabled);
+        super::set_enabled_in(root, &mut saved, "first", true).unwrap();
+        assert_eq!(std::fs::read(root.join("mods/first.jar")).unwrap(), b"x");
+        super::remove_in(root, &mut saved, "first").unwrap();
+        assert_eq!(super::load_manifest(root).unwrap().items.len(), 1);
+        assert!(!root.join("mods/first.jar").exists());
+        assert_eq!(std::fs::read_dir(root.join(".nacl/trash")).unwrap().count(), 1);
     }
 
     #[test]
