@@ -787,7 +787,7 @@ where
 
     let installed_profile =
         find_installed_loader_profile(paths, loader, game_version, loader_version)?;
-    let plan = loaders::merge_installed_loader_profile(
+    let mut plan = loaders::merge_installed_loader_profile(
         loader,
         game_version,
         loader_version,
@@ -797,18 +797,42 @@ where
     .map_err(InstallError::from)?;
     sync_processor_libraries(paths, &installed_profile, control)?;
     if loader == GameLoader::NeoForge {
-        let file = fs::File::open(&installer_path)
-            .map_err(|e| io_error("读取安装器", &installer_path, e))?;
-        let mut archive =
-            zip::ZipArchive::new(file).map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
-        let entry = archive
-            .by_name("install_profile.json")
-            .map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
-        let metadata = serde_json::from_reader(entry.take(4 * 1024 * 1024))
-            .map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
-        sync_neoforge_runtime(paths, &metadata, control)?;
+        let metadata = read_processor_profile(&installer_path)?;
+        let runtime = sync_neoforge_runtime(paths, &metadata, control)?;
+        plan.effective_profile["naclRuntimeLibraries"] = serde_json::json!(runtime);
     }
     Ok(plan)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct RuntimeLibrary {
+    pub path: String,
+    pub sha1: String,
+}
+
+fn read_processor_profile(path: &Path) -> Result<serde_json::Value, InstallError> {
+    let file = fs::File::open(path).map_err(|e| io_error("读取安装器", path, e))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
+    let entry = archive
+        .by_name("install_profile.json")
+        .map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
+    serde_json::from_reader(entry.take(4 * 1024 * 1024))
+        .map_err(|e| LoaderError::InvalidProfile(e.to_string()).into())
+}
+
+pub(crate) fn legacy_neoforge_runtime(
+    paths: &AppPaths,
+    version: &str,
+) -> Result<Vec<RuntimeLibrary>, InstallError> {
+    if !valid_profile_id(version) {
+        return Err(InstallError::InvalidDownloadPath(version.into()));
+    }
+    let installer = paths
+        .downloads_dir
+        .join(format!("neoforge-{version}-installer.jar"));
+    let metadata = read_processor_profile(&installer)?;
+    neoforge_runtime(&metadata)
 }
 
 // NeoForge discovers these files through libraryDirectory, outside the classpath.
@@ -816,7 +840,18 @@ fn sync_neoforge_runtime(
     paths: &AppPaths,
     metadata: &serde_json::Value,
     control: &(impl Fn() -> InstallControl + Sync),
-) -> Result<(), InstallError> {
+) -> Result<Vec<RuntimeLibrary>, InstallError> {
+    let mut runtime = neoforge_runtime(metadata)?;
+    for file in &mut runtime {
+        wait_for_control(control)?;
+        let expected = (!file.sha1.is_empty()).then_some(file.sha1.as_str());
+        file.sha1 = sync_processor_file(paths, &file.path, expected)?;
+    }
+    Ok(runtime)
+}
+
+fn neoforge_runtime(metadata: &serde_json::Value) -> Result<Vec<RuntimeLibrary>, InstallError> {
+    let mut runtime = Vec::new();
     for key in ["MC_EXTRA", "MC_SRG", "PATCHED"] {
         let Some(value) = metadata["data"][key]["client"].as_str() else {
             continue;
@@ -825,19 +860,20 @@ fn sync_neoforge_runtime(
             .strip_prefix('[')
             .and_then(|v| v.strip_suffix(']'))
             .ok_or_else(|| LoaderError::InvalidProfile(format!("无效客户端坐标：{key}")))?;
-        wait_for_control(control)?;
-        sync_processor_file(paths, &loaders::maven_path(coordinate)?, None)?;
+        runtime.push(RuntimeLibrary {
+            path: loaders::maven_path(coordinate)?,
+            sha1: String::new(),
+        });
     }
     for library in metadata["libraries"].as_array().into_iter().flatten() {
         if library["name"]
             .as_str()
             .is_some_and(|name| name.starts_with("net.neoforged:") && name.ends_with(":universal"))
         {
-            wait_for_control(control)?;
-            sync_processor_artifact(paths, &library["downloads"]["artifact"])?;
+            runtime.push(processor_artifact(&library["downloads"]["artifact"])?);
         }
     }
-    Ok(())
+    Ok(runtime)
 }
 
 // The official installer writes to the isolated cache. Some libraries (including
@@ -855,28 +891,29 @@ fn sync_processor_libraries(
         let Some(artifact) = library.pointer("/downloads/artifact") else {
             continue;
         };
-        sync_processor_artifact(paths, artifact)?;
+        let file = processor_artifact(artifact)?;
+        sync_processor_file(paths, &file.path, Some(&file.sha1))?;
     }
     Ok(())
 }
 
-fn sync_processor_artifact(
-    paths: &AppPaths,
-    artifact: &serde_json::Value,
-) -> Result<(), InstallError> {
+fn processor_artifact(artifact: &serde_json::Value) -> Result<RuntimeLibrary, InstallError> {
     let path = artifact["path"].as_str().unwrap_or_default();
     let expected = artifact["sha1"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| LoaderError::InvalidProfile(format!("安装器依赖缺少 SHA1：{path}")))?;
-    sync_processor_file(paths, path, Some(expected))
+    Ok(RuntimeLibrary {
+        path: path.into(),
+        sha1: expected.into(),
+    })
 }
 
 fn sync_processor_file(
     paths: &AppPaths,
     path: &str,
     expected: Option<&str>,
-) -> Result<(), InstallError> {
+) -> Result<String, InstallError> {
     let cache = paths.cache_dir.join("libraries");
     let relative = safe_relative_path(path)?;
     let source = cache.join(&relative);
@@ -913,7 +950,8 @@ fn sync_processor_file(
             &digest
         }
     };
-    copy_verified_artifact(&source, &destination, hash)
+    copy_verified_artifact(&source, &destination, hash)?;
+    Ok(hash.to_owned())
 }
 
 fn find_installed_loader_profile(

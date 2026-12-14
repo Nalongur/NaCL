@@ -148,6 +148,7 @@ struct VersionMetadata {
     downloads: VersionDownloads,
     libraries: Vec<Library>,
     asset_index: Artifact,
+    nacl_runtime_libraries: Option<Vec<installer::RuntimeLibrary>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,6 +631,40 @@ fn scan_game_files(
         }
     }
 
+    let mut issues = Vec::new();
+    if instance.source != instance::InstanceSource::External
+        && instance.loader.kind == GameLoader::NeoForge
+    {
+        let runtime = match metadata.nacl_runtime_libraries {
+            Some(files) => files,
+            None => {
+                let version = instance.loader.version.as_deref().unwrap_or_default();
+                match installer::legacy_neoforge_runtime(paths, version) {
+                    Ok(files) => files,
+                    Err(_) => {
+                        issues.push(InstanceFileIssue {
+                            path: metadata_path.to_string_lossy().into_owned(),
+                            category: "metadata".into(),
+                            state: "incomplete".into(),
+                            detail: "缺少可读取的 NeoForge 运行依赖清单，请修复实例以重新生成清单".into(),
+                            repairable: true,
+                        });
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        for file in runtime {
+            let path = paths.libraries_dir.join(safe_relative_path(&file.path)?);
+            expected.entry(path.clone()).or_insert(ExpectedFile {
+                path,
+                category: "library",
+                sha1: file.sha1,
+                size: 0,
+                repairable: true,
+            });
+        }
+    }
     let asset_index_path = paths
         .assets_dir
         .join("indexes")
@@ -672,10 +707,9 @@ fn scan_game_files(
         .into_par_iter()
         .map(check_file)
         .collect::<Vec<_>>();
-    let mut issues = Vec::new();
     let mut valid_files = 0;
     let mut missing_files = 0;
-    let mut corrupted_files = 0;
+    let mut corrupted_files = issues.len();
     for check in checks {
         match check {
             Ok(()) => valid_files += 1,
@@ -983,6 +1017,48 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> Maintenance
 mod tests {
     use super::{add_finding, export_excluded, sanitize_evidence, CrashFinding};
     use std::path::Path;
+
+    #[test]
+    fn checks_neoforge_runtime_without_installer_cache_and_keeps_other_findings() {
+        use crate::instance::{create_instance_in, CreateInstanceRequest, GameLoader, LoaderConfig};
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(temp.path().join("data"), temp.path().join("local"));
+        let mut instance = create_instance_in(&paths, CreateInstanceRequest {
+            name: "Neo".into(),
+            game_version: "1.21.1".into(),
+        }).unwrap();
+        instance.loader = LoaderConfig::modded(GameLoader::NeoForge, "21.1.248".into(), "neo".into());
+        let game = instance.version_path(&paths).unwrap();
+        let name = instance.version_name().unwrap();
+        let profile = game.join(format!("{name}.json"));
+        let mut metadata = serde_json::json!({
+            "downloads":{"client":{}}, "libraries":[], "assetIndex":{"id":"test"}
+        });
+        fs::write(&profile, metadata.to_string()).unwrap();
+        let scan = || super::scan_instance_files_in(&paths, &instance).unwrap();
+        let old = scan();
+        assert_eq!(old.missing_files, 2);
+        assert!(old.issues.iter().any(|issue| issue.state == "incomplete"));
+        fs::write(game.join(format!("{name}.jar")), b"client").unwrap();
+        let indexes = paths.assets_dir.join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(indexes.join("test.json"), r#"{"objects":{}}"#).unwrap();
+        let library = paths.libraries_dir.join("client-srg.jar");
+        fs::write(&library, b"mapped").unwrap();
+        metadata["naclRuntimeLibraries"] = serde_json::json!([{
+            "path":"client-srg.jar", "sha1":super::file_sha1(&library).unwrap()
+        }]);
+        fs::write(&profile, metadata.to_string()).unwrap();
+        assert!(scan().issues.is_empty());
+        fs::write(&library, b"broken").unwrap();
+        assert_eq!(scan().issues[0].state, "checksum-mismatch");
+        fs::remove_file(&library).unwrap();
+        assert_eq!(scan().missing_files, 1);
+        metadata["naclRuntimeLibraries"][0]["path"] = "../outside.jar".into();
+        fs::write(&profile, metadata.to_string()).unwrap();
+        assert!(super::scan_instance_files_in(&paths, &instance).is_err());
+    }
 
     #[test]
     fn detects_memory_crashes() {
