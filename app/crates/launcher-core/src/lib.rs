@@ -1,3 +1,5 @@
+const USER_AGENT: &str = concat!("Nalongur/NaCL/", env!("CARGO_PKG_VERSION"));
+
 pub mod auth;
 pub mod content;
 pub mod data;

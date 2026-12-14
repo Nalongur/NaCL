@@ -446,7 +446,7 @@ pub fn java_path(path: &Path) -> PathBuf {
             && wide
                 .iter()
                 .zip(&unc)
-                .all(|(&a, &b)| a == b || (a >= 97 && a <= 122 && a - 32 == b));
+                .all(|(&a, &b)| a == b || ((97..=122).contains(&a) && a - 32 == b));
         let result = if is_unc {
             [vec![b'\\' as u16, b'\\' as u16], wide[unc.len()..].to_vec()].concat()
         } else if wide.starts_with(&prefix)

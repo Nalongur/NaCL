@@ -639,7 +639,7 @@ fn build_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client
         .timeout(Duration::from_secs(u64::from(
             settings.connection_timeout_seconds,
         )))
-        .user_agent("Nalongur/NaCL/0.4.0")
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(InstallError::Network)
 }
@@ -775,8 +775,10 @@ where
         std::thread::sleep(Duration::from_millis(100));
     };
     if !status.success() {
-        let detail = fs::read_to_string(&process_log)
-            .unwrap_or_default()
+        let (bytes, _) = fs::File::open(&process_log)
+            .and_then(|file| crate::logs::read_log_tail(file, 2000 * 4))
+            .unwrap_or_default();
+        let detail = String::from_utf8_lossy(&bytes)
             .chars()
             .rev()
             .take(2000)

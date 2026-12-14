@@ -9,7 +9,7 @@ use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
@@ -490,12 +490,12 @@ pub fn export_instance_in(
     instance_id: &str,
     destination: PathBuf,
 ) -> Result<ExportInstanceReport, MaintenanceError> {
-    let instance = instance_by_id(&paths, instance_id)?;
+    let instance = instance_by_id(paths, instance_id)?;
     if instance.source == instance::InstanceSource::External
         && instance.game_directory_mode == crate::game_directory::GameDirectoryChoice::Root {
         return Err(MaintenanceError::UnsupportedOperation("此版本使用共享游戏目录，不能作为单个实例导出；请使用原启动器导出"));
     }
-    let root = instance.game_path(&paths)?;
+    let root = instance.game_path(paths)?;
     let destination = if destination.extension().and_then(|value| value.to_str()) == Some("zip") {
         destination
     } else {
@@ -864,18 +864,9 @@ fn collect_named_file(path: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
-fn read_tail(path: &Path, limit: u64) -> Result<String, MaintenanceError> {
-    let mut file = File::open(path).map_err(|source| io_error("读取游戏日志", path, source))?;
-    let length = file
-        .metadata()
-        .map_err(|source| io_error("读取游戏日志属性", path, source))?
-        .len();
-    if length > limit {
-        file.seek(io::SeekFrom::Start(length - limit))
-            .map_err(|source| io_error("定位游戏日志", path, source))?;
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+fn read_tail(path: &Path, limit: usize) -> Result<String, MaintenanceError> {
+    let (bytes, _) = File::open(path)
+        .and_then(|file| crate::logs::read_log_tail(file, limit))
         .map_err(|source| io_error("读取游戏日志", path, source))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

@@ -79,7 +79,7 @@ pub fn check_for_updates(
     check_with_source(enabled, current_version, state_dir, || {
         use std::io::Read;
         let client = reqwest::blocking::Client::builder()
-            .user_agent(format!("NaCL/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::USER_AGENT)
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()

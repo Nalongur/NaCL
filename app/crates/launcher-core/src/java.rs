@@ -242,7 +242,7 @@ where
     let download_settings = load_or_create_download_settings(&paths)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
-        .user_agent("NaCL/0.1")
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|source| JavaError::Http {
             action: "创建 Java 下载连接",

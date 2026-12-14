@@ -124,7 +124,7 @@ pub fn load_version_catalog(force_refresh: bool) -> Result<VersionCatalog, Versi
 fn fetch_manifest() -> Result<String, VersionError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("NaCL/0.1")
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(VersionError::Network)?;
     let response = client

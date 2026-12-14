@@ -591,7 +591,7 @@ pub(crate) fn write_version_files(
     let raw = fs::read(&metadata).map_err(|source| io_error("读取启动配置", &metadata, source))?;
     let mut json: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|source| InstanceError::InvalidConfig { path: metadata.clone(), source })?;
-    let object = json.as_object_mut().ok_or_else(|| InstanceError::InvalidConfigStructure(metadata))?;
+    let object = json.as_object_mut().ok_or(InstanceError::InvalidConfigStructure(metadata))?;
     // NaCL's cached loader profile already contains the base game's arguments and libraries.
     object.remove("inheritsFrom");
     object.remove("jar");

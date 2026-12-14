@@ -5,8 +5,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
-const USER_AGENT: &str = "Nalongur/NaCL/0.4.0";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoaderVersion {
@@ -216,7 +214,7 @@ pub fn merge_installed_loader_profile(
 fn client() -> Result<reqwest::blocking::Client, LoaderError> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent(USER_AGENT)
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|error| LoaderError::Network(error.to_string()))
 }

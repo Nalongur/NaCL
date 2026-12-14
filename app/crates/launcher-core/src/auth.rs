@@ -394,7 +394,7 @@ fn auth_client() -> Result<Client, AuthError> {
     Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(45))
-        .user_agent(format!("NaCL/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|error| AuthError::Network(error.to_string()))
 }

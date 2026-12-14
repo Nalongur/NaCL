@@ -18,7 +18,6 @@ use uuid::Uuid;
 
 const CONTENT_SCHEMA_VERSION: u32 = 1;
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
-const USER_AGENT: &str = "Nalongur/NaCL/0.4.0";
 const FABRIC_NESTED_MAX_DEPTH: usize = 8;
 const FABRIC_NESTED_MAX_ENTRIES: usize = 256;
 const FABRIC_NESTED_MAX_JAR_SIZE: u64 = 64 * 1024 * 1024;
@@ -517,7 +516,7 @@ pub fn list_instance_worlds(instance_id: &str) -> Result<Vec<WorldInfo>, Content
             datapack_count,
         });
     }
-    worlds.sort_by_key(|world| world.name.to_ascii_lowercase());
+    worlds.sort_by_cached_key(|world| world.name.to_ascii_lowercase());
     Ok(worlds)
 }
 
@@ -1723,7 +1722,7 @@ fn save_manifest(root: &Path, manifest: &ContentManifest) -> Result<(), ContentE
 fn client() -> Result<reqwest::blocking::Client, ContentError> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent(USER_AGENT)
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|error| ContentError::Network(error.to_string()))
 }
@@ -1731,7 +1730,7 @@ fn client() -> Result<reqwest::blocking::Client, ContentError> {
 fn download_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client, ContentError> {
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(u64::from(settings.connection_timeout_seconds)))
-        .user_agent(USER_AGENT)
+        .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|error| ContentError::Network(error.to_string()))
 }

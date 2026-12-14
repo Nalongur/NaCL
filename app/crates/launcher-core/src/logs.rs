@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::fmt;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -311,18 +311,27 @@ pub fn read_log_in(paths: &AppPaths, name: &str) -> LogResult<LogContent> {
     if !path.is_file() {
         return Err(LogError::NotFound(name.to_owned()));
     }
-    let bytes = fs::read(&path).map_err(|source| io_error("读取日志", &path, source))?;
-    let truncated = bytes.len() > MAX_LOG_BYTES;
-    let visible = if truncated {
-        &bytes[bytes.len() - MAX_LOG_BYTES..]
-    } else {
-        &bytes
-    };
+    let (visible, truncated) = fs::File::open(&path)
+        .and_then(|file| read_log_tail(file, MAX_LOG_BYTES))
+        .map_err(|source| io_error("读取日志", &path, source))?;
     Ok(LogContent {
         name: name.to_owned(),
-        content: String::from_utf8_lossy(visible).into_owned(),
+        content: String::from_utf8_lossy(&visible).into_owned(),
         truncated,
     })
+}
+
+pub(crate) fn read_log_tail(
+    mut file: impl Read + Seek,
+    limit: usize,
+) -> io::Result<(Vec<u8>, bool)> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let start = end.saturating_sub(limit as u64);
+    file.seek(SeekFrom::Start(start))?;
+    // Limit reads even when a running game keeps appending to this file.
+    let mut bytes = Vec::with_capacity((end - start) as usize);
+    file.take(end - start).read_to_end(&mut bytes)?;
+    Ok((bytes, start > 0))
 }
 
 pub fn delete_log_in(paths: &AppPaths, name: &str) -> LogResult<()> {
@@ -450,6 +459,20 @@ mod tests {
     };
     use crate::data::AppPaths;
     use std::fs;
+
+    #[test]
+    fn log_tail_bounds_reads_and_distinguishes_exact_limit() {
+        use super::{read_log_tail, MAX_LOG_BYTES};
+        use std::io::Cursor;
+        let mut data = vec![b'x'; MAX_LOG_BYTES];
+        let (full, truncated) = read_log_tail(Cursor::new(&data), MAX_LOG_BYTES).unwrap();
+        assert!(!truncated);
+        assert_eq!(full, data);
+        data.extend_from_slice(b"end");
+        let (tail, truncated) = read_log_tail(Cursor::new(&data), MAX_LOG_BYTES).unwrap();
+        assert!(truncated);
+        assert_eq!(tail, data[3..]);
+    }
 
     #[test]
     fn lists_and_reads_supported_logs_only() {
