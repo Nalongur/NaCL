@@ -366,26 +366,28 @@ where
                     download_engine: DownloadEngine::Streaming,
                     active_connections: 0,
                 });
-                selected_java = Some(java::install_managed_runtime_controlled(
-                    required_java_major,
-                    &control,
-                    &|update| {
-                        progress(InstallProgress {
-                            stage: InstallStage::Metadata,
-                            completed_files: 0,
-                            total_files: 0,
-                            current_file: format!("Java {required_java_major} 运行环境"),
-                            downloaded_bytes: update.downloaded_bytes,
-                            download_speed_bytes_per_second: update.speed_bytes_per_second,
-                            download_engine: update.engine,
-                            active_connections: update.active_connections,
-                        });
-                    },
-                )
-                .map_err(|error| match error {
-                    JavaError::Cancelled => InstallError::Cancelled,
-                    error => InstallError::Java(error),
-                })?);
+                selected_java = Some(
+                    java::install_managed_runtime_controlled(
+                        required_java_major,
+                        &control,
+                        &|update| {
+                            progress(InstallProgress {
+                                stage: InstallStage::Metadata,
+                                completed_files: 0,
+                                total_files: 0,
+                                current_file: format!("Java {required_java_major} 运行环境"),
+                                downloaded_bytes: update.downloaded_bytes,
+                                download_speed_bytes_per_second: update.speed_bytes_per_second,
+                                download_engine: update.engine,
+                                active_connections: update.active_connections,
+                            });
+                        },
+                    )
+                    .map_err(|error| match error {
+                        JavaError::Cancelled => InstallError::Cancelled,
+                        error => InstallError::Java(error),
+                    })?,
+                );
             } else {
                 return Err(InstallError::JavaRequired(required_java_major));
             }
@@ -461,7 +463,10 @@ where
                 loader_kind,
                 &request.version_id,
                 loader_version,
-                &selected_java.as_ref().ok_or(InstallError::JavaRequired(required_java_major))?.path,
+                &selected_java
+                    .as_ref()
+                    .ok_or(InstallError::JavaRequired(required_java_major))?
+                    .path,
                 &metadata_value,
                 &download_settings,
                 &progress,
@@ -595,9 +600,15 @@ where
         .and_then(|()| {
             if initialize_language {
                 crate::language::initialize_default_language_for_version(
-                    &game, &launcher_settings.default_game_language, &instance.game_version, Some(&asset_contents),
-                ).map_err(|source| instance::InstanceError::Io {
-                    action: "初始化游戏语言", path: game.clone(), source,
+                    &game,
+                    &launcher_settings.default_game_language,
+                    &instance.game_version,
+                    Some(&asset_contents),
+                )
+                .map_err(|source| instance::InstanceError::Io {
+                    action: "初始化游戏语言",
+                    path: game.clone(),
+                    source,
                 })?;
             }
             Ok(())
@@ -716,6 +727,8 @@ where
         },
     )?;
 
+    wait_for_control(control)?;
+    prepare_processor_client(paths, game_version)?;
     let launcher_profiles = paths.cache_dir.join("launcher_profiles.json");
     if !launcher_profiles.is_file() {
         fs::write(&launcher_profiles, b"{\"profiles\":{}}\n")
@@ -785,14 +798,133 @@ where
 
     let installed_profile =
         find_installed_loader_profile(paths, loader, game_version, loader_version)?;
-    loaders::merge_installed_loader_profile(
+    let plan = loaders::merge_installed_loader_profile(
         loader,
         game_version,
         loader_version,
         base_profile,
         &installed_profile,
     )
-    .map_err(InstallError::from)
+    .map_err(InstallError::from)?;
+    sync_processor_libraries(paths, &installed_profile, control)?;
+    if loader == GameLoader::NeoForge {
+        let file = fs::File::open(&installer_path)
+            .map_err(|e| io_error("读取安装器", &installer_path, e))?;
+        let mut archive =
+            zip::ZipArchive::new(file).map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
+        let entry = archive
+            .by_name("install_profile.json")
+            .map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
+        let metadata = serde_json::from_reader(entry.take(4 * 1024 * 1024))
+            .map_err(|e| LoaderError::InvalidProfile(e.to_string()))?;
+        sync_neoforge_runtime(paths, &metadata, control)?;
+    }
+    Ok(plan)
+}
+
+// NeoForge discovers these files through libraryDirectory, outside the classpath.
+fn sync_neoforge_runtime(
+    paths: &AppPaths,
+    metadata: &serde_json::Value,
+    control: &(impl Fn() -> InstallControl + Sync),
+) -> Result<(), InstallError> {
+    for key in ["MC_EXTRA", "MC_SRG", "PATCHED"] {
+        let Some(value) = metadata["data"][key]["client"].as_str() else {
+            continue;
+        };
+        let coordinate = value
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .ok_or_else(|| LoaderError::InvalidProfile(format!("无效客户端坐标：{key}")))?;
+        wait_for_control(control)?;
+        sync_processor_file(paths, &loaders::maven_path(coordinate)?, None)?;
+    }
+    for library in metadata["libraries"].as_array().into_iter().flatten() {
+        if library["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("net.neoforged:") && name.ends_with(":universal"))
+        {
+            wait_for_control(control)?;
+            sync_processor_artifact(paths, &library["downloads"]["artifact"])?;
+        }
+    }
+    Ok(())
+}
+
+// The official installer writes to the isolated cache. Some libraries (including
+// the patched client) have no download URL and exist only after processing.
+fn sync_processor_libraries(
+    paths: &AppPaths,
+    profile: &serde_json::Value,
+    control: &(impl Fn() -> InstallControl + Sync),
+) -> Result<(), InstallError> {
+    let libraries = profile["libraries"]
+        .as_array()
+        .ok_or_else(|| LoaderError::InvalidProfile("缺少安装器依赖清单".into()))?;
+    for library in libraries {
+        wait_for_control(control)?;
+        let Some(artifact) = library.pointer("/downloads/artifact") else {
+            continue;
+        };
+        sync_processor_artifact(paths, artifact)?;
+    }
+    Ok(())
+}
+
+fn sync_processor_artifact(
+    paths: &AppPaths,
+    artifact: &serde_json::Value,
+) -> Result<(), InstallError> {
+    let path = artifact["path"].as_str().unwrap_or_default();
+    let expected = artifact["sha1"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LoaderError::InvalidProfile(format!("安装器依赖缺少 SHA1：{path}")))?;
+    sync_processor_file(paths, path, Some(expected))
+}
+
+fn sync_processor_file(
+    paths: &AppPaths,
+    path: &str,
+    expected: Option<&str>,
+) -> Result<(), InstallError> {
+    let cache = paths.cache_dir.join("libraries");
+    let relative = safe_relative_path(path)?;
+    let source = cache.join(&relative);
+    let destination = paths.libraries_dir.join(&relative);
+    for (root, create) in [(&cache, false), (&paths.libraries_dir, true)] {
+        let mut folder = root.clone();
+        if !fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(InstallError::InvalidDownloadPath(path.to_owned()));
+        }
+        for part in relative.parent().into_iter().flat_map(Path::components) {
+            folder.push(part);
+            if create {
+                match fs::create_dir(&folder) {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(io_error("创建加载器依赖目录", &folder, e)),
+                }
+            }
+            if !fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_dir()) {
+                return Err(InstallError::InvalidDownloadPath(path.to_owned()));
+            }
+        }
+    }
+    if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_file()) {
+        return Err(InstallError::InvalidDownloadPath(path.to_owned()));
+    }
+    // Generated outputs have no published digest. Verify the copy against
+    // the file just produced by the official installer.
+    let digest;
+    let hash = match expected {
+        Some(hash) => hash,
+        None => {
+            digest = file_sha1(&source)?;
+            &digest
+        }
+    };
+    copy_verified_artifact(&source, &destination, hash)
 }
 
 fn find_installed_loader_profile(
@@ -859,6 +991,62 @@ fn find_installed_loader_profile(
         .ok_or_else(|| {
             LoaderError::InvalidProfile("安装器没有生成可识别的客户端 profile".to_string()).into()
         })
+}
+
+// Forge and NeoForge read a nested client, separate from our verified flat cache.
+// Never hard-link it: an interrupted installer can truncate its own copy.
+fn prepare_processor_client(paths: &AppPaths, version: &str) -> Result<(), InstallError> {
+    if !valid_profile_id(version) || version.ends_with('.') {
+        return Err(InstallError::InvalidDownloadPath(version.to_owned()));
+    }
+    let folder = paths.versions_dir.join(version);
+    match fs::create_dir(&folder) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_dir()) {
+                return Err(InstallError::InvalidDownloadPath(version.to_owned()));
+            }
+        }
+        Err(e) => return Err(io_error("创建安装器版本目录", &folder, e)),
+    }
+    let name = format!("{version}.jar");
+    let source = paths.versions_dir.join(&name);
+    let destination = folder.join(name);
+    let expected = file_sha1(&source)?;
+    copy_verified_artifact(&source, &destination, &expected)
+}
+
+fn copy_verified_artifact(
+    source: &Path,
+    destination: &Path,
+    expected: &str,
+) -> Result<(), InstallError> {
+    let folder = destination
+        .parent()
+        .ok_or_else(|| InstallError::InvalidDownloadPath(destination.display().to_string()))?;
+    if let Ok(metadata) = fs::symlink_metadata(destination) {
+        if !metadata.is_file() {
+            return Err(InstallError::InvalidDownloadPath(
+                destination.display().to_string(),
+            ));
+        }
+        if file_sha1(destination)? == expected {
+            return Ok(());
+        }
+    }
+    let mut input = fs::File::open(source).map_err(|e| io_error("读取安装器文件", source, e))?;
+    let mut temporary =
+        NamedTempFile::new_in(folder).map_err(|e| io_error("创建安装器临时文件", folder, e))?;
+    io::copy(&mut input, &mut temporary).map_err(|e| io_error("复制安装器文件", destination, e))?;
+    if file_sha1(temporary.path())? != expected {
+        return Err(InstallError::ChecksumMismatch(
+            destination.display().to_string(),
+        ));
+    }
+    temporary
+        .persist(destination)
+        .map_err(|e| io_error("保存安装器文件", destination, e.error))?;
+    Ok(())
 }
 
 fn ensure_loader_client_alias(
@@ -1257,6 +1445,74 @@ mod tests {
             find_installed_loader_profile(&paths, GameLoader::Forge, "1.21.1", "1.21.1-52.1.16")
                 .expect("nested profile");
         assert_eq!(profile["id"], profile_id);
+    }
+
+    #[test]
+    fn neoforge_runtime_sync_uses_only_client_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let path = "net/minecraft/client/1/client-1-srg.jar";
+        let source = paths.cache_dir.join("libraries").join(path);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"mapped").unwrap();
+        let profile = serde_json::json!({"data":{
+            "MC_SRG":{"client":"[net.minecraft:client:1:srg]", "server":"missing"},
+            "MC_SLIM":{"client":"intermediate"}
+        }});
+        super::sync_neoforge_runtime(&paths, &profile, &|| super::InstallControl::Running).unwrap();
+        assert_eq!(fs::read(paths.libraries_dir.join(path)).unwrap(), b"mapped");
+    }
+
+    #[test]
+    fn processor_libraries_include_generated_files_and_preserve_previous_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        paths.initialize().unwrap();
+        let source = paths.cache_dir.join("libraries/org/demo/client.jar");
+        let destination = paths.libraries_dir.join("org/demo/client.jar");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"generated").unwrap();
+        let mut profile = serde_json::json!({"libraries":[{"downloads":{"artifact":{
+            "path":"org/demo/client.jar", "url":"", "sha1":super::file_sha1(&source).unwrap()
+        }}}]});
+        let run = |profile: &serde_json::Value| {
+            super::sync_processor_libraries(&paths, profile, &|| super::InstallControl::Running)
+        };
+        run(&profile).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"generated");
+        fs::write(&destination, b"previous").unwrap();
+        fs::write(&source, b"broken").unwrap();
+        assert!(matches!(
+            run(&profile),
+            Err(super::InstallError::ChecksumMismatch(_))
+        ));
+        assert_eq!(fs::read(&destination).unwrap(), b"previous");
+        profile["libraries"][0]["downloads"]["artifact"]["path"] = "../outside.jar".into();
+        assert!(matches!(
+            run(&profile),
+            Err(super::InstallError::InvalidDownloadPath(_))
+        ));
+    }
+
+    #[test]
+    fn repairs_interrupted_processor_client_without_sharing_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"));
+        let folder = paths.versions_dir.join("1.21.1");
+        fs::create_dir_all(&folder).unwrap();
+        let source = paths.versions_dir.join("1.21.1.jar");
+        let nested = folder.join("1.21.1.jar");
+        fs::write(&source, b"client").unwrap();
+        super::prepare_processor_client(&paths, "1.21.1").unwrap();
+        assert_eq!(fs::read(&nested).unwrap(), b"client");
+        for broken in [b"cli".as_slice(), b"broken"] {
+            fs::write(&nested, broken).unwrap();
+            super::prepare_processor_client(&paths, "1.21.1").unwrap();
+            assert_eq!(fs::read(&nested).unwrap(), b"client");
+            assert_eq!(fs::read(&source).unwrap(), b"client");
+        }
+        assert!(super::prepare_processor_client(&paths, "..").is_err());
     }
 
     #[test]

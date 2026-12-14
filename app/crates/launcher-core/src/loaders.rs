@@ -443,7 +443,7 @@ fn normalize_loader_libraries(
     Ok((normalized, artifacts))
 }
 
-fn maven_path(coordinate: &str) -> Result<String, LoaderError> {
+pub(crate) fn maven_path(coordinate: &str) -> Result<String, LoaderError> {
     let (coordinate, extension) = coordinate
         .split_once('@')
         .map_or((coordinate, "jar"), |(value, extension)| (value, extension));
