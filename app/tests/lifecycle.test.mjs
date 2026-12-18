@@ -3,20 +3,76 @@ import assert from 'node:assert/strict';
 import { createLauncherEvents } from '../src/modules/launcherEvents.ts';
 
 test('stopping while registration is pending releases the late subscription', async () => {
-  let resolveListen;
+  const pending = Promise.withResolvers();
   let released = 0;
   let delivered = 0;
   const events = createLauncherEvents({
-    listen: () => new Promise(resolve => { resolveListen = resolve; }),
+    listen: () => pending.promise,
     setInterval: () => 1,
     clearInterval: () => {},
   }, { installProgress: () => { delivered++; }, gameExited: () => {}, reconcile: async () => {} });
   const started = events.start();
   events.stop();
-  resolveListen(() => { released++; });
+  pending.resolve(async () => { released++; throw new Error('window closed'); });
   await started;
-  assert.equal(released, 1);
+  assert.equal(released, 2);
   assert.equal(delivered, 0);
+});
+
+test('a pending subscription cannot block the other channel or polling', async () => {
+  const pending = Promise.withResolvers();
+  let tick, exit;
+  let polls = 0, exits = 0, released = 0;
+  const events = createLauncherEvents({
+    listen: async (name, handler) => {
+      if (name === 'install-progress') return pending.promise;
+      exit = handler;
+      return () => { released++; };
+    },
+    setInterval: handler => { tick = handler; return 1; },
+    clearInterval() {},
+  }, {
+    installProgress() {},
+    gameExited() { exits++; },
+    async reconcile() { polls++; },
+  });
+  const starting = events.start();
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(typeof exit, 'function');
+    exit({ payload: {} });
+    tick();
+    assert.deepEqual([exits, polls], [1, 1]);
+  } finally {
+    events.stop();
+    pending.resolve(() => { released++; });
+    await starting;
+  }
+  assert.equal(released, 2);
+});
+
+test('one failed unsubscribe does not leak other listeners or prevent restart', async () => {
+  let released = 0, timers = 0, errors = 0;
+  const events = createLauncherEvents({
+    listen: async name => () => {
+      if (name === 'install-progress') throw new Error('channel closed');
+      released++;
+    },
+    setInterval: () => ++timers,
+    clearInterval: () => timers--,
+  }, {
+    installProgress() {}, gameExited() {}, async reconcile() {},
+    error() { errors++; },
+  });
+  for (let i = 0; i < 2; i++) {
+    await events.start();
+    assert.equal(timers, 1);
+    events.stop();
+    events.stop();
+    assert.equal(timers, 0);
+  }
+  assert.equal(released, 2);
+  assert.equal(errors, 0);
 });
 
 test('repeated start registers one set of handlers and stop suppresses old events', async () => {

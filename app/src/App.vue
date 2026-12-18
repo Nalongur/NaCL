@@ -1372,8 +1372,8 @@ let disposed = false;
 onMounted(async () => {
   try {
     window.addEventListener("keydown", handleGlobalKeydown);
-    await launcherEvents.start();
-    if (disposed) return;
+    // A slow native subscription must not hold the splash screen open.
+    void launcherEvents.start();
     await initializeApplication();
   } finally {
     await nextTick();

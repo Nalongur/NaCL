@@ -1,6 +1,11 @@
 import type { GameExited, InstallProgress } from '../types.ts';
 
-type Release = () => void;
+type Release = () => void | Promise<void>;
+
+async function releaseListener(release: Release) {
+  // The native event channel may already have closed during window teardown.
+  try { await release(); } catch { /* callbacks are invalidated by generation */ }
+}
 interface EventAdapter {
   listen<T>(name: string, handler: (event: { payload: T }) => void): Promise<Release>;
   setInterval(handler: () => void, milliseconds: number): number;
@@ -27,7 +32,7 @@ export function createLauncherEvents(adapter: EventAdapter, handlers: EventHandl
     starting = null;
     if (timer !== null) adapter.clearInterval(timer);
     timer = null;
-    for (const release of releases.splice(0)) release();
+    for (const release of releases.splice(0)) void releaseListener(release);
   }
 
   function start(): Promise<void> {
@@ -42,30 +47,32 @@ export function createLauncherEvents(adapter: EventAdapter, handlers: EventHandl
           if (isCurrent()) handler(event.payload);
         });
         if (isCurrent()) releases.push(release);
-        else release();
+        else await releaseListener(release);
       } catch (error) {
         // One unavailable channel must not disable the other channel or exit polling.
         if (isCurrent()) handlers.error?.(error);
       }
     };
-    starting = (async () => {
-      try {
-        await register('install-progress', handlers.installProgress);
-        if (!isCurrent()) return;
-        await register('game-exited', handlers.gameExited);
-        if (!isCurrent()) return;
-        let polling = false;
-        timer = adapter.setInterval(() => {
-          if (!isCurrent() || polling) return;
-          polling = true;
-          void handlers.reconcile().catch(error => {
-            if (isCurrent()) handlers.error?.(error);
-          }).finally(() => { polling = false; });
-        }, 1500);
-      } catch (error) {
-        if (isCurrent()) handlers.error?.(error);
-      }
-    })();
+    starting = Promise.all([
+      register('install-progress', handlers.installProgress),
+      register('game-exited', handlers.gameExited),
+    ]).then(() => {});
+    let polling = false;
+    try {
+      timer = adapter.setInterval(async () => {
+        if (!isCurrent() || polling) return;
+        polling = true;
+        try {
+          await handlers.reconcile();
+        } catch (error) {
+          if (isCurrent()) handlers.error?.(error);
+        } finally {
+          polling = false;
+        }
+      }, 1500);
+    } catch (error) {
+      if (isCurrent()) handlers.error?.(error);
+    }
     return starting;
   }
 
