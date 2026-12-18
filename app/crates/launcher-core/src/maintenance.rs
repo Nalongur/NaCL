@@ -499,7 +499,13 @@ pub fn scan_instance_files_in(
     instance: &InstanceConfig,
 ) -> Result<InstanceFileReport, MaintenanceError> {
     let game = instance.version_path(paths)?;
-    scan_game_files(paths, instance, &game)
+    let mut report = scan_game_files(paths, instance, &game)?;
+    if instance.source == instance::InstanceSource::External {
+        for issue in &mut report.issues {
+            issue.repairable = false;
+        }
+    }
+    Ok(report)
 }
 
 pub(crate) fn verify_migrated_files(
@@ -540,6 +546,15 @@ fn scan_game_files(
                 "metadata",
                 "missing",
                 "缺少启动版本元数据",
+            ));
+        }
+        Err(source) if source.kind() == io::ErrorKind::InvalidData => {
+            return Ok(single_issue_report(
+                instance,
+                &metadata_path,
+                "metadata",
+                "invalid",
+                "版本元数据不是有效的 UTF-8 文本",
             ));
         }
         Err(source) => return Err(io_error("读取版本元数据", &metadata_path, source)),
@@ -984,6 +999,59 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> Maintenance
 mod tests {
     use super::{add_finding, export_excluded, sanitize_evidence, CrashFinding};
     use std::path::Path;
+
+    #[test]
+    fn damaged_profile_encoding_is_reported_before_repair() {
+        use crate::instance::{create_instance_in, CreateInstanceRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(temp.path().join("data"), temp.path().join("local"));
+        let instance = create_instance_in(
+            &paths,
+            CreateInstanceRequest {
+                name: "Broken".into(),
+                game_version: "1.21.1".into(),
+            },
+        )
+        .unwrap();
+        let profile = instance.version_path(&paths).unwrap().join("Broken.json");
+        std::fs::write(&profile, [0xff, 0xfe, 0]).unwrap();
+
+        let report = super::scan_instance_files_in(&paths, &instance).unwrap();
+        assert_eq!((report.corrupted_files, report.missing_files), (1, 0));
+        assert_eq!(report.issues[0].category, "metadata");
+        assert_eq!(report.issues[0].state, "invalid");
+        assert!(report.issues[0].repairable);
+        assert_eq!(std::fs::read(profile).unwrap(), [0xff, 0xfe, 0]);
+    }
+
+    #[test]
+    fn external_files_are_never_offered_for_managed_repair() {
+        use crate::game_directory::GameDirectoryChoice;
+        use crate::instance::import_game_version_in;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(temp.path().join("data"), temp.path().join("local"));
+        paths.initialize().unwrap();
+        let dir = paths.minecraft_root.join("versions/1.21.1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("1.21.1.json");
+        let metadata = serde_json::json!({
+            "id": "1.21.1", "mainClass": "net.minecraft.client.main.Main", "arguments": {"game": []},
+            "downloads": {"client": {}}, "assetIndex": {"id": "fixture"},
+            "libraries": [{"name":"example:lib:1","downloads":{"artifact":{"path":"example/lib/1/lib-1.jar"}}}]
+        });
+        std::fs::write(&profile, metadata.to_string()).unwrap();
+        std::fs::write(dir.join("1.21.1.jar"), b"client").unwrap();
+        let instance = import_game_version_in(&paths, "1.21.1".into(), GameDirectoryChoice::Version)
+            .unwrap();
+        let scan = || super::scan_instance_files_in(&paths, &instance).unwrap();
+        let report = scan();
+        assert!(report.issues.iter().any(|issue| issue.category == "library"));
+        assert!(report.issues.iter().all(|issue| !issue.repairable));
+        std::fs::write(&profile, [0xff]).unwrap();
+        let damaged = scan();
+        assert_eq!(damaged.issues[0].category, "metadata");
+        assert!(!damaged.issues[0].repairable);
+    }
 
     #[test]
     fn checks_neoforge_runtime_without_installer_cache_and_keeps_other_findings() {
