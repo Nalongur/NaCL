@@ -1,25 +1,29 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { ref, onScopeDispose } from "vue";
+import { useFileChecks } from "../modules/fileChecks";
 import { invoke } from "@tauri-apps/api/core";
 import type { InstanceLocation } from "../modules/contentBrowser";
 import { confirm, save } from "@tauri-apps/plugin-dialog";
 import type {
   CrashAnalysis,
   ExportInstanceReport,
-  InstanceFileReport,
   LauncherInstance,
-  RepairInstanceReport,
 } from "../types";
 
 const props = defineProps<{ instance: LauncherInstance; location: InstanceLocation }>();
 // Keep dialogs opened by this panel bound to its original directories.
 const location = props.location;
 
-const scanState = ref<"idle" | "running" | "repairing">("idle");
+let disposed = false;
+onScopeDispose(() => { disposed = true; });
+
+const { scanState, scanError, fileReport, repairReport, scanFiles, repairFiles } = useFileChecks(
+  { instanceId: props.instance.id, location },
+  invoke,
+  () => confirm("将重新校验并补全客户端、加载器、依赖库和资源文件。继续吗？"),
+);
 const crashState = ref<"idle" | "running">("idle");
 const exportState = ref<"idle" | "running">("idle");
-const fileReport = ref<InstanceFileReport | null>(null);
-const repairReport = ref<RepairInstanceReport | null>(null);
 const crashReport = ref<CrashAnalysis | null>(null);
 const exportReport = ref<ExportInstanceReport | null>(null);
 const error = ref("");
@@ -28,41 +32,9 @@ function message(reason: unknown, fallback: string) {
   return typeof reason === "string" ? reason : fallback;
 }
 
-async function scanFiles() {
-  scanState.value = "running";
-  error.value = "";
-  repairReport.value = null;
-  try {
-    fileReport.value = await invoke<InstanceFileReport>("scan_instance_files", {
-      location,
-      instanceId: props.instance.id,
-    });
-  } catch (reason) {
-    error.value = message(reason, "无法校验实例文件");
-  } finally {
-    scanState.value = "idle";
-  }
-}
-
-async function repairFiles() {
-  if (!await confirm("将重新校验并补全客户端、加载器、依赖库和资源文件。继续吗？")) return;
-  scanState.value = "repairing";
-  error.value = "";
-  try {
-    repairReport.value = await invoke<RepairInstanceReport>("repair_instance", {
-      location,
-      instanceId: props.instance.id,
-    });
-    fileReport.value = repairReport.value.after;
-  } catch (reason) {
-    error.value = message(reason, "无法修复实例文件");
-  } finally {
-    scanState.value = "idle";
-  }
-}
-
 async function analyzeCrash() {
   crashState.value = "running";
+  crashReport.value = null;
   error.value = "";
   try {
     crashReport.value = await invoke<CrashAnalysis>("analyze_instance_crash", {
@@ -87,7 +59,8 @@ async function exportFiles() {
       defaultPath: `${instance.name}.zip`,
       filters: [{ name: "ZIP 归档", extensions: ["zip"] }],
     });
-    if (!destination) return;
+    if (!destination || disposed) return;
+    exportReport.value = null;
     exportReport.value = await invoke<ExportInstanceReport>("export_instance", {
       location,
       instanceId: instance.id,
@@ -114,17 +87,6 @@ function formatBytes(value: number) {
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
   return `${(value / 1024 / 1024).toFixed(1)} MiB`;
 }
-
-watch(
-  () => props.instance.id,
-  () => {
-    fileReport.value = null;
-    repairReport.value = null;
-    crashReport.value = null;
-    exportReport.value = null;
-    error.value = "";
-  },
-);
 </script>
 
 <template>
@@ -147,6 +109,7 @@ watch(
           </button>
         </div>
       </div>
+      <div v-if="scanError" class="inline-error">{{ scanError }}</div>
       <div v-if="fileReport" class="report-body">
         <div class="metric-row">
           <span>扫描 {{ fileReport.scannedFiles }}</span>

@@ -1902,7 +1902,7 @@ watch(
         />
         <InstanceMaintenancePanel
           v-else-if="currentTab === 'files'"
-          :key="'files-' + selectedInstance.id"
+          :key="JSON.stringify(['files', selectedInstance.id, instanceLocation])"
           :location="instanceLocation"
           :instance="selectedInstance"
         />
