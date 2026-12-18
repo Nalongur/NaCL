@@ -7,6 +7,7 @@ import { createLaunchSession } from "./modules/launchSession";
 import { createInstallTask } from "./modules/installTask";
 import { createSettingsStore } from "./modules/settings";
 import { createStorageController } from "./modules/storage";
+import { useVersionCatalog } from "./modules/versionCatalog";
 import { createStorageRecovery } from "./modules/storageRecovery";
 import { createLauncherEvents } from "./modules/launcherEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -147,6 +148,13 @@ const downloadStore = createSettingsStore<DownloadSettings>({
 const { settings: downloadSettings, error: downloadSaveError } = downloadStore;
 const downloadSaveState = computed(() => downloadStore.saving.value ? "saving" : "idle");
 const gameLanguages = ref<Array<[string, string]>>([]);
+const {
+  versionCatalog, versionState, versionError, versionSearch, visibleVersions,
+  loadVersionCatalog, resetVersionCatalog,
+} = useVersionCatalog(
+  () => downloadSettings.value.showSnapshots,
+  forceRefresh => invoke<VersionCatalog>("load_version_catalog", { forceRefresh }),
+);
 const storageController = createStorageController(
   (settings, expected) => invoke<StoragePathConfiguration>("update_storage_paths", { settings, expected }),
   {
@@ -155,9 +163,9 @@ const storageController = createStorageController(
     changed: async () => {
       selectedInstanceId.value = null;
       instanceEditorOpen.value = false;
+      resetVersionCatalog();
+      if (currentPage.value === "downloads") void loadVersionCatalog(false);
       await Promise.all([loadInstances(), loadStorage(), loadDeletedInstances()]);
-      versionCatalog.value = null;
-      versionState.value = "idle";
       await loadGameDirectoryVersions();
     },
   },
@@ -213,10 +221,6 @@ const {
   installState, installError, installProgress, installTaskName, kind: installKind,
   controlsDisabled, pause: pauseInstall, resume: resumeInstall, cancel: cancelInstall,
 } = installTask;
-const versionCatalog = ref<VersionCatalog | null>(null);
-const versionState = ref<"idle" | "loading" | "ready" | "unavailable">("idle");
-const versionError = ref("");
-const versionSearch = ref("");
 const downloadSection = ref<DownloadSection>("versions");
 const instanceEditorOpen = ref(false);
 const instanceEditorTab = ref<InstanceTab>("overview");
@@ -360,17 +364,6 @@ function instanceVersionLabel(instance: LauncherInstance) {
   };
   return `${instance.gameVersion} · ${loaderNames[instance.loader.kind]}${instance.loader.version ? ` ${instance.loader.version}` : ""}`;
 }
-const visibleVersions = computed(() => {
-  const query = versionSearch.value.trim().toLowerCase();
-  return (versionCatalog.value?.versions ?? [])
-    .filter((version) =>
-      downloadSettings.value.showSnapshots
-        ? version.type === "release" || version.type === "snapshot"
-        : version.type === "release",
-    )
-    .filter((version) => !query || version.id.toLowerCase().includes(query))
-    .slice(0, 80);
-});
 const visibleLogs = computed(() => {
   const query = logSearch.value.trim().toLowerCase();
   return logs.value
@@ -1006,23 +999,6 @@ async function copyDiagnostics() {
 function closeInstallPanel() {
   installPanelOpen.value = false;
   if (installState.value === "idle") installError.value = "";
-}
-
-async function loadVersionCatalog(forceRefresh: boolean) {
-  if (versionState.value === "loading") return;
-  if (!forceRefresh && versionCatalog.value) return;
-  versionState.value = "loading";
-  versionError.value = "";
-  try {
-    versionCatalog.value = await invoke<VersionCatalog>("load_version_catalog", {
-      forceRefresh,
-    });
-    versionState.value = "ready";
-  } catch (error) {
-    versionState.value = "unavailable";
-    versionError.value =
-      typeof error === "string" ? error : "无法读取 Mojang 官方版本清单";
-  }
 }
 
 function installModpack(request: { name: string; versionId: string | null; localPath: string | null }) {
@@ -1973,6 +1949,9 @@ watch(
               {{ versionError || "版本服务暂不可用" }}
             </div>
             <div v-else class="version-list">
+              <div v-if="versionError" class="inline-error" role="alert">
+                刷新失败，继续显示上次的清单。{{ versionError }}
+              </div>
               <div class="version-list-head" aria-hidden="true">
                 <span>版本</span>
                 <span>发布频道</span>
