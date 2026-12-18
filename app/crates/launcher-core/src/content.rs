@@ -209,6 +209,8 @@ pub struct ManagedContent {
     pub installed_epoch_ms: u128,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub required_versions: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub mod_metadata: Option<ModMetadata>,
     #[serde(default)]
@@ -477,6 +479,7 @@ pub fn list_instance_content(instance_id: &str) -> Result<Vec<ManagedContent>, C
                     managed: false,
                     installed_epoch_ms: 0,
                     dependencies: Vec::new(),
+                    required_versions: Default::default(),
                     mod_metadata: None,
                     diagnostics: Vec::new(),
                     world_name: None,
@@ -584,6 +587,7 @@ fn scan_world_datapacks(root: &Path, manifest: &mut ContentManifest) -> Result<(
                 managed: false,
                 installed_epoch_ms: 0,
                 dependencies: Vec::new(),
+                required_versions: Default::default(),
                 mod_metadata: None,
                 diagnostics: Vec::new(),
                 world_name: Some(world_name.clone()),
@@ -603,38 +607,42 @@ pub fn install_content(
 fn install_without_rescan(request: &InstallContentRequest) -> Result<(), ContentError> {
     let paths = paths()?;
     let instance = instance_by_id(&paths, &request.instance_id)?;
+    install_in(&paths, &instance, request)
+}
+
+fn install_in(
+    paths: &AppPaths,
+    instance: &InstanceConfig,
+    request: &InstallContentRequest,
+) -> Result<(), ContentError> {
     if request.kind == ContentKind::Modpack {
         return Err(ContentError::Incompatible(
             "整合包必须创建新实例".to_string(),
         ));
     }
-    let root = instance.game_path(&paths)?;
+    let root = instance.game_path(paths)?;
     let mut manifest = load_manifest(&root)?;
     let selected: ContentVersion =
         get_json(&format!("{MODRINTH_API}/version/{}", request.version_id))?;
-    ensure_compatible(&selected, &instance, request.kind)?;
-    let mut visiting = HashSet::new();
-    let mut resolved = Vec::new();
-    resolve_required_versions(
+    ensure_compatible(&selected, instance, request.kind)?;
+    let mut resolved = DependencyPlan::build(
         &selected,
-        &instance,
+        &manifest,
         request.kind,
         request.world_name.as_deref(),
-        &manifest,
-        &mut visiting,
-        &mut resolved,
+        |dependency| fetch_dependency(dependency, instance, request.kind),
     )?;
-    resolved.push((selected, request.kind));
+    resolved.push(selected);
 
-    let settings = load_or_create_download_settings(&paths)?;
-    for (version, kind) in resolved {
+    let settings = load_or_create_download_settings(paths)?;
+    for version in resolved {
         install_resolved_version(
-            &paths,
+            paths,
             &root,
             &settings,
             &mut manifest,
             version,
-            kind,
+            request.kind,
             request.world_name.as_deref(),
         )?;
     }
@@ -714,6 +722,7 @@ pub fn import_local_content(
         managed: true,
         installed_epoch_ms: now_epoch_ms(),
         dependencies: Vec::new(),
+        required_versions: Default::default(),
         mod_metadata: None,
         diagnostics: Vec::new(),
         world_name: request.world_name.clone(),
@@ -1073,82 +1082,157 @@ fn validate_batch(item_ids: &[String]) -> Result<(), ContentError> {
     Ok(())
 }
 
-fn resolve_required_versions(
-    version: &ContentVersion,
+fn fetch_dependency(
+    dependency: &VersionDependency,
     instance: &InstanceConfig,
     kind: ContentKind,
-    world_name: Option<&str>,
-    manifest: &ContentManifest,
-    visiting: &mut HashSet<String>,
-    output: &mut Vec<(ContentVersion, ContentKind)>,
-) -> Result<(), ContentError> {
-    if !visiting.insert(version.id.clone()) {
-        return Err(ContentError::Incompatible(format!(
-            "依赖关系存在循环：{}",
-            version.name
-        )));
-    }
-    for dependency in version
-        .dependencies
-        .iter()
-        .filter(|dependency| dependency.dependency_type == "required")
-    {
-        let dependency_kind = if kind == ContentKind::Mod {
-            ContentKind::Mod
-        } else {
-            kind
-        };
-        if dependency.project_id.as_ref().is_some_and(|project_id| {
-            manifest.items.iter().any(|item| {
-                item.project_id.as_ref() == Some(project_id)
-                    && item.kind == kind
-                    && (kind != ContentKind::Datapack || item.world_name.as_deref() == world_name)
-            })
-        }) {
-            continue;
-        }
-        let dependency_version = if let Some(version_id) = &dependency.version_id {
-            get_json(&format!("{MODRINTH_API}/version/{version_id}"))?
-        } else if let Some(project_id) = &dependency.project_id {
-            let versions = list_project_versions(
-                project_id,
-                &instance.game_version,
-                Some(instance.loader.kind),
-                dependency_kind,
-            )?;
-            versions
-                .iter()
-                .find(|candidate| candidate.version_type == "release")
-                .or_else(|| versions.first())
-                .cloned()
-                .ok_or_else(|| ContentError::Incompatible(format!("缺少必需依赖 {project_id}")))?
-        } else {
-            return Err(ContentError::Incompatible(
-                dependency
-                    .file_name
-                    .clone()
-                    .unwrap_or_else(|| "存在无法解析的必需依赖".to_string()),
-            ));
-        };
-        ensure_compatible(&dependency_version, instance, dependency_kind)?;
-        resolve_required_versions(
-            &dependency_version,
-            instance,
+) -> Result<ContentVersion, ContentError> {
+    let version = if let Some(id) = &dependency.version_id {
+        get_json(&format!("{MODRINTH_API}/version/{id}"))?
+    } else if let Some(project) = &dependency.project_id {
+        let versions = list_project_versions(
+            project,
+            &instance.game_version,
+            Some(instance.loader.kind),
             kind,
-            world_name,
-            manifest,
-            visiting,
-            output,
         )?;
-        if !output
+        versions
             .iter()
-            .any(|(candidate, _)| candidate.id == dependency_version.id)
-        {
-            output.push((dependency_version, dependency_kind));
+            .find(|v| v.version_type == "release")
+            .or_else(|| versions.first())
+            .cloned()
+            .ok_or_else(|| ContentError::Incompatible(format!("缺少必需依赖 {project}")))?
+    } else {
+        return Err(ContentError::Incompatible(
+            dependency
+                .file_name
+                .clone()
+                .unwrap_or_else(|| "存在无法解析的必需依赖".to_string()),
+        ));
+    };
+    ensure_compatible(&version, instance, kind)?;
+    Ok(version)
+}
+
+struct DependencyPlan<'a> {
+    installed: HashMap<&'a str, &'a ManagedContent>,
+    visiting: HashSet<String>,
+    resolved: Vec<ContentVersion>,
+    active: bool,
+}
+
+impl<'a> DependencyPlan<'a> {
+    fn build(
+        selected: &ContentVersion,
+        manifest: &'a ContentManifest,
+        kind: ContentKind,
+        world: Option<&str>,
+        mut fetch: impl FnMut(&VersionDependency) -> Result<ContentVersion, ContentError>,
+    ) -> Result<Vec<ContentVersion>, ContentError> {
+        let installed: HashMap<_, _> = manifest
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind == kind
+                    && (kind != ContentKind::Datapack || item.world_name.as_deref() == world)
+            })
+            .filter_map(|item| Some((item.project_id.as_deref()?, item)))
+            .collect();
+        let active = installed
+            .get(selected.project_id.as_str())
+            .is_none_or(|item| item.enabled);
+        let mut plan = Self {
+            installed,
+            visiting: HashSet::new(),
+            resolved: Vec::new(),
+            active,
+        };
+        plan.visit(selected, &mut fetch)?;
+        for candidate in plan.resolved.iter().chain(std::iter::once(selected)) {
+            for item in plan.installed.values().filter(|item| {
+                item.enabled && item.project_id.as_deref() != Some(selected.project_id.as_str())
+            }) {
+                if let Some(required) = item.required_versions.get(&candidate.project_id) {
+                    if required != &candidate.id {
+                        return Err(ContentError::Incompatible(format!(
+                            "{} 需要 {} 的版本 {required}，无法替换为 {}",
+                            item.name, candidate.name, candidate.id
+                        )));
+                    }
+                }
+            }
         }
+        Ok(plan.resolved)
     }
-    visiting.remove(&version.id);
-    Ok(())
+
+    fn satisfied(&self, project: &str, pin: Option<&str>) -> Result<bool, ContentError> {
+        if self.visiting.contains(project) {
+            return Err(ContentError::Incompatible(format!(
+                "依赖关系存在循环：{project}"
+            )));
+        }
+        let current = if let Some(item) = self.installed.get(project) {
+            if self.active && !item.enabled {
+                return Err(ContentError::Incompatible(format!(
+                    "必需依赖 {} 已禁用，请先启用后重试",
+                    item.name
+                )));
+            }
+            item.version_id.as_deref()
+        } else if let Some(planned) = self.resolved.iter().find(|v| v.project_id == project) {
+            Some(planned.id.as_str())
+        } else {
+            return Ok(false);
+        };
+        if let Some(required) = pin {
+            if current != Some(required) {
+                return Err(ContentError::Incompatible(format!(
+                    "依赖 {project} 需要版本 {required}，当前版本为 {}，请先解决版本冲突",
+                    current.unwrap_or("未知")
+                )));
+            }
+        }
+        Ok(true)
+    }
+
+    fn visit(
+        &mut self,
+        version: &ContentVersion,
+        fetch: &mut impl FnMut(&VersionDependency) -> Result<ContentVersion, ContentError>,
+    ) -> Result<(), ContentError> {
+        if self.visiting.len() >= 64 {
+            return Err(ContentError::Incompatible("依赖嵌套超过 64 层".into()));
+        }
+        self.visiting.insert(version.project_id.clone());
+        for dependency in version
+            .dependencies
+            .iter()
+            .filter(|d| d.dependency_type == "required")
+        {
+            let pin = dependency.version_id.as_deref();
+            let project = dependency.project_id.as_deref();
+            if let Some(id) = project {
+                if self.satisfied(id, pin)? {
+                    continue;
+                }
+            }
+            let next = fetch(dependency)?;
+            if project.is_some_and(|id| id != next.project_id)
+                || pin.is_some_and(|id| id != next.id)
+            {
+                return Err(ContentError::InvalidResponse(
+                    "依赖项目或版本与请求不符".into(),
+                ));
+            }
+            if project.is_none() && self.satisfied(&next.project_id, pin)? {
+                continue;
+            }
+            self.visit(&next, fetch)?;
+            self.resolved.push(next);
+        }
+        self.visiting.remove(&version.project_id);
+        Ok(())
+    }
 }
 
 fn install_resolved_version(
@@ -1237,6 +1321,12 @@ fn install_resolved_version(
         managed: true,
         installed_epoch_ms: now_epoch_ms(),
         dependencies: dependency_projects,
+        required_versions: version
+            .dependencies
+            .iter()
+            .filter(|d| d.dependency_type == "required")
+            .filter_map(|d| Some((d.project_id.clone()?, d.version_id.clone()?)))
+            .collect(),
         mod_metadata: None,
         diagnostics: Vec::new(),
         world_name: world_name.map(str::to_string),
@@ -1670,6 +1760,7 @@ where
                 managed: true,
                 installed_epoch_ms: now_epoch_ms(),
                 dependencies: Vec::new(),
+                required_versions: Default::default(),
                 mod_metadata: None,
                 diagnostics: Vec::new(),
                 world_name: None,
@@ -2613,6 +2704,195 @@ mod tests {
             safe_file_name("sodium+1.21.jar").unwrap(),
             "sodium+1.21.jar"
         );
+    }
+
+    #[test]
+    #[ignore = "downloads pinned Iris and Sodium releases from Modrinth into a temporary instance"]
+    fn live_fabric_dependencies_install_and_preserve_disabled_files() {
+        use crate::instance::{create_instance_with_language_in, CreateInstanceRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            super::AppPaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
+        let mut instance = create_instance_with_language_in(
+            &paths,
+            CreateInstanceRequest {
+                name: "isolated".into(),
+                game_version: "1.21.1".into(),
+            },
+            false,
+        )
+        .unwrap();
+        instance.loader.kind = GameLoader::Fabric;
+        let root = instance.game_path(&paths).unwrap();
+        let install = |id: &str| {
+            super::install_in(
+                &paths,
+                &instance,
+                &super::InstallContentRequest {
+                    instance_id: instance.id.clone(),
+                    kind: ContentKind::Mod,
+                    version_id: id.into(),
+                    world_name: None,
+                },
+            )
+        };
+        // Iris 1.8.7 pins a specific Sodium version. No downloaded code is executed.
+        install("A99vfwJc").unwrap();
+        let mut manifest = super::load_manifest(&root).unwrap();
+        assert_eq!(manifest.items.len(), 2);
+        for (item, expected) in manifest.items.iter().zip(["26nVNc41", "A99vfwJc"]) {
+            assert_eq!(item.version_id.as_deref(), Some(expected));
+            let file = root.join("mods").join(&item.file_name);
+            assert_eq!(
+                super::file_hash::<super::Sha512>(&file).unwrap(),
+                *item.sha512.as_ref().unwrap()
+            );
+        }
+        let original = std::fs::read(super::manifest_path(&root)).unwrap();
+        assert!(
+            matches!(install("SMxNOGZ6"), Err(super::ContentError::Incompatible(e))
+            if e.contains("26nVNc41") && e.contains("SMxNOGZ6"))
+        );
+        assert_eq!(
+            std::fs::read(super::manifest_path(&root)).unwrap(),
+            original
+        );
+        let sodium = manifest.items[0].id.clone();
+        let iris = manifest.items[1].id.clone();
+        super::set_enabled_in(&root, &mut manifest, &sodium, false).unwrap();
+        let disabled = super::disabled_content_directory(&root, &manifest.items[0])
+            .unwrap()
+            .join(&manifest.items[0].file_name);
+        let before = std::fs::read(super::manifest_path(&root)).unwrap();
+        // Iris 1.8.8 declares the project without a version pin.
+        assert!(
+            matches!(install("zsoi0dso"), Err(super::ContentError::Incompatible(e)) if e.contains("已禁用"))
+        );
+        assert_eq!(std::fs::read(super::manifest_path(&root)).unwrap(), before);
+        assert!(disabled.is_file());
+        super::set_enabled_in(&root, &mut manifest, &iris, false).unwrap();
+        install("zsoi0dso").unwrap();
+        let saved = super::load_manifest(&root).unwrap();
+        assert_eq!(saved.items.len(), 2);
+        assert!(saved.items.iter().all(|item| !item.enabled));
+        assert!(saved
+            .items
+            .iter()
+            .any(|item| item.version_id.as_deref() == Some("zsoi0dso")));
+        assert_eq!(std::fs::read_dir(root.join("mods")).unwrap().count(), 0);
+    }
+
+    fn fixture_version(
+        project: &str,
+        id: &str,
+        required: &[(&str, Option<&str>)],
+    ) -> super::ContentVersion {
+        let dependencies: Vec<_> = required
+            .iter()
+            .map(|(project, version)| {
+                serde_json::json!({
+                    "project_id":project, "version_id":version, "dependency_type":"required"
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id":id, "project_id":project, "name":project, "version_number":id,
+            "version_type":"release", "date_published":"", "downloads":0,
+            "game_versions":["1.21.1"], "loaders":["fabric"], "dependencies":dependencies, "files":[]
+        })).unwrap()
+    }
+
+    #[test]
+    fn required_project_must_be_enabled_and_match_the_pin() {
+        let mut manifest = ContentManifest::default();
+        manifest.items.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"lib", "projectId":"lib", "versionId":"v1", "kind":"mod",
+                "source":"modrinth", "name":"Library", "fileName":"lib.jar",
+                "size":1, "enabled":false, "managed":true, "installedEpochMs":0
+            }))
+            .unwrap(),
+        );
+        let selected = fixture_version("game", "g", &[("lib", Some("v1"))]);
+        let check = |manifest: &ContentManifest| {
+            super::DependencyPlan::build(&selected, manifest, ContentKind::Mod, None, |_| {
+                panic!("already installed")
+            })
+        };
+        assert!(check(&manifest).is_err(), "disabled dependency");
+        manifest.items[0].enabled = true;
+        manifest.items[0].version_id = Some("v2".into());
+        assert!(check(&manifest).is_err(), "wrong pinned version");
+        manifest.items[0].version_id = Some("v1".into());
+        assert!(check(&manifest).is_ok());
+    }
+
+    #[test]
+    fn active_dependents_protect_pinned_versions_in_their_own_world() {
+        let mut manifest = ContentManifest::default();
+        manifest.items.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"map", "projectId":"map", "versionId":"m1", "kind":"datapack",
+                "source":"modrinth", "name":"Map", "fileName":"map.zip", "worldName":"A",
+                "size":1, "enabled":true, "managed":true, "installedEpochMs":0,
+                "requiredVersions":{"lib":"v1"}
+            }))
+            .unwrap(),
+        );
+        let check = |manifest: &ContentManifest, world: &str, id: &str| {
+            super::DependencyPlan::build(
+                &fixture_version("lib", id, &[]),
+                manifest,
+                ContentKind::Datapack,
+                Some(world),
+                |_| unreachable!(),
+            )
+        };
+        assert!(check(&manifest, "A", "v2").is_err());
+        assert!(check(&manifest, "A", "v1").is_ok());
+        assert!(check(&manifest, "B", "v2").is_ok());
+        manifest.items[0].enabled = false;
+        assert!(check(&manifest, "A", "v2").is_ok());
+    }
+
+    #[test]
+    fn dependency_graph_orders_shared_libraries_once_and_rejects_conflicts() {
+        let game = fixture_version("game", "g", &[("a", None), ("b", None)]);
+        let manifest = ContentManifest::default();
+        let resolve = |b_pin: &str| {
+            let mut calls = 0;
+            let result =
+                super::DependencyPlan::build(&game, &manifest, ContentKind::Mod, None, |d| {
+                    calls += 1;
+                    Ok(match d.project_id.as_deref().unwrap() {
+                        "a" => fixture_version("a", "a1", &[("shared", Some("s1"))]),
+                        "b" => fixture_version("b", "b1", &[("shared", Some(b_pin))]),
+                        "shared" => fixture_version("shared", "s1", &[]),
+                        _ => unreachable!(),
+                    })
+                });
+            assert_eq!(calls, 3);
+            result
+        };
+        let plan = resolve("s1").unwrap();
+        assert_eq!(
+            plan.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            ["s1", "a1", "b1"]
+        );
+        assert!(resolve("s2").is_err());
+        for invalid in [
+            fixture_version("a", "a1", &[("game", None)]),
+            fixture_version("other", "a1", &[]),
+        ] {
+            assert!(super::DependencyPlan::build(
+                &game,
+                &manifest,
+                ContentKind::Mod,
+                None,
+                |_| Ok(invalid.clone())
+            )
+            .is_err());
+        }
     }
 
     #[test]
