@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
+- 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Installation controls and progress are scoped to each task. Modpack installs can be paused and resumed from the queue.
+- Retry corrupt version catalogs and keep the last valid cache when a refresh returns invalid data.
 - 预检或确认期间切换实例会取消原启动请求。最近启动记录保留实际启动的实例名，退出事件监听不可用时继续查询进程结果。
 - Switching instances during preflight or confirmation cancels the pending launch. Recent activity keeps the launched instance name, and exit polling stays active if event registration fails.
 - 清单路径异常或实例私有内容目录被联接到其他位置时，停止相关读写并报告错误。
