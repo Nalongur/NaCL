@@ -772,6 +772,11 @@ async fn list_loader_versions(
     .map_err(|error| format!("加载器目录任务失败：{error}"))?
 }
 
+enum InstallRequest {
+    Version(launcher_core::installer::InstallInstanceRequest),
+    Modpack(launcher_core::content::InstallModpackRequest),
+}
+
 #[tauri::command]
 async fn install_modpack(
     app: tauri::AppHandle,
@@ -780,28 +785,7 @@ async fn install_modpack(
     expected_game_root: Option<std::path::PathBuf>,
     request: launcher_core::content::InstallModpackRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let storage = hold_install_paths(expected_game_root.as_deref())?;
-    let reset = state.begin(task_id.clone(), &request.name, "已有安装任务正在运行")?;
-    let joined = tauri::async_runtime::spawn_blocking(move || {
-        let _storage = storage;
-        let result = launcher_core::content::install_modpack_controlled(
-            request,
-            |progress| {
-                reset.record(&progress);
-                let _ = app.emit("install-progress", TaskProgress { task_id: task_id.as_deref(), progress });
-            },
-            || reset.control(),
-        )
-        .map_err(|error| error.to_string());
-        match &result {
-            Ok(_) => { notify_task(&app, "安装完成", "Minecraft 实例已安装完成"); }
-            Err(_) if !matches!(reset.control(), launcher_core::installer::InstallControl::Cancelled) => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
-            _ => {}
-        }
-        result
-    })
-    .await;
-    joined.map_err(|error| error.to_string())?
+    run_install(app, &state, task_id, expected_game_root, InstallRequest::Modpack(request)).await
 }
 
 #[tauri::command]
@@ -812,28 +796,48 @@ async fn install_instance(
     expected_game_root: Option<std::path::PathBuf>,
     request: launcher_core::installer::InstallInstanceRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
+    run_install(app, &state, task_id, expected_game_root, InstallRequest::Version(request)).await
+}
+
+async fn run_install(
+    app: tauri::AppHandle,
+    state: &InstallTaskState,
+    task_id: Option<String>,
+    expected_game_root: Option<std::path::PathBuf>,
+    request: InstallRequest,
+) -> Result<launcher_core::instance::InstanceConfig, String> {
+    use launcher_core::{content, installer};
     let storage = hold_install_paths(expected_game_root.as_deref())?;
-    let reset = state.begin(task_id.clone(), &request.name, "已有安装任务正在运行")?;
-    let joined = tauri::async_runtime::spawn_blocking(move || {
+    let name = match &request {
+        InstallRequest::Version(r) => &r.name,
+        InstallRequest::Modpack(r) => &r.name,
+    };
+    let reset = state.begin(task_id.clone(), name, "已有安装任务正在运行")?;
+    tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let result = launcher_core::installer::install_instance_controlled(
-            request,
-            |progress| {
-                reset.record(&progress);
-                let _ = app.emit("install-progress", TaskProgress { task_id: task_id.as_deref(), progress });
-            },
-            || reset.control(),
-        )
-        .map_err(|error| error.to_string());
+        let report = |progress| {
+            reset.record(&progress);
+            let event = TaskProgress { task_id: task_id.as_deref(), progress };
+            let _ = app.emit("install-progress", event);
+        };
+        let control = || reset.control();
+        let result = match request {
+            InstallRequest::Version(r) => installer::install_instance_controlled(r, report, control)
+                .map_err(|error| error.to_string()),
+            InstallRequest::Modpack(r) => content::install_modpack_controlled(r, report, control)
+                .map_err(|error| error.to_string()),
+        };
         match &result {
             Ok(_) => { notify_task(&app, "安装完成", "Minecraft 实例已安装完成"); }
-            Err(_) if !matches!(reset.control(), launcher_core::installer::InstallControl::Cancelled) => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
+            Err(_) if !matches!(control(), installer::InstallControl::Cancelled) => {
+                report_task_failure(&app, launcher_core::logs::FailureKind::Install);
+            }
             _ => {}
         }
         result
     })
-    .await;
-    joined.map_err(|error| error.to_string())?
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

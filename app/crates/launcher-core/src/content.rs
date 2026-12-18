@@ -1,4 +1,4 @@
-use crate::data::{load_or_create_download_settings, AppPaths, DataError, DownloadSettings};
+use crate::data::{load_or_create_download_settings, AppPaths, DataError};
 use crate::downloader::{self, DownloadControl, DownloadOptions, DownloadRequest};
 use crate::installer::{
     self, InstallControl, InstallError, InstallInstanceRequest, InstallProgress,
@@ -634,12 +634,12 @@ fn install_in(
     )?;
     resolved.push(selected);
 
-    let settings = load_or_create_download_settings(paths)?;
+    let downloads = ContentDownloads::new(paths)?;
     for version in resolved {
         install_resolved_version(
             paths,
             &root,
-            &settings,
+            &downloads,
             &mut manifest,
             version,
             request.kind,
@@ -780,7 +780,7 @@ where
     C: Fn() -> InstallControl + Sync + Send,
 {
     let paths = paths()?;
-    let settings = load_or_create_download_settings(&paths)?;
+    let downloads = ContentDownloads::new(&paths)?;
     let archive_path = match (&request.version_id, &request.local_path) {
         (Some(version_id), None) => {
             let version: ContentVersion =
@@ -798,7 +798,7 @@ where
                 version.id,
                 safe_file_name(&file.filename)?
             ));
-            download_verified_controlled(&settings, file, &destination, &control)?;
+            download_verified(&downloads, file, &destination, &control)?;
             destination
         }
         (None, Some(path)) => {
@@ -841,10 +841,9 @@ where
         &control,
         false,
     )?;
-    let instance_id = instance.id.clone();
     let result = apply_modpack_archive(
         &paths,
-        &settings,
+        &downloads,
         &instance,
         &archive_path,
         &index,
@@ -854,7 +853,7 @@ where
     match result {
         Ok(()) => Ok(instance),
         Err(error) => {
-            let _ = instance::delete_instance_in(&paths, &instance_id);
+            let _ = instance::delete_instance_in(&paths, &instance.id);
             Err(error)
         }
     }
@@ -1239,7 +1238,7 @@ impl<'a> DependencyPlan<'a> {
 fn install_resolved_version(
     paths: &AppPaths,
     root: &Path,
-    settings: &DownloadSettings,
+    downloads: &ContentDownloads,
     manifest: &mut ContentManifest,
     version: ContentVersion,
     kind: ContentKind,
@@ -1270,7 +1269,7 @@ fn install_resolved_version(
         .downloads_dir
         .join("content")
         .join(format!("{}-{file_name}", version.id));
-    download_verified(settings, &file, &cache_file)?;
+    download_verified(downloads, &file, &cache_file, &|| DownloadControl::Running)?;
 
     let existing_index = manifest.items.iter().position(|item| {
         item.project_id.as_ref() == Some(&version.project_id)
@@ -1395,16 +1394,33 @@ fn replace_content(
     Ok(())
 }
 
-fn download_verified(
-    settings: &DownloadSettings,
-    file: &VersionFile,
-    destination: &Path,
-) -> Result<(), ContentError> {
-    download_verified_controlled(settings, file, destination, &|| DownloadControl::Running)
+struct ContentDownloads {
+    client: reqwest::blocking::Client,
+    options: DownloadOptions,
 }
 
-fn download_verified_controlled<C>(
-    settings: &DownloadSettings,
+impl ContentDownloads {
+    fn new(paths: &AppPaths) -> Result<Self, ContentError> {
+        let settings = load_or_create_download_settings(paths)?;
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(u64::from(settings.connection_timeout_seconds)))
+            .user_agent(crate::USER_AGENT)
+            .build()
+            .map_err(|error| ContentError::Network(error.to_string()))?;
+        let options = DownloadOptions {
+            segment_connections: settings.connections_per_download,
+            segment_threshold_bytes: u64::from(settings.segmented_download_threshold_mib)
+                * 1024
+                * 1024,
+            retry_count: settings.retry_count,
+            speed_limit_kib_per_second: settings.speed_limit_kib_per_second,
+        };
+        Ok(Self { client, options })
+    }
+}
+
+fn download_verified<C>(
+    downloads: &ContentDownloads,
     file: &VersionFile,
     destination: &Path,
     control: &C,
@@ -1426,7 +1442,7 @@ where
     }
     let temporary = destination.with_extension("part");
     downloader::download(
-        &download_client(settings)?,
+        &downloads.client,
         DownloadRequest {
             label: &file.filename,
             url: &file.url,
@@ -1438,14 +1454,7 @@ where
                 .map_or("", String::as_str),
             temporary_path: &temporary,
         },
-        DownloadOptions {
-            segment_connections: settings.connections_per_download,
-            segment_threshold_bytes: u64::from(settings.segmented_download_threshold_mib)
-                * 1024
-                * 1024,
-            retry_count: settings.retry_count,
-            speed_limit_kib_per_second: settings.speed_limit_kib_per_second,
-        },
+        downloads.options,
         control,
         &|_| {},
     )
@@ -1588,9 +1597,7 @@ fn validate_modpack_index(index: &ModpackIndex) -> Result<(), ContentError> {
     }
     for file in &index.files {
         safe_relative_path(&file.path)?;
-        if file.downloads.is_empty()
-            || !file.downloads.iter().any(|url| url.starts_with("https://"))
-        {
+        if !file.downloads.iter().any(|url| url.starts_with("https://")) {
             return Err(ContentError::Archive(format!(
                 "文件 {} 没有 HTTPS 下载地址",
                 file.path
@@ -1639,7 +1646,7 @@ fn modpack_loader(index: &ModpackIndex) -> Result<(GameLoader, Option<String>), 
 
 fn apply_modpack_archive<F, C>(
     paths: &AppPaths,
-    settings: &DownloadSettings,
+    downloads: &ContentDownloads,
     instance: &InstanceConfig,
     archive_path: &Path,
     index: &ModpackIndex,
@@ -1651,7 +1658,6 @@ where
     C: Fn() -> InstallControl + Sync + Send,
 {
     let root = instance.game_path(paths)?;
-    let game_root = root.clone();
     let staging = root
         .join(".nacl")
         .join(format!("modpack-stage-{}", Uuid::new_v4().simple()));
@@ -1696,8 +1702,8 @@ where
                 download_engine: downloader::DownloadEngine::Streaming,
                 active_connections: 0,
             });
-            download_verified_controlled(
-                settings,
+            download_verified(
+                downloads,
                 &VersionFile {
                     hashes: file.hashes.clone(),
                     url,
@@ -1710,13 +1716,13 @@ where
             )?;
         }
         extract_modpack_overrides(archive_path, &staging)?;
-        move_staged_tree(&staging, &game_root)?;
+        move_staged_tree(&staging, &root)?;
         let language = crate::data::load_or_create_settings(paths)?.default_game_language;
         let asset_index = instance.version_name().ok().and_then(|name|
-            crate::language::read_language_asset_index(&paths.assets_dir, &game_root.join(format!("{name}.json")))
+            crate::language::read_language_asset_index(&paths.assets_dir, &root.join(format!("{name}.json")))
         );
-        crate::language::initialize_default_language_for_version(&game_root, &language, &instance.game_version, asset_index.as_deref())
-            .map_err(|source| io_error("初始化整合包游戏语言", &game_root, source))?;
+        crate::language::initialize_default_language_for_version(&root, &language, &instance.game_version, asset_index.as_deref())
+            .map_err(|source| io_error("初始化整合包游戏语言", &root, source))?;
 
         let metadata_path = root.join(".nacl").join("modpack.json");
         let metadata_parent = metadata_path.parent().expect("metadata has parent");
@@ -1730,7 +1736,7 @@ where
             .map_err(|error| io_error("保存整合包元数据", &metadata_path, error.error))?;
 
         let mut manifest = ContentManifest::default();
-        for file in &index.files {
+        for file in eligible_files {
             let relative = safe_relative_path(&file.path)?;
             let mut components = relative.components();
             let Some(Component::Normal(directory)) = components.next() else {
@@ -1972,14 +1978,6 @@ fn save_manifest(root: &Path, manifest: &ContentManifest) -> Result<(), ContentE
 fn client() -> Result<reqwest::blocking::Client, ContentError> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent(crate::USER_AGENT)
-        .build()
-        .map_err(|error| ContentError::Network(error.to_string()))
-}
-
-fn download_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client, ContentError> {
-    reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(u64::from(settings.connection_timeout_seconds)))
         .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|error| ContentError::Network(error.to_string()))
@@ -2724,7 +2722,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn modpack_ignores_asset_index_junction_outside_assets_root() {
-        use crate::data::{load_or_create_download_settings, AppPaths};
+        use crate::data::AppPaths;
         use crate::instance::{create_instance_with_language_in, CreateInstanceRequest};
         let temp = tempfile::tempdir().unwrap();
         let paths = AppPaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
@@ -2744,14 +2742,14 @@ mod tests {
         archive.write_all(b"gamma:0.5\n").unwrap();
         archive.finish().unwrap();
         let index = ModpackIndex { format_version: 1, game: "minecraft".into(), version_id: "1".into(), name: "Pack".into(), summary: None, files: vec![], dependencies: HashMap::new() };
-        apply_modpack_archive(&paths, &load_or_create_download_settings(&paths).unwrap(), &instance, &archive_path, &index, &|_| {}, &|| crate::downloader::DownloadControl::Running).unwrap();
+        apply_modpack_archive(&paths, &super::ContentDownloads::new(&paths).unwrap(), &instance, &archive_path, &index, &|_| {}, &|| crate::downloader::DownloadControl::Running).unwrap();
         assert_eq!(std::fs::read_to_string(game.join("options.txt")).unwrap(), "gamma:0.5\nlang:zh_cn\n");
         assert_eq!(std::fs::read_to_string(external_index).unwrap(), contents);
     }
 
     #[test]
     fn modpack_options_preserve_language_or_receive_default() {
-        use crate::data::{load_or_create_download_settings, AppPaths};
+        use crate::data::AppPaths;
         use crate::instance::{create_instance_with_language_in, CreateInstanceRequest};
         for (input, expected, version, old_index) in [
             ("lang:ja_jp\ngamma:0.5\n", "lang:ja_jp\ngamma:0.5\n", "1.21.1", false),
@@ -2780,7 +2778,7 @@ mod tests {
                 format_version: 1, game: "minecraft".into(), version_id: "1".into(),
                 name: "Pack".into(), summary: None, files: vec![], dependencies: HashMap::new(),
             };
-            apply_modpack_archive(&paths, &load_or_create_download_settings(&paths).unwrap(),
+            apply_modpack_archive(&paths, &super::ContentDownloads::new(&paths).unwrap(),
                 &instance, &archive_path, &index, &|_| {},
                 &|| crate::downloader::DownloadControl::Running).unwrap();
             assert_eq!(std::fs::read_to_string(instance.game_path(&paths).unwrap().join("options.txt")).unwrap(), expected);
@@ -3033,7 +3031,7 @@ mod tests {
                     "hashes":{"sha1":super::file_hash::<super::Sha1>(&cached).unwrap()}}]
             })).unwrap();
             super::install_resolved_version(
-                &paths, root, &super::DownloadSettings::default(), &mut manifest,
+                &paths, root, &super::ContentDownloads::new(&paths).unwrap(), &mut manifest,
                 version, ContentKind::Mod, None,
             ).unwrap();
             let saved = super::load_manifest(root).unwrap();
