@@ -2,7 +2,7 @@ use crate::data::{AppPaths, DataError};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -110,22 +110,38 @@ pub(crate) fn load_version_catalog_in(
 ) -> Result<VersionCatalog, VersionError> {
     let cache_path = paths.manifests_dir.join("version_manifest_v2.json");
 
-    if !force_refresh && cache_is_fresh(&cache_path, Duration::from_secs(30 * 60)) {
-        return read_catalog(&cache_path, CatalogSource::Cache);
+    load_cached_catalog(&cache_path, force_refresh, fetch_manifest)
+}
+
+fn load_cached_catalog(
+    cache_path: &Path,
+    force_refresh: bool,
+    fetch: impl FnOnce() -> Result<String, VersionError>,
+) -> Result<VersionCatalog, VersionError> {
+    if !force_refresh && cache_is_fresh(cache_path, Duration::from_secs(30 * 60)) {
+        if let Ok(catalog) = read_catalog(cache_path, CatalogSource::Cache) {
+            return Ok(catalog);
+        }
     }
 
-    match fetch_manifest() {
-        Ok(contents) => {
-            let parsed = parse_manifest(&contents, None, CatalogSource::Network)?;
-            fs::write(&cache_path, contents)
-                .map_err(|source| io_error("写入版本清单缓存", &cache_path, source))?;
-            Ok(parsed)
-        }
-        Err(network_error) if cache_path.is_file() => {
-            read_catalog(&cache_path, CatalogSource::Cache).map_err(|_| network_error)
-        }
-        Err(error) => Err(error),
-    }
+    let response = fetch().and_then(|contents| {
+        parse_manifest(&contents, None, CatalogSource::Network).map(|parsed| (contents, parsed))
+    });
+    let (contents, parsed) = match response {
+        Ok(valid) => valid,
+        Err(error) => return read_catalog(cache_path, CatalogSource::Cache).map_err(|_| error),
+    };
+    // Preserve the previous catalog until the complete validated response is on disk.
+    let save = || -> io::Result<()> {
+        let parent = cache_path.parent().expect("catalog path has a parent");
+        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        pending.write_all(contents.as_bytes())?;
+        pending.as_file().sync_all()?;
+        pending.persist(cache_path).map_err(|e| e.error)?;
+        Ok(())
+    };
+    save().map_err(|e| io_error("写入版本清单缓存", cache_path, e))?;
+    Ok(parsed)
 }
 
 fn fetch_manifest() -> Result<String, VersionError> {
@@ -156,6 +172,19 @@ fn parse_manifest(
     source: CatalogSource,
 ) -> Result<VersionCatalog, VersionError> {
     let manifest: MojangManifest = serde_json::from_str(contents)
+        .and_then(|manifest: MojangManifest| {
+            if manifest.latest.release.trim().is_empty()
+                || !manifest
+                    .versions
+                    .iter()
+                    .any(|entry| entry.id == manifest.latest.release)
+            {
+                return Err(<serde_json::Error as serde::de::Error>::custom(
+                    "版本列表缺少最新正式版",
+                ));
+            }
+            Ok(manifest)
+        })
         .map_err(|source| VersionError::InvalidManifest { path, source })?;
     Ok(VersionCatalog {
         latest_release: manifest.latest.release,
@@ -186,7 +215,61 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> VersionErro
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_manifest, CatalogSource};
+    use super::{load_cached_catalog, parse_manifest, CatalogSource, VersionError};
+    use std::fs;
+
+    const VALID: &str = r#"{"latest":{"release":"1.21.1","snapshot":"1.21.1"},
+        "versions":[{"id":"1.21.1","type":"release","url":"https://example.invalid/v",
+        "releaseTime":"2024-08-08"}]}"#;
+
+    #[test]
+    fn repairs_truncated_fresh_cache_and_reuses_valid_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("versions.json");
+        fs::write(&path, "{").unwrap();
+        let loaded = load_cached_catalog(&path, false, || Ok(VALID.to_owned())).unwrap();
+        assert!(matches!(loaded.source, CatalogSource::Network));
+        assert_eq!(fs::read_to_string(&path).unwrap(), VALID);
+        let cached = load_cached_catalog(&path, false, || panic!("unexpected fetch")).unwrap();
+        assert!(matches!(cached.source, CatalogSource::Cache));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn invalid_refresh_preserves_last_valid_catalog_and_reports_missing_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("versions.json");
+        fs::write(&path, VALID).unwrap();
+        for bad in [
+            "<html>",
+            r#"{"latest":{"release":"x","snapshot":"x"},"versions":[]}"#,
+        ] {
+            let cached = load_cached_catalog(&path, true, || Ok(bad.to_owned())).unwrap();
+            assert!(matches!(cached.source, CatalogSource::Cache));
+            assert_eq!(fs::read_to_string(&path).unwrap(), VALID);
+        }
+        let offline = || Err(VersionError::HttpStatus(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(load_cached_catalog(&path, true, offline).is_ok());
+        fs::write(&path, "{").unwrap();
+        assert!(matches!(
+            load_cached_catalog(&path, false, offline),
+            Err(VersionError::HttpStatus(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn failed_catalog_persist_cleans_only_its_own_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("versions.json");
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            load_cached_catalog(&path, true, || Ok(VALID.to_owned())),
+            Err(VersionError::Io { .. })
+        ));
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn parses_official_manifest_shape() {
