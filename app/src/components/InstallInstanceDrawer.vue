@@ -8,6 +8,7 @@ import type {
   MinecraftVersion,
 } from "../types";
 import FlatIcon from "./FlatIcon.vue";
+import { progressPercent, transferSummary } from "../modules/transferDisplay";
 import { useLoaderCatalog } from "../modules/loaderCatalog";
 
 const props = defineProps<{
@@ -51,16 +52,7 @@ const canSubmit = computed(
   ),
 );
 const busy = computed(() => props.installing || props.paused);
-const progressPercent = computed(() => {
-  if (!props.progress?.totalFiles) return 0;
-  return Math.min(100, Math.round((props.progress.completedFiles / props.progress.totalFiles) * 100));
-});
-
-function formatTransferRate(bytesPerSecond: number) {
-  if (bytesPerSecond < 1024) return `${bytesPerSecond} B/s`;
-  if (bytesPerSecond < 1024 * 1024) return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
-  return `${(bytesPerSecond / (1024 * 1024)).toFixed(1)} MB/s`;
-}
+const percent = computed(() => progressPercent(props.progress));
 
 const loaderLabels: Record<LoaderKind, string> = {
   vanilla: "原版 Vanilla",
@@ -143,13 +135,12 @@ watch(
           <div v-if="busy" class="install-progress">
             <div class="install-progress-head">
               <span>{{ paused ? "已暂停" : progress?.stage === "assets" ? "下载资源" : progress?.stage === "loader" ? "安装加载器" : progress?.stage === "libraries" ? "下载依赖" : "准备安装" }}</span>
-              <strong>{{ progressPercent }}%</strong>
+              <strong>{{ percent }}%</strong>
             </div>
-            <div class="progress-track"><span :style="{ width: `${progressPercent}%` }"></span></div>
+            <div class="progress-track"><span :style="{ width: `${percent}%` }"></span></div>
             <div class="field-hint">
               {{ progress?.currentFile || "连接 Mojang 服务…" }} ·
-              {{ paused ? "已暂停" : formatTransferRate(progress?.downloadSpeedBytesPerSecond ?? 0) }} ·
-              {{ progress?.downloadEngine === "segmented" ? `原生分片 ${progress.activeConnections} 连接` : progress?.downloadEngine === "streaming" ? "流式下载" : "缓存命中" }}
+              {{ transferSummary(progress, paused) }}
             </div>
             <div class="install-controls">
               <button v-if="!paused" :disabled="controlsDisabled" type="button" class="text-action" @click="emit('pause')">暂停</button>

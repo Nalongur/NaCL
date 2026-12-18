@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createAccounts } from "./modules/accounts";
 import { createLaunchSession } from "./modules/launchSession";
 import { createInstallTask } from "./modules/installTask";
+import { formatFileSize, progressPercent, transferSummary } from "./modules/transferDisplay";
 import { createSettingsStore } from "./modules/settings";
 import { createStorageController } from "./modules/storage";
 import { useVersionCatalog } from "./modules/versionCatalog";
@@ -405,17 +406,7 @@ const installedInstances = computed(() =>
         (left.installation.installedEpochMs ?? 0),
     ),
 );
-const installProgressPercent = computed(() => {
-  if (!installProgress.value?.totalFiles) return 0;
-  return Math.min(
-    100,
-    Math.round(
-      (installProgress.value.completedFiles /
-        installProgress.value.totalFiles) *
-        100,
-    ),
-  );
-});
+const installProgressPercent = computed(() => progressPercent(installProgress.value));
 const downloadSectionTitle = computed(() => ({
   versions: "版本浏览",
   content: "社区内容",
@@ -825,16 +816,6 @@ async function openLog(log: LogFile) {
   } finally {
     logReadState.value = "idle";
   }
-}
-
-function formatFileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatTransferRate(bytesPerSecond: number) {
-  return `${formatFileSize(bytesPerSecond)}/s`;
 }
 
 function formatTimestamp(epochMs: number) {
@@ -2078,8 +2059,7 @@ watch(
               <div class="progress-track"><span :style="{ width: `${installProgressPercent}%` }"></span></div>
               <span>
                 {{ formatFileSize(installProgress?.downloadedBytes ?? 0) }} 已下载 ·
-                {{ installState === "paused" ? "已暂停" : formatTransferRate(installProgress?.downloadSpeedBytesPerSecond ?? 0) }} ·
-                {{ installProgress?.downloadEngine === "segmented" ? `原生分片 ${installProgress.activeConnections} 连接` : installProgress?.downloadEngine === "streaming" ? "流式下载" : "缓存命中" }}
+                {{ transferSummary(installProgress, installState === "paused") }}
               </span>
             </div>
             <div class="queue-actions">

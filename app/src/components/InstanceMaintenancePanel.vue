@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onScopeDispose } from "vue";
 import { useFileChecks } from "../modules/fileChecks";
+import { formatFileSize } from "../modules/transferDisplay";
 import { invoke } from "@tauri-apps/api/core";
 import type { InstanceLocation } from "../modules/contentBrowser";
 import { confirm, save } from "@tauri-apps/plugin-dialog";
@@ -81,12 +82,6 @@ async function openInstanceDirectory() {
     error.value = message(reason, "无法打开实例目录");
   }
 }
-
-function formatBytes(value: number) {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
-  return `${(value / 1024 / 1024).toFixed(1)} MiB`;
-}
 </script>
 
 <template>
@@ -164,7 +159,7 @@ function formatBytes(value: number) {
         </div>
       </div>
       <div v-if="exportReport" class="result-note good">
-        已导出 {{ exportReport.files }} 个文件（{{ formatBytes(exportReport.bytes) }}）到 {{ exportReport.destination }}
+        已导出 {{ exportReport.files }} 个文件（{{ formatFileSize(exportReport.bytes) }}）到 {{ exportReport.destination }}
       </div>
     </section>
   </div>
