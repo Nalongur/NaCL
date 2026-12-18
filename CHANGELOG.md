@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 版本配置出现无效 UTF-8 编码时，文件校验会列出损坏项，托管实例可继续补全。外部版本的报告不再将文件标为可自动修复。
 - 已安装的托管版本可直接使用版本目录中的配置和客户端创建副本，清空下载缓存后仍可复制。
 - 游戏运行时，其他新版 NaCL 窗口会拒绝重复启动或修改同一实例。复制、迁移时会检查存档占用并跳过世界的 `session.lock` 文件。
 - 在另一窗口切换游戏目录后，旧窗口会拒绝对同编号实例的删除、启动、内容修改和文件维护请求。重新打开启动器并核对目录后再操作。
@@ -16,6 +17,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Report invalid UTF-8 in managed version metadata so repair can proceed. Mark issues in external versions as requiring the original launcher.
 - Duplicate installed managed versions using their local profile and client files, even when the download cache is empty.
 - Prevent a second updated NaCL window from launching or modifying the same instance during gameplay. Check for locked worlds and omit world `session.lock` files when copying or migrating.
 - Reject stale instance, launch, content and maintenance requests after another window switches game directories. Reopen the launcher to confirm the active directory.
