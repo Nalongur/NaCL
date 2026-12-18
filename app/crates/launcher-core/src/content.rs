@@ -904,17 +904,19 @@ fn set_enabled_in(
     item_id: &str,
     enabled: bool,
 ) -> Result<(), ContentError> {
-    let item = manifest
+    let index = manifest
         .items
-        .iter_mut()
-        .find(|item| item.id == item_id)
+        .iter()
+        .position(|item| item.id == item_id)
         .ok_or_else(|| ContentError::ItemNotFound(item_id.to_owned()))?;
+    let item = &manifest.items[index];
     if !item.managed {
         return Err(ContentError::Incompatible(
             "请先将本地文件纳入 NaCL 管理".to_string(),
         ));
     }
     if item.enabled != enabled {
+        safe_file_name(&item.file_name)?;
         let enabled_path =
             content_directory(root, item.kind, item.world_name.as_deref())?.join(&item.file_name);
         let disabled_directory = disabled_content_directory(root, item)?;
@@ -926,16 +928,11 @@ fn set_enabled_in(
         } else {
             (&enabled_path, &disabled_path)
         };
-        if destination.exists() {
-            return Err(ContentError::Incompatible(format!(
-                "目标文件已存在：{}",
-                destination.display()
-            )));
+        manifest.items[index].enabled = enabled;
+        if let Err(error) = move_and_save(root, manifest, source, destination) {
+            manifest.items[index].enabled = !enabled;
+            return Err(error);
         }
-        fs::rename(source, destination)
-            .map_err(|error| io_error("切换内容启用状态", source, error))?;
-        item.enabled = enabled;
-        save_manifest(root, manifest)?;
     }
     Ok(())
 }
@@ -951,26 +948,85 @@ fn remove_in(root: &Path, manifest: &mut ContentManifest, item_id: &str) -> Resu
             "未托管文件只能从实例目录手动删除".to_string(),
         ));
     }
-    let item = manifest.items.remove(index);
+    let item = &manifest.items[index];
+    safe_file_name(&item.file_name)?;
     let source = if item.enabled {
         content_directory(root, item.kind, item.world_name.as_deref())?.join(&item.file_name)
     } else {
-        disabled_content_directory(root, &item)?.join(&item.file_name)
+        disabled_content_directory(root, item)?.join(&item.file_name)
     };
-    if source.exists() {
-        let trash =
-            root.join(".nacl")
-                .join("trash")
-                .join(format!("{}-{}", now_epoch_ms(), item.file_name));
-        if let Some(parent) = trash.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| io_error("创建内容回收目录", parent, error))?;
-        }
-        fs::rename(&source, &trash)
-            .map_err(|error| io_error("移入内容回收目录", &source, error))?;
+    let present = source.try_exists().map_err(|e| io_error("检查内容文件", &source, e))?;
+    let trash_dir = root.join(".nacl").join("trash");
+    if present {
+        fs::create_dir_all(&trash_dir)
+            .map_err(|error| io_error("创建内容回收目录", &trash_dir, error))?;
     }
-    save_manifest(root, manifest)?;
+    let item = manifest.items.remove(index);
+    let result = if present {
+        let trash = trash_dir.join(format!("{}-{}", now_epoch_ms(), item.file_name));
+        move_and_save(root, manifest, &source, &trash)
+    } else {
+        save_manifest(root, manifest)
+    };
+    if result.is_err() {
+        manifest.items.insert(index, item);
+    }
+    result
+}
+
+fn move_and_save(
+    root: &Path,
+    manifest: &ContentManifest,
+    source: &Path,
+    destination: &Path,
+) -> Result<(), ContentError> {
+    if !fs::symlink_metadata(source)
+        .map_err(|e| io_error("检查内容文件", source, e))?.is_file()
+    {
+        return Err(ContentError::UnsafePath(source.display().to_string()));
+    }
+    move_to_vacant_path(source, destination)
+        .map_err(|e| io_error("移动内容文件", source, e))?;
+    if let Err(error) = save_manifest(root, manifest) {
+        if let Err(rollback) = move_to_vacant_path(destination, source) {
+            return Err(io_error("还原内容文件", destination, io::Error::new(
+                rollback.kind(), format!("{error}，回滚失败：{rollback}，请保留此文件"),
+            )));
+        }
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn move_to_vacant_path(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    }
+    let from = wide(source)?;
+    let to = wide(destination)?;
+    // SAFETY: both NUL-terminated buffers live through the call. No replace flag:
+    // a file created by another program during rollback must survive.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_to_vacant_path(source: &Path, destination: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(source, destination),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn update_content_batch(
@@ -2364,14 +2420,9 @@ fn safe_file_name(value: &str) -> Result<String, ContentError> {
     let path = Path::new(value);
     if value.is_empty()
         || value.len() > 240
-        || path.is_absolute()
-        || path.components().count() != 1
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
+        || value.contains(['/', '\\', ':'])
+        || value.ends_with(['.', ' '])
+        || !matches!(path.components().next(), Some(Component::Normal(_)))
         || value.chars().any(char::is_control)
     {
         return Err(ContentError::UnsafePath(value.to_owned()));
@@ -2503,11 +2554,63 @@ mod tests {
     fn rejects_unsafe_content_file_names() {
         assert!(safe_file_name("../escape.jar").is_err());
         assert!(safe_file_name("folder/mod.jar").is_err());
+        for invalid in [".", ".. ", "mod.jar/", "mod.jar\\", "mod.jar:extra", "mod.jar."] {
+            assert!(safe_file_name(invalid).is_err(), "{invalid}");
+        }
         assert!(safe_file_name("C:\\mod.jar").is_err());
         assert_eq!(
             safe_file_name("sodium+1.21.jar").unwrap(),
             "sodium+1.21.jar"
         );
+    }
+
+    #[test]
+    fn rollback_does_not_overwrite_a_new_file_at_the_original_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old.jar");
+        let new = temp.path().join("new.jar");
+        std::fs::write(&old, b"original").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        assert!(super::move_to_vacant_path(&old, &new).is_err());
+        assert_eq!(std::fs::read(old).unwrap(), b"original");
+        assert_eq!(std::fs::read(new).unwrap(), b"new");
+    }
+
+    #[test]
+    fn manifest_write_failure_restores_enabled_disabled_and_removed_files() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("mods")).unwrap();
+        let original = root.join("mods/demo.jar");
+        fs::write(&original, b"player-data").unwrap();
+        let mut manifest = ContentManifest::default();
+        manifest.items.push(serde_json::from_value(serde_json::json!({
+            "id":"demo", "kind":"mod", "source":"local", "name":"demo",
+            "fileName":"demo.jar", "size":11, "enabled":true,
+            "managed":true, "installedEpochMs":0
+        })).unwrap());
+        let disabled = super::disabled_content_directory(root, &manifest.items[0])
+            .unwrap().join("demo.jar");
+        let path = super::manifest_path(root);
+        // A directory at the manifest path forces persist() to fail after the move.
+        fs::create_dir_all(&path).unwrap();
+        assert!(super::set_enabled_in(root, &mut manifest, "demo", false).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"player-data");
+        assert!(manifest.items[0].enabled);
+        assert!(!disabled.exists());
+        assert!(super::remove_in(root, &mut manifest, "demo").is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"player-data");
+        assert_eq!(manifest.items.len(), 1);
+        fs::rename(&original, &disabled).unwrap();
+        manifest.items[0].enabled = false;
+        assert!(super::set_enabled_in(root, &mut manifest, "demo", true).is_err());
+        assert!(!manifest.items[0].enabled);
+        assert!(super::remove_in(root, &mut manifest, "demo").is_err());
+        assert_eq!(fs::read(&disabled).unwrap(), b"player-data");
+        assert!(!original.exists());
+        assert_eq!(manifest.items.len(), 1);
+        assert_eq!(fs::read_dir(root.join(".nacl/trash")).unwrap().count(), 0);
     }
 
     #[test]
