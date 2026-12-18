@@ -132,24 +132,12 @@ struct DownloadSpec {
     destination: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DownloadUpdate {
-    downloaded_bytes: u64,
-    speed_bytes_per_second: u64,
-    engine: DownloadEngine,
-    active_connections: u8,
-}
-
-impl Default for DownloadUpdate {
-    fn default() -> Self {
-        Self {
-            downloaded_bytes: 0,
-            speed_bytes_per_second: 0,
-            engine: DownloadEngine::Cache,
-            active_connections: 0,
-        }
-    }
-}
+const EMPTY_TRANSFER: TransferUpdate = TransferUpdate {
+    downloaded_bytes: 0,
+    speed_bytes_per_second: 0,
+    engine: DownloadEngine::Cache,
+    active_connections: 0,
+};
 
 #[derive(Debug)]
 pub enum InstallError {
@@ -397,7 +385,7 @@ where
 {
     paths.initialize()?;
     let download_settings = load_or_create_download_settings(paths)?;
-    let ignore_download_update = |_: DownloadUpdate| {};
+
     let launcher_settings = load_or_create_settings(paths)?;
     let catalog = versions::load_version_catalog_in(paths, false)?;
     let version = catalog
@@ -406,20 +394,9 @@ where
         .find(|candidate| candidate.id == request.version_id)
         .ok_or_else(|| InstallError::VersionNotFound(request.version_id.clone()))?;
 
-    progress(InstallProgress {
-        stage: InstallStage::Metadata,
-        completed_files: 0,
-        total_files: 0,
-        current_file: format!("{}.json", version.id),
-        downloaded_bytes: 0,
-        download_speed_bytes_per_second: 0,
-        download_engine: DownloadEngine::Streaming,
-        active_connections: 0,
-    });
-
     let version_json_path = paths.versions_dir.join(format!("{}.json", version.id));
-    download_one(
-        &build_client(&download_settings)?,
+    download_single(
+        InstallStage::Metadata,
         &DownloadSpec {
             label: format!("{}.json", version.id),
             url: version.url,
@@ -429,7 +406,7 @@ where
         },
         &download_settings,
         &control,
-        &ignore_download_update,
+        &progress,
     )?;
     let metadata_contents = fs::read_to_string(&version_json_path)
         .map_err(|source| io_error("读取版本元数据", &version_json_path, source))?;
@@ -502,8 +479,8 @@ where
     let indexes = paths.assets_dir.join("indexes");
     let index_id = local_index_id(&indexes, &metadata.asset_index.id, &metadata.asset_index.sha1)?;
     let asset_index_path = indexes.join(format!("{index_id}.json"));
-    download_one(
-        &build_client(&download_settings)?,
+    download_single(
+        InstallStage::Metadata,
         &DownloadSpec {
             label: format!("assets/indexes/{index_id}.json"),
             url: metadata.asset_index.url.clone(),
@@ -513,7 +490,7 @@ where
         },
         &download_settings,
         &control,
-        &ignore_download_update,
+        &progress,
     )?;
 
     let mut library_downloads = Vec::new();
@@ -809,18 +786,8 @@ where
 {
     let installer = loaders::plan_installer_loader_install(loader, loader_version)?;
     let installer_path = paths.downloads_dir.join(&installer.installer_file_name);
-    progress(InstallProgress {
-        stage: InstallStage::Loader,
-        completed_files: 0,
-        total_files: 1,
-        current_file: installer.installer_file_name.clone(),
-        downloaded_bytes: 0,
-        download_speed_bytes_per_second: 0,
-        download_engine: DownloadEngine::Streaming,
-        active_connections: 0,
-    });
-    download_one(
-        &build_client(download_settings)?,
+    download_single(
+        InstallStage::Loader,
         &DownloadSpec {
             label: installer.installer_file_name.clone(),
             url: installer.installer_url,
@@ -830,18 +797,7 @@ where
         },
         download_settings,
         control,
-        &|update| {
-            progress(InstallProgress {
-                stage: InstallStage::Loader,
-                completed_files: 0,
-                total_files: 1,
-                current_file: installer.installer_file_name.clone(),
-                downloaded_bytes: update.downloaded_bytes,
-                download_speed_bytes_per_second: update.speed_bytes_per_second,
-                download_engine: update.engine,
-                active_connections: update.active_connections,
-            });
-        },
+        progress,
     )?;
 
     wait_for_control(control)?;
@@ -1323,7 +1279,7 @@ where
         downloads.par_iter().try_for_each(|download| {
             let task_downloaded_bytes = AtomicU64::new(0);
             let task_speed = AtomicU64::new(0);
-            let report_download = |update: DownloadUpdate| {
+            let report_download = |update: TransferUpdate| {
                 replace_atomic_contribution(
                     &downloaded_bytes,
                     &task_downloaded_bytes,
@@ -1386,6 +1342,39 @@ fn replace_atomic_contribution(total: &AtomicU64, previous: &AtomicU64, value: u
     }
 }
 
+fn download_single(
+    stage: InstallStage,
+    download: &DownloadSpec,
+    settings: &DownloadSettings,
+    control: &(impl Fn() -> InstallControl + Sync),
+    progress: &(impl Fn(InstallProgress) + Sync),
+) -> Result<(), InstallError> {
+    let report = |update: TransferUpdate| {
+        progress(InstallProgress {
+            stage,
+            completed_files: 0,
+            total_files: 1,
+            current_file: download.label.clone(),
+            downloaded_bytes: update.downloaded_bytes,
+            download_speed_bytes_per_second: update.speed_bytes_per_second,
+            download_engine: update.engine,
+            active_connections: update.active_connections,
+        });
+    };
+    report(TransferUpdate {
+        engine: DownloadEngine::Streaming,
+        ..EMPTY_TRANSFER
+    });
+    download_one(
+        &build_client(settings)?,
+        download,
+        settings,
+        control,
+        &report,
+    )?;
+    Ok(())
+}
+
 fn download_one<P>(
     client: &reqwest::blocking::Client,
     download: &DownloadSpec,
@@ -1394,7 +1383,7 @@ fn download_one<P>(
     progress: &P,
 ) -> Result<downloader::DownloadOutcome, InstallError>
 where
-    P: Fn(DownloadUpdate) + Sync,
+    P: Fn(TransferUpdate) + Sync,
 {
     wait_for_control(control)?;
     if fs::metadata(&download.destination).is_ok_and(|info| {
@@ -1402,7 +1391,7 @@ where
     }) && (download.sha1.is_empty()
         || file_sha1(&download.destination)?.eq_ignore_ascii_case(&download.sha1))
     {
-        progress(DownloadUpdate::default());
+        progress(EMPTY_TRANSFER);
         return Ok(downloader::DownloadOutcome {
             downloaded_bytes: 0,
             engine: DownloadEngine::Cache,
@@ -1434,14 +1423,7 @@ where
                 speed_limit_kib_per_second: settings.speed_limit_kib_per_second,
             },
             control,
-            &|update: TransferUpdate| {
-                progress(DownloadUpdate {
-                    downloaded_bytes: update.downloaded_bytes,
-                    speed_bytes_per_second: update.speed_bytes_per_second,
-                    engine: update.engine,
-                    active_connections: update.active_connections,
-                });
-            },
+            progress,
         )
         .map_err(|error| match error {
             downloader::DownloadError::Cancelled => InstallError::Cancelled,
@@ -1455,7 +1437,7 @@ where
                 {
                     last_error = Some(InstallError::ChecksumMismatch(download.label.clone()));
                     cleanup_partial_download(&temporary);
-                    progress(DownloadUpdate::default());
+                    progress(EMPTY_TRANSFER);
                     continue;
                 }
                 if download.size > 0
@@ -1466,12 +1448,12 @@ where
                 {
                     last_error = Some(InstallError::ChecksumMismatch(download.label.clone()));
                     cleanup_partial_download(&temporary);
-                    progress(DownloadUpdate::default());
+                    progress(EMPTY_TRANSFER);
                     continue;
                 }
                 fs::rename(&temporary, &download.destination)
                     .map_err(|source| io_error("完成下载", &download.destination, source))?;
-                progress(DownloadUpdate {
+                progress(TransferUpdate {
                     downloaded_bytes: bytes,
                     speed_bytes_per_second: 0,
                     engine: outcome.engine,
@@ -1481,12 +1463,12 @@ where
             }
             Err(InstallError::Cancelled) => {
                 downloader::cleanup_partial_state(&temporary);
-                progress(DownloadUpdate::default());
+                progress(EMPTY_TRANSFER);
                 return Err(InstallError::Cancelled);
             }
             Err(error) => {
                 downloader::cleanup_unresumable(&temporary);
-                progress(DownloadUpdate::default());
+                progress(EMPTY_TRANSFER);
                 return Err(error);
             }
         }

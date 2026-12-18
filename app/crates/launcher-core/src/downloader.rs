@@ -658,13 +658,13 @@ where
         file.write_all(&buffer[..count])
             .map_err(|source| io_error("写入流式临时文件", request.temporary_path, source))?;
         total = total.saturating_add(count as u64);
-        limiter.throttle(count as u64, control)?;
         progress(TransferUpdate {
             downloaded_bytes: total,
             speed_bytes_per_second: transfer_rate.record(count as u64),
             engine: DownloadEngine::Streaming,
             active_connections: 1,
         });
+        limiter.throttle(count as u64, control)?;
     }
     file.sync_all()
         .map_err(|source| io_error("同步流式临时文件", request.temporary_path, source))?;
