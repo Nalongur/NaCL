@@ -6,8 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Preserve completed segments while falling back to one connection. Restarting the same install can reuse matching segments after an interrupted fallback.
 - Installation controls and progress are scoped to each task. Modpack installs can be paused and resumed from the queue.
 - Retry corrupt version catalogs and keep the last valid cache when a refresh returns invalid data.
 - 预检或确认期间切换实例会取消原启动请求。最近启动记录保留实际启动的实例名，退出事件监听不可用时继续查询进程结果。

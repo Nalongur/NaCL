@@ -42,6 +42,7 @@ This notice describes the current and planned data-handling boundaries of Na Cra
 | 实例元数据 | 实例名称、Minecraft 版本、内存、显示和高级参数 | 管理实例及已添加外部版本 | 默认 `<installation>\.minecraft\.nacl\instances\<instance-id>`；已有游戏根目录通常使用其 `.nacl\instances`，旧登记目录保留 | 移入回收区后保留到用户彻底删除 |
 | 实例游戏目录 | 存档、截图、配置及游戏生成的数据 | 提供游戏目录 | 默认 `<installation>\.minecraft\versions\<version-name>`；外部版本按所选游戏根目录或版本目录运行；旧布局和备份保留 | NaCL 受管实例可移入回收区；外部版本删除记录不移动或删除游戏数据 |
 | 模组与内容清单 | 加载器版本、Mod/资源包/光影包文件、来源版本、哈希、启用状态和整合包索引 | 安装、校验、更新和管理模组内容 | 实例目录及其 `.nacl` 子目录 | 保留到用户移除内容或删除实例；移除文件先进入实例回收目录 |
+| 分片下载断点 | 已下载内容、下载地址、文件标识、长度、已完成分片和服务端校验信息 | 重新发起下载时识别可复用的分片 | 下载临时文件和同目录的 `.nacl.json` 文件 | 网络中断或意外退出后可能保留，成功完成或主动取消时尝试清理。分享文件前请检查下载地址是否包含临时参数 |
 | 版本与资源缓存 | 版本清单、版本 JSON、客户端、依赖库、资源索引和资源对象 | 安装与校验原版文件 | 默认 `<installation>\cache`；共享资源和依赖位于当前游戏根目录。旧自定义缓存继续使用 | 保留到用户清理或删除 |
 | 托管 Java | 下载的 Eclipse Temurin JRE 及运行时信息 | 为对应游戏版本提供 Java | `%LOCALAPPDATA%\NaCL\runtimes` | 保留到用户清理或删除 |
 | 临时下载 | 下载中的 `.part` 文件及安装中间文件 | 支持下载重试和原子替换 | 默认 `<installation>\cache\downloads`，可使用旧自定义缓存 | 完成后移除；失败文件可由用户清理 |
