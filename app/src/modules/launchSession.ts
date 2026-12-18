@@ -1,10 +1,11 @@
 import { ref } from 'vue';
-import type { GameExited, LauncherInstance, LaunchResult } from '../types.ts';
+import type { AppPaths, GameExited, LauncherInstance, LaunchResult } from '../types.ts';
 
 interface LaunchContext {
   invoke<T>(command: string, args: Record<string, unknown>): Promise<T>;
   confirm(message: string): Promise<boolean>;
   selection(): LauncherInstance | null;
+  location(): Pick<AppPaths, 'minecraftRoot' | 'instancesDir'> | null;
   identity(): { mode: 'offline' | 'microsoft' } | null;
   showWarnings(): boolean;
   refreshLogs(): Promise<void>;
@@ -30,7 +31,8 @@ export function createLaunchSession(context: LaunchContext) {
     if (disposed || launchState.value !== 'idle') return;
     const instance = context.selection();
     const identity = context.identity();
-    if (!instance || instance.installation.state !== 'ready' || !identity) return;
+    const location = context.location();
+    if (!instance || instance.installation.state !== 'ready' || !identity || !location) return;
 
     launchState.value = 'preparing';
     launchedInstanceId.value = instance.id;
@@ -40,14 +42,14 @@ export function createLaunchSession(context: LaunchContext) {
 
     function selectionChanged() {
       if (disposed) return true;
-      if (context.selection() === instance) return false;
+      if (context.selection() === instance && context.location() === location) return false;
       finish();
       launchWarning.value = '已取消本次启动，请确认当前实例后重新启动';
       return true;
     }
 
     try {
-      const warnings = await context.invoke<string[]>('launch_preflight', { instanceId: instance.id })
+      const warnings = await context.invoke<string[]>('launch_preflight', { instanceId: instance.id, location })
         .catch(() => {
           if (!disposed) launchWarning.value = '兼容性预检未完成，将继续执行启动校验';
           return [];
@@ -61,6 +63,7 @@ export function createLaunchSession(context: LaunchContext) {
       }
       if (identity !== context.identity()) throw '启动账号已变更，请确认后重新启动';
       const result = await context.invoke<LaunchResult>('launch_game', {
+        location,
         request: { instanceId: instance.id, account: identity.mode },
       });
       if (disposed) return;

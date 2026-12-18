@@ -113,8 +113,9 @@ async fn launch_game(
     app: tauri::AppHandle,
     state: tauri::State<'_, GameTaskState>,
     request: launcher_core::launch::LaunchGameRequest,
+    location: InstanceLocation,
 ) -> Result<launcher_core::launch::LaunchResult, String> {
-    let storage = hold_storage_paths()?;
+    let (storage, _) = location.resolve()?;
     let _ = launcher_core::logs::append_launcher_log(
         "info",
         &format!("请求启动实例 {}", request.instance_id),
@@ -177,9 +178,14 @@ async fn launch_game(
 }
 
 #[tauri::command]
-async fn launch_preflight(instance_id: String) -> Result<Vec<String>, String> {
+async fn launch_preflight(
+    location: InstanceLocation,
+    instance_id: String,
+) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        launcher_core::launch::launch_preflight(&instance_id).map_err(|error| error.to_string())
+        let (_storage, paths) = location.resolve()?;
+        launcher_core::launch::launch_preflight_in(&paths, &instance_id)
+            .map_err(|error| error.to_string())
     }).await.map_err(|_| "启动检查任务失败".to_string())?
 }
 

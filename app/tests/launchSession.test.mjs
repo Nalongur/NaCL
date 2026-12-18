@@ -5,10 +5,11 @@ import { createLaunchSession } from '../src/modules/launchSession.ts';
 const instance = id => ({ id, name: 'Game ' + id, installation: { state: 'ready' } });
 const processA = { instanceId: 'a', processId: 17, startedEpochMs: 42, logFile: 'game-a.log' };
 const exit = { ...processA, exitCode: 1 };
+const location = { minecraftRoot: 'game-a', instancesDir: 'records-a' };
 
 function setup(overrides = {}) {
   const calls = [];
-  const data = { selected: instance('a'), account: { mode: 'offline' }, logs: 0 };
+  const data = { selected: instance('a'), account: { mode: 'offline' }, location, logs: 0 };
   const methods = {
     launch_preflight: () => [],
     launch_game: () => processA,
@@ -17,6 +18,7 @@ function setup(overrides = {}) {
   };
   const session = createLaunchSession({
     selection: () => data.selected,
+    location: () => data.location,
     identity: () => data.account,
     showWarnings: () => true,
     confirm: overrides.confirm ?? (async () => true),
@@ -29,6 +31,20 @@ function setup(overrides = {}) {
   return { calls, data, session };
 }
 
+test('a location change during confirmation cancels a launch even when the instance ID is unchanged', async () => {
+  const { data, calls, session } = setup({
+    launch_preflight: () => ['warning'],
+    confirm: async () => {
+      data.location = { minecraftRoot: 'game-b', instancesDir: 'records-b' };
+      return true;
+    },
+  });
+  await session.start();
+  assert.equal(session.launchState.value, 'idle');
+  assert.deepEqual(calls.map(([name]) => name), ['launch_preflight']);
+  assert.ok(session.launchWarning.value);
+});
+
 test('a second click cannot launch again, and switching instances cancels a pending preflight', async () => {
   const pending = Promise.withResolvers();
   const { data, calls, session } = setup({ launch_preflight: () => pending.promise });
@@ -37,7 +53,7 @@ test('a second click cannot launch again, and switching instances cancels a pend
   data.selected = instance('b');
   pending.resolve([]);
   await first;
-  assert.deepEqual(calls, [['launch_preflight', { instanceId: 'a' }]]);
+  assert.deepEqual(calls, [['launch_preflight', { instanceId: 'a', location }]]);
   assert.equal(session.launchState.value, 'idle');
   assert.equal(session.launchedInstanceId.value, null);
   assert.match(session.launchWarning.value, /已取消/);
@@ -67,7 +83,7 @@ test('recover an exit before launch returns, ignore duplicate events, and retain
   });
   await session.start();
   await Promise.resolve();
-  assert.deepEqual(calls[1], ['launch_game', { request: { instanceId: 'a', account: 'offline' } }]);
+  assert.deepEqual(calls[1], ['launch_game', { location, request: { instanceId: 'a', account: 'offline' } }]);
   assert.deepEqual(calls[2], ['game_exit_result', { instanceId: 'a' }]);
   assert.equal(session.lastLaunch.value.instanceName, 'Game a');
   assert.equal(session.launchState.value, 'idle');

@@ -174,10 +174,11 @@ const storageController = createStorageController(
   },
 );
 const { paths: appPaths, settings: storagePaths, busy: storageBusy, error: storagePathError } = storageController;
-const instanceLocation = computed(() => ({
-  minecraftRoot: appPaths.value?.minecraftRoot,
-  instancesDir: appPaths.value?.instancesDir,
-}));
+const instanceLocation = computed(() => {
+  if (!appPaths.value) return null;
+  const { minecraftRoot, instancesDir } = appPaths.value;
+  return { minecraftRoot, instancesDir };
+});
 const storageRecovery = createStorageRecovery({
   read: () => invoke<StoragePathConfiguration>("read_storage_path_configuration"),
   persist: (settings, expected) => invoke<StoragePathConfiguration>("update_storage_paths", { settings, expected }),
@@ -262,6 +263,7 @@ const {
 } = accounts;
 const launchSession = createLaunchSession({
   invoke, confirm, selection: () => selectedInstance.value, identity: () => launchIdentity.value,
+  location: () => instanceLocation.value,
   showWarnings: () => launcherSettings.value.compatibilityWarnings, refreshLogs: loadLogs,
 });
 const {
