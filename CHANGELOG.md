@@ -6,6 +6,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 预检或确认期间切换实例会取消原启动请求。最近启动记录保留实际启动的实例名，退出事件监听不可用时继续查询进程结果。
+- Switching instances during preflight or confirmation cancels the pending launch. Recent activity keeps the launched instance name, and exit polling stays active if event registration fails.
 - 清单路径异常或实例私有内容目录被联接到其他位置时，停止相关读写并报告错误。
 - Stop affected operations when the content manifest path is invalid or private content directories are redirected.
 - 安装或更新社区内容前检查已禁用的前置、指定版本冲突和循环依赖。保留新安装内容明确指定的前置版本，避免单独更新前置时破坏已有组合。
