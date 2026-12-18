@@ -6,6 +6,13 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 批量更新仅检查勾选的托管项目，全部成功后统一刷新实例内容。
+- Batch updates check only selected managed items and refresh the content list once after success.
+- 修复读取账号时点击离线启动可能打开 Microsoft 登录的问题。启用、禁用、移除和更新内容时，清单保存失败会尝试还原原文件。更新已禁用的 Mod 会保留禁用状态。
+- Fixed a startup race that could open Microsoft sign-in from the offline launch button. Content changes now attempt to restore the original file if saving the manifest fails. Disabled mods stay disabled after an update.
+
+- 文件检查覆盖 NeoForge 的额外运行库。修复现有实例时不再创建临时实例或增加回收站记录。安装期间可取消 Java 探测，并限制单次探测等待时间。
+- File checks now include extra NeoForge runtime libraries. Repairs no longer create temporary instances or recycle bin entries. Java detection during installation supports cancellation and a per-process timeout.
 - 修复 Forge 和 NeoForge 安装中断后复用损坏客户端、启动时缺少依赖的问题。安装、启动与文件检查统一按当前 Windows 架构选择原生库。
 - 快速切换加载器、社区项目或实例时忽略旧请求结果。优化大日志读取和批量启停、移除内容时的重复扫描。
 - Fixed interrupted client recovery and missing runtime libraries for Forge and NeoForge. Installation, launch and file checks now agree on Windows native libraries.
