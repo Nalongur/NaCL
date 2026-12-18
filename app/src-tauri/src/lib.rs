@@ -1,4 +1,6 @@
 mod install_task;
+mod instance_location;
+use instance_location::InstanceLocation;
 mod notifications;
 use install_task::{Action, InstallTaskState, TaskProgress};
 mod window_behavior;
@@ -266,27 +268,38 @@ fn acknowledge_launcher_update(
 }
 
 #[tauri::command]
-fn list_instances() -> Result<Vec<launcher_core::instance::InstanceConfig>, String> {
-    launcher_core::instance::list_instances().map_err(|error| error.to_string())
+fn list_instances(
+    location: InstanceLocation,
+) -> Result<Vec<launcher_core::instance::InstanceConfig>, String> {
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::list_instances_in(&paths).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn create_instance(
+    location: InstanceLocation,
     request: launcher_core::instance::CreateInstanceRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    launcher_core::instance::create_instance(request).map_err(|error| error.to_string())
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::create_instance_in(&paths, request).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn select_instance(instance_id: String) -> Result<launcher_core::data::LauncherSettings, String> {
-    launcher_core::instance::select_instance(instance_id).map_err(|error| error.to_string())
+fn select_instance(
+    location: InstanceLocation,
+    instance_id: String,
+) -> Result<launcher_core::data::LauncherSettings, String> {
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::select_instance_in(&paths, &instance_id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn update_instance(
+    location: InstanceLocation,
     instance: launcher_core::instance::InstanceConfig,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    launcher_core::instance::update_instance(instance).map_err(|error| error.to_string())
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::update_instance_in(&paths, instance).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -294,9 +307,11 @@ async fn change_instance_layout(
     games: tauri::State<'_, GameTaskState>,
     installs: tauri::State<'_, InstallTaskState>,
     content: tauri::State<'_, ContentTaskState>,
+    location: InstanceLocation,
     instance_id: String,
     rollback: bool,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
+    let (storage, _) = location.resolve()?;
     let (game_guard, content_guard, install_guard) = {
     let mut running = games.0.lock().map_err(|_| "游戏进程状态不可用".to_string())?;
     if running.active.contains(&instance_id) {
@@ -314,7 +329,7 @@ async fn change_instance_layout(
         } else {
             launcher_core::instance::migrate_instance(&game_guard.id)
         };
-        drop((game_guard, content_guard, install_guard));
+        drop((game_guard, content_guard, install_guard, storage));
         result.map_err(|error| error.to_string())
     }).await.map_err(|error| error.to_string())?
 }
@@ -334,31 +349,47 @@ impl Drop for LayoutGameGuard {
 
 #[tauri::command]
 fn duplicate_instance(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    launcher_core::instance::duplicate_instance(instance_id).map_err(|error| error.to_string())
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::duplicate_instance_in(&paths, &instance_id)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn delete_instance(instance_id: String) -> Result<launcher_core::data::LauncherSettings, String> {
-    launcher_core::instance::delete_instance(instance_id).map_err(|error| error.to_string())
+fn delete_instance(
+    location: InstanceLocation,
+    instance_id: String,
+) -> Result<launcher_core::data::LauncherSettings, String> {
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::delete_instance_in(&paths, &instance_id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn list_deleted_instances() -> Result<Vec<launcher_core::instance::InstanceConfig>, String> {
-    launcher_core::instance::list_deleted_instances().map_err(|error| error.to_string())
+fn list_deleted_instances(
+    location: InstanceLocation,
+) -> Result<Vec<launcher_core::instance::InstanceConfig>, String> {
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::list_deleted_instances_in(&paths).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn restore_instance(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    launcher_core::instance::restore_instance(instance_id).map_err(|error| error.to_string())
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::restore_instance_in(&paths, &instance_id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn permanently_delete_instance(instance_id: String) -> Result<(), String> {
-    launcher_core::instance::permanently_delete_instance(instance_id)
+fn permanently_delete_instance(
+    location: InstanceLocation,
+    instance_id: String,
+) -> Result<(), String> {
+    let (_storage, paths) = location.resolve()?;
+    launcher_core::instance::permanently_delete_instance_in(&paths, &instance_id)
         .map_err(|error| error.to_string())
 }
 

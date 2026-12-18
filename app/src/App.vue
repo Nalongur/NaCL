@@ -161,6 +161,9 @@ const storageController = createStorageController(
     canChange: () => settingsBackendAvailable.value && !applicationInitializing.value && installState.value === "idle"
       && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,
     changed: async () => {
+      closeInstanceMenu();
+      instances.value = [];
+      deletedInstances.value = [];
       selectedInstanceId.value = null;
       instanceEditorOpen.value = false;
       resetVersionCatalog();
@@ -171,6 +174,10 @@ const storageController = createStorageController(
   },
 );
 const { paths: appPaths, settings: storagePaths, busy: storageBusy, error: storagePathError } = storageController;
+const instanceLocation = computed(() => ({
+  minecraftRoot: appPaths.value?.minecraftRoot,
+  instancesDir: appPaths.value?.instancesDir,
+}));
 const storageRecovery = createStorageRecovery({
   read: () => invoke<StoragePathConfiguration>("read_storage_path_configuration"),
   persist: (settings, expected) => invoke<StoragePathConfiguration>("update_storage_paths", { settings, expected }),
@@ -622,13 +629,16 @@ function setPage(page: Page) {
 }
 
 function selectInstance(instance: LauncherInstance, navigateToDetails = currentPage.value !== "home") {
+  if (storageBusy.value || !instances.value.some(item => item.id === instance.id)) return;
+  const location = instanceLocation.value;
   showDeletedInstances.value = false;
   selectedInstanceId.value = instance.id;
   if (launcherSettings.value.rememberLastInstance) {
     launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: instance.id };
   }
   if (navigateToDetails) currentPage.value = "instances";
-  void invoke("select_instance", { instanceId: instance.id }).catch(error => {
+  void invoke("select_instance", { location, instanceId: instance.id }).catch(error => {
+    if (disposed || location !== instanceLocation.value || selectedInstanceId.value !== instance.id) return;
     settingsSaveError.value = typeof error === "string" ? error : "无法保存当前实例选择";
   });
 }
@@ -718,9 +728,8 @@ function openInstallPanel(version: MinecraftVersion) {
 }
 
 function openInstanceEditor(tab: InstanceTab = currentTab.value) {
-  if (!selectedInstance.value) return;
+  if (!selectedInstance.value || instanceSaveState.value === "saving" || storageBusy.value) return;
   instanceSaveError.value = "";
-  instanceSaveState.value = "idle";
   instanceEditorTab.value = tab;
   instanceEditorOpen.value = true;
 }
@@ -732,10 +741,11 @@ function closeInstanceEditor() {
 }
 
 async function saveInstance(instance: LauncherInstance) {
+  if (storageBusy.value || instanceSaveState.value === "saving" || instance.id !== selectedInstance.value?.id) return;
   instanceSaveState.value = "saving";
   instanceSaveError.value = "";
   try {
-    const updated = await invoke<LauncherInstance>("update_instance", { instance });
+    const updated = await invoke<LauncherInstance>("update_instance", { location: instanceLocation.value, instance });
     instances.value = instances.value
       .map((candidate) => (candidate.id === updated.id ? updated : candidate))
       .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
@@ -1013,16 +1023,18 @@ function installModpack(request: { name: string; versionId: string | null; local
 async function changeInstanceLayout(rollback: boolean) {
   const instance = selectedInstance.value;
   if (!instance || instanceSaveState.value === "saving") return;
+  const location = instanceLocation.value;
   const message = rollback
     ? "请先退出 PCL 和 NaCL 中正在运行的该实例。回退会把当前游戏数据带回旧布局，PCL 中的副本将独立保存。继续？"
     : `将“${instance.name}”迁移到 ${appPaths.value?.minecraftRoot ?? ".minecraft"}？旧游戏目录会作为备份保留。`;
-  if (!await confirm(message)) return;
+  if (storageBusy.value || deletedInstancesBusy.value) return;
   instanceSaveState.value = "saving";
   instanceSaveError.value = "";
   try {
+    if (!await confirm(message) || disposed || location !== instanceLocation.value || selectedInstance.value !== instance) return;
     const updated = await invoke<LauncherInstance>("change_instance_layout", {
       instanceId: instance.id,
-      rollback,
+      location, rollback,
     });
     instances.value = instances.value.map((item) => item.id === updated.id ? updated : item);
   } catch (error) {
@@ -1033,11 +1045,11 @@ async function changeInstanceLayout(rollback: boolean) {
 }
 
 async function duplicateSelectedInstance() {
-  if (!selectedInstance.value) return;
+  if (!selectedInstance.value || storageBusy.value || deletedInstancesBusy.value || instanceSaveState.value === "saving") return;
   instanceSaveState.value = "saving";
   try {
     const duplicate = await invoke<LauncherInstance>("duplicate_instance", {
-      instanceId: selectedInstance.value.id,
+      location: instanceLocation.value, instanceId: selectedInstance.value.id,
     });
     instances.value = [...instances.value, duplicate].sort((left, right) =>
       left.name.localeCompare(right.name, "zh-CN"),
@@ -1058,13 +1070,20 @@ async function deleteSelectedInstance() {
     instanceSaveError.value = "游戏正在运行，无法移动此实例到回收区";
     return;
   }
-  if (!await confirm(instance.source === "external"
-    ? `移除“${instance.name}”的 NaCL 记录？原版本文件、存档和 PCL 配置会保留。`
-    : `将实例“${instance.name}”及其存档移到回收区？共享目录中的 PCL 版本也会移出。`)) return;
+  if (storageBusy.value || deletedInstancesBusy.value) return;
+  const location = instanceLocation.value;
   instanceSaveState.value = "saving";
   try {
+    if (!await confirm(instance.source === "external"
+      ? `移除“${instance.name}”的 NaCL 记录？原版本文件、存档和 PCL 配置会保留。`
+      : `将实例“${instance.name}”及其存档移到回收区？共享目录中的 PCL 版本也会移出。`)) return;
+    if (disposed || location !== instanceLocation.value || selectedInstance.value !== instance) return;
+    if (launchState.value !== "idle" && launchedInstanceId.value === instance.id) {
+      instanceSaveError.value = "游戏正在运行，无法移动此实例到回收区";
+      return;
+    }
     const settings = await invoke<LauncherSettings>("delete_instance", {
-      instanceId: instance.id,
+      location, instanceId: instance.id,
     });
     instances.value = instances.value.filter((candidate) => candidate.id !== instance.id);
     launcherSettings.value = settings;
@@ -1081,11 +1100,12 @@ async function deleteSelectedInstance() {
 }
 
 async function restoreDeletedInstance(instanceId: string) {
-  if (deletedInstancesBusy.value) return;
+  if (deletedInstancesBusy.value || storageBusy.value || instanceSaveState.value === "saving") return;
+  const location = instanceLocation.value;
   deletedInstancesBusy.value = true;
   deletedInstancesError.value = "";
   try {
-    const instance = await invoke<LauncherInstance>("restore_instance", { instanceId });
+    const instance = await invoke<LauncherInstance>("restore_instance", { location, instanceId });
     deletedInstances.value = deletedInstances.value.filter((item) => item.id !== instanceId);
     instances.value = [...instances.value, instance].sort((left, right) =>
       left.name.localeCompare(right.name, "zh-CN"),
@@ -1094,7 +1114,7 @@ async function restoreDeletedInstance(instanceId: string) {
     showDeletedInstances.value = false;
     instanceSaveError.value = "";
     try {
-      launcherSettings.value = await invoke<LauncherSettings>("select_instance", { instanceId });
+      launcherSettings.value = await invoke<LauncherSettings>("select_instance", { location, instanceId });
     } catch (error) {
       instanceSaveError.value = `实例已恢复，但无法保存当前选择：${String(error)}`;
     }
@@ -1108,13 +1128,16 @@ async function restoreDeletedInstance(instanceId: string) {
 async function permanentlyDeleteInstance(instanceId: string) {
   const instance = deletedInstances.value.find((item) => item.id === instanceId);
   if (!instance || deletedInstancesBusy.value) return;
-  if (!await confirm(instance.source === "external"
-    ? `彻底删除“${instance.name}”的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
-    : `彻底删除“${instance.name}”及其存档？此操作无法撤销。`)) return;
+  if (storageBusy.value || instanceSaveState.value === "saving") return;
+  const location = instanceLocation.value;
   deletedInstancesBusy.value = true;
   deletedInstancesError.value = "";
   try {
-    await invoke("permanently_delete_instance", { instanceId });
+    if (!await confirm(instance.source === "external"
+      ? `彻底删除“${instance.name}”的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
+      : `彻底删除“${instance.name}”及其存档？此操作无法撤销。`)) return;
+    if (disposed || location !== instanceLocation.value || !deletedInstances.value.includes(instance)) return;
+    await invoke("permanently_delete_instance", { location, instanceId });
     deletedInstances.value = deletedInstances.value.filter((item) => item.id !== instanceId);
   } catch (error) {
     deletedInstancesError.value = typeof error === "string" ? error : "彻底删除实例失败";
@@ -1332,9 +1355,12 @@ async function openUpdateRelease() {
 }
 
 async function loadInstances() {
+  const location = instanceLocation.value;
   instancesState.value = "loading";
   try {
-    instances.value = await invoke<LauncherInstance[]>("list_instances");
+    const list = await invoke<LauncherInstance[]>("list_instances", { location });
+    if (disposed || location !== instanceLocation.value) return;
+    instances.value = list;
     if (
       !selectedInstanceId.value ||
       !instances.value.some((instance) => instance.id === selectedInstanceId.value)
@@ -1343,15 +1369,20 @@ async function loadInstances() {
     }
     instancesState.value = "ready";
   } catch {
+    if (disposed || location !== instanceLocation.value) return;
     instancesState.value = "unavailable";
   }
 }
 
 async function loadDeletedInstances() {
+  const location = instanceLocation.value;
   try {
-    deletedInstances.value = await invoke<LauncherInstance[]>("list_deleted_instances");
+    const list = await invoke<LauncherInstance[]>("list_deleted_instances", { location });
+    if (disposed || location !== instanceLocation.value) return;
+    deletedInstances.value = list;
     deletedInstancesError.value = "";
   } catch (error) {
+    if (disposed || location !== instanceLocation.value) return;
     deletedInstancesError.value = typeof error === "string" ? error : "读取实例回收区失败";
     showDeletedInstances.value = true;
   }
