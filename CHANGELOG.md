@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 修复整合包将仅供服务器使用的文件登记为已安装内容的问题。同一次内容或整合包安装共用下载客户端。
 - 安装中刷新启动器窗口后，队列保留任务名称和最近一次下载进度。
 - Fabric 和 Quilt 按版本号排序，优先推荐最新稳定版，保留测试版供手动选择。
 - 队列显示版本清单和资源索引已下载的字节数。安装面板和队列共用进度与速度显示，文件大小和导出报告统一使用 KiB、MiB。
@@ -23,6 +24,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Exclude server-only modpack files from the installed content list. Reuse one download client per content or modpack installation.
 - Restore the task name and latest download progress when reloading the launcher window during installation.
 - Recommend the newest stable Fabric or Quilt loader even when the catalog arrives out of order. Keep preview builds selectable.
 - Report downloaded bytes for version metadata and asset indexes. The install panel, queue and export report use consistent binary units.
