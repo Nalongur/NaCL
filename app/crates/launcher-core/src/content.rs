@@ -633,7 +633,6 @@ pub fn install_content(
             request.world_name.as_deref(),
         )?;
     }
-    save_manifest(&root, &manifest)?;
     list_instance_content(&request.instance_id)
 }
 
@@ -682,17 +681,13 @@ pub fn import_local_content(
             "实例中已存在同名文件 {file_name}"
         )));
     }
-    let temporary = destination.with_extension(format!("{extension}.importing"));
-    fs::copy(&request.source_path, &temporary)
-        .map_err(|source| io_error("复制本地内容文件", &temporary, source))?;
-    let sha1 = file_hash::<Sha1>(&temporary)?;
-    let sha512 = file_hash::<Sha512>(&temporary)?;
-    let size = fs::metadata(&temporary)
-        .map_err(|source| io_error("读取本地内容文件", &temporary, source))?
-        .len();
-    fs::rename(&temporary, &destination)
-        .map_err(|source| io_error("完成本地内容导入", &destination, source))?;
     let mut manifest = load_manifest(&root)?;
+    let staged = stage_content(&request.source_path, &destination_directory)?;
+    let sha1 = file_hash::<Sha1>(staged.as_ref())?;
+    let sha512 = file_hash::<Sha512>(staged.as_ref())?;
+    let size = fs::metadata(&staged)
+        .map_err(|source| io_error("读取本地内容文件", staged.as_ref(), source))?
+        .len();
     manifest.items.push(ManagedContent {
         id: format!(
             "local:{}:{}:{}",
@@ -718,10 +713,7 @@ pub fn import_local_content(
         diagnostics: Vec::new(),
         world_name: request.world_name.clone(),
     });
-    if let Err(error) = save_manifest(&root, &manifest) {
-        let _ = fs::remove_file(&destination);
-        return Err(error);
-    }
+    move_and_save(&root, &manifest, staged.as_ref(), &destination)?;
     list_instance_content(&request.instance_id)
 }
 
@@ -1179,46 +1171,36 @@ fn install_resolved_version(
     let destination_directory = content_directory(root, kind, world_name)?;
     fs::create_dir_all(&destination_directory)
         .map_err(|source| io_error("创建实例内容目录", &destination_directory, source))?;
-    let destination = destination_directory.join(&file_name);
     let cache_file = paths
         .downloads_dir
         .join("content")
         .join(format!("{}-{file_name}", version.id));
     download_verified(settings, &file, &cache_file)?;
 
-    if let Some(existing_index) = manifest.items.iter().position(|item| {
+    let existing_index = manifest.items.iter().position(|item| {
         item.project_id.as_ref() == Some(&version.project_id)
             && item.kind == kind
             && item.world_name.as_deref() == world_name
-    }) {
-        let existing = &manifest.items[existing_index];
-        let existing_path = if existing.enabled {
-            destination_directory.join(&existing.file_name)
+    });
+    let mut destination = destination_directory.join(&file_name);
+    let mut enabled = true;
+    let previous = if let Some(index) = existing_index {
+        let existing = &manifest.items[index];
+        safe_file_name(&existing.file_name)?;
+        enabled = existing.enabled;
+        let directory = if enabled {
+            destination_directory
         } else {
-            disabled_content_directory(root, existing)?.join(&existing.file_name)
+            let disabled = disabled_content_directory(root, existing)?;
+            fs::create_dir_all(&disabled)
+                .map_err(|e| io_error("创建禁用目录", &disabled, e))?;
+            destination = disabled.join(&file_name);
+            disabled
         };
-        if existing_path.exists() {
-            let backup = root.join(".nacl").join("backups").join(format!(
-                "{}-{}",
-                now_epoch_ms(),
-                existing.file_name
-            ));
-            if let Some(parent) = backup.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| io_error("创建内容备份目录", parent, error))?;
-            }
-            fs::rename(&existing_path, &backup)
-                .map_err(|error| io_error("备份旧内容文件", &existing_path, error))?;
-        }
-        manifest.items.remove(existing_index);
-    }
-    if destination.exists() {
-        return Err(ContentError::Incompatible(format!(
-            "实例中已存在同名文件 {file_name}"
-        )));
-    }
-    fs::copy(&cache_file, &destination)
-        .map_err(|source| io_error("安装内容文件", &destination, source))?;
+        Some(directory.join(&existing.file_name))
+    } else {
+        None
+    };
     let dependency_projects = version
         .dependencies
         .iter()
@@ -1241,7 +1223,7 @@ fn install_resolved_version(
         sha1: file.hashes.get("sha1").cloned(),
         sha512: file.hashes.get("sha512").cloned(),
         size: file.size,
-        enabled: true,
+        enabled,
         managed: true,
         installed_epoch_ms: now_epoch_ms(),
         dependencies: dependency_projects,
@@ -1249,6 +1231,65 @@ fn install_resolved_version(
         diagnostics: Vec::new(),
         world_name: world_name.map(str::to_string),
     });
+    let old = existing_index.map(|index| manifest.items.remove(index));
+    // Commit dependencies individually so a later failed download leaves a usable manifest.
+    if let Err(error) = replace_content(root, manifest, &cache_file, &destination, previous.as_deref()) {
+        manifest.items.pop();
+        if let (Some(index), Some(item)) = (existing_index, old) {
+            manifest.items.insert(index, item);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn stage_content(source: &Path, directory: &Path) -> Result<tempfile::TempPath, ContentError> {
+    let mut staged = NamedTempFile::new_in(directory)
+        .map_err(|e| io_error("创建内容临时文件", directory, e))?;
+    let mut input = fs::File::open(source).map_err(|e| io_error("读取内容文件", source, e))?;
+    io::copy(&mut input, staged.as_file_mut())
+        .and_then(|_| staged.as_file().sync_all())
+        .map_err(|e| io_error("暂存内容文件", staged.path(), e))?;
+    Ok(staged.into_temp_path())
+}
+
+fn replace_content(
+    root: &Path,
+    manifest: &ContentManifest,
+    cache: &Path,
+    destination: &Path,
+    previous: Option<&Path>,
+) -> Result<(), ContentError> {
+    let directory = destination.parent().ok_or_else(|| {
+        ContentError::UnsafePath(destination.display().to_string())
+    })?;
+    let staged = stage_content(cache, directory)?;
+    let Some(old) = previous else {
+        return move_and_save(root, manifest, staged.as_ref(), destination);
+    };
+    match fs::symlink_metadata(old) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(ContentError::UnsafePath(old.display().to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return move_and_save(root, manifest, staged.as_ref(), destination);
+        }
+        Err(e) => return Err(io_error("检查旧内容", old, e)),
+    }
+    if old != destination && destination.try_exists().map_err(|e| io_error("检查目标", destination, e))? {
+        return Err(ContentError::Incompatible(format!("实例中已存在同名文件 {}", destination.display())));
+    }
+    let backups = root.join(".nacl").join("backups");
+    fs::create_dir_all(&backups).map_err(|e| io_error("创建内容备份目录", &backups, e))?;
+    let backup = backups.join(format!("{}-{}", Uuid::new_v4(), old.file_name().unwrap_or_default().to_string_lossy()));
+    move_to_vacant_path(old, &backup).map_err(|e| io_error("备份旧内容文件", old, e))?;
+    if let Err(error) = move_and_save(root, manifest, staged.as_ref(), destination) {
+        if let Err(e) = move_to_vacant_path(&backup, old) {
+            return Err(io_error("还原旧内容文件", &backup, io::Error::new(
+                e.kind(), format!("{error}，回滚失败：{e}，请保留此备份"),
+            )));
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -2562,6 +2603,82 @@ mod tests {
             safe_file_name("sodium+1.21.jar").unwrap(),
             "sodium+1.21.jar"
         );
+    }
+
+    #[test]
+    fn cached_update_keeps_disabled_mod_inactive_and_persists_each_step() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = super::AppPaths::from_roots(root.join("roaming"), root.join("local"));
+        let cache = paths.downloads_dir.join("content");
+        fs::create_dir_all(&cache).unwrap();
+        let mut manifest = ContentManifest::default();
+        for (id, file) in [("first", "old.jar"), ("second", "new.jar")] {
+            let cached = cache.join(format!("{id}-{file}"));
+            fs::write(&cached, id).unwrap();
+            let version = serde_json::from_value(serde_json::json!({
+                "id": id, "project_id":"demo", "name":"demo", "version_number":id,
+                "version_type":"release", "date_published":"", "downloads":0,
+                "game_versions":[], "loaders":[], "dependencies":[],
+                "files":[{"filename":file, "primary":true, "size":id.len(),
+                    "url":"https://fixture.invalid/example.jar",
+                    "hashes":{"sha1":super::file_hash::<super::Sha1>(&cached).unwrap()}}]
+            })).unwrap();
+            super::install_resolved_version(
+                &paths, root, &super::DownloadSettings::default(), &mut manifest,
+                version, ContentKind::Mod, None,
+            ).unwrap();
+            let saved = super::load_manifest(root).unwrap();
+            assert_eq!(saved.items.len(), 1);
+            assert_eq!(saved.items[0].version_id.as_deref(), Some(id));
+            if id == "first" {
+                super::set_enabled_in(root, &mut manifest, &saved.items[0].id, false).unwrap();
+            } else {
+                assert!(!saved.items[0].enabled);
+                let disabled = super::disabled_content_directory(root, &saved.items[0]).unwrap();
+                assert_eq!(fs::read(disabled.join(file)).unwrap(), id.as_bytes());
+                assert!(!disabled.join("old.jar").exists());
+                assert_eq!(fs::read_dir(root.join("mods")).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn update_preserves_old_content_on_conflict_and_manifest_failure() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mods = root.join("mods");
+        fs::create_dir(&mods).unwrap();
+        let old = mods.join("old.jar");
+        let new = mods.join("new.jar");
+        let cache = root.join("cache");
+        fs::write(&cache, b"update").unwrap();
+        fs::write(&old, b"original").unwrap();
+        fs::write(&new, b"unrelated").unwrap();
+        let manifest = ContentManifest::default();
+        let replace = |dest: &std::path::Path, prior| {
+            super::replace_content(root, &manifest, &cache, dest, prior)
+        };
+        assert!(replace(&new, Some(&old)).is_err());
+        assert_eq!(fs::read(&new).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+        assert!(!root.join(".nacl/backups").exists());
+        fs::remove_file(&new).unwrap();
+        let path = super::manifest_path(root);
+        fs::create_dir_all(&path).unwrap();
+        for (dest, prior) in [(&new, None), (&new, Some(&old)), (&old, Some(&old))] {
+            assert!(replace(dest, prior.map(|p| p.as_path())).is_err());
+            assert_eq!(fs::read(&old).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&mods).unwrap().count(), 1);
+        }
+        fs::remove_dir(path).unwrap();
+        replace(&new, Some(&old)).unwrap();
+        assert_eq!(fs::read(new).unwrap(), b"update");
+        assert!(!old.exists());
+        let backup = fs::read_dir(root.join(".nacl/backups")).unwrap().next().unwrap().unwrap();
+        assert_eq!(fs::read(backup.path()).unwrap(), b"original");
     }
 
     #[test]
