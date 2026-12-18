@@ -1309,6 +1309,59 @@ mod tests {
     }
 
     #[test]
+    fn abrupt_exit_reclaims_stream_without_touching_checkpoint() {
+        use std::fs;
+        use std::process;
+
+        const CHILD: &str = "NACL_TEST_EXIT_DURING_FALLBACK";
+        const INTERRUPTED: i32 = 73;
+        if std::env::var_os(CHILD).is_some() {
+            let path = std::env::current_dir().unwrap().join("client.part");
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            let server = TestServer::start(test_data(65536), ServerMode::IgnoreRange);
+            download(
+                &test_client(),
+                DownloadRequest {
+                    url: &server.url,
+                    label: "client",
+                    expected_size: 65536,
+                    identity: "client",
+                    temporary_path: &path,
+                },
+                DownloadOptions {
+                    segment_connections: 1,
+                    ..test_options()
+                },
+                &|| DownloadControl::Running,
+                &|update| {
+                    if update.downloaded_bytes > 0 && update.active_connections > 0 {
+                        // Skip destructors, as when the launcher is terminated externally.
+                        process::exit(INTERRUPTED);
+                    }
+                },
+            )
+            .unwrap();
+            panic!("stream ended without reporting progress");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.part");
+        let state = super::resume_path(&path);
+        fs::write(&path, b"original").unwrap();
+        fs::write(&state, b"checkpoint").unwrap();
+        let status = process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .arg("abrupt_exit_reclaims_stream_without_touching_checkpoint")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(INTERRUPTED));
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        assert_eq!(fs::read(state).unwrap(), b"checkpoint");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn interrupted_stream_preserves_segments_until_a_complete_replacement() {
         let _guard = network_test_guard();
         let data = test_data(5 * 1024 * 1024 + 7);
