@@ -6,9 +6,13 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 新断点只保存下载地址摘要。恢复旧断点时迁移地址，检查分片总长度与资源标识，下载器的 HTTP 状态错误不再显示完整地址。
+- 切换目录后忽略旧版本清单响应。手动刷新失败时保留已有列表和搜索条件。
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Store a URL digest in new checkpoints, migrate matching legacy checkpoints and check segment totals and resource validators. HTTP status errors in the downloader omit URL paths and queries.
+- Ignore stale catalog responses after storage changes. Keep existing versions and search filters available when refresh fails.
 - Preserve completed segments while falling back to one connection. Restarting the same install can reuse matching segments after an interrupted fallback.
 - Installation controls and progress are scoped to each task. Modpack installs can be paused and resumed from the queue.
 - Retry corrupt version catalogs and keep the last valid cache when a refresh returns invalid data.
