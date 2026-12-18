@@ -1,6 +1,7 @@
 use crate::data::{load_or_create_settings, AppPaths, DataError, LauncherSettings, SettingsEdit};
 use crate::game_directory::GameDirectoryChoice;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -636,8 +637,10 @@ fn copy_tree(source: &Path, target: &Path, excluded: &[&Path], reuse: bool) -> I
     if !metadata.is_dir() || is_link(&metadata) {
         return Err(InstanceError::InvalidInstanceValue("复制来源必须是普通目录"));
     }
+    // Each world adds a session lock. Avoid scanning every world for each file.
+    let excluded: HashSet<&Path> = excluded.iter().copied().collect();
     for entry in walkdir::WalkDir::new(source).min_depth(1).follow_links(false).follow_root_links(false).into_iter()
-        .filter_entry(|entry| !excluded.iter().any(|path| entry.path() == *path))
+        .filter_entry(|entry| !excluded.contains(entry.path()))
     {
         let entry = entry.map_err(|error| io_error("读取复制来源", source, io::Error::other(error)))?;
         let metadata = fs::symlink_metadata(entry.path())
@@ -1714,10 +1717,22 @@ mod tests {
         assert_eq!(fs::read(&marker).unwrap(), b"unchanged");
         assert_eq!(list_instances_in(&paths).unwrap().len(), 1);
         drop(session);
+        let saves = world.parent().unwrap();
+        for index in 0..32 {
+            let other = saves.join(format!("World-{index}"));
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("session.lock"), b"session").unwrap();
+            fs::write(other.join("level.dat"), [index]).unwrap();
+        }
         let copy = duplicate_instance_in(&paths, &first.id).unwrap();
         let copied = copy.game_path(&paths).unwrap().join("saves").join("Live");
         assert_eq!(fs::read(copied.join("level.dat")).unwrap(), b"unchanged");
         assert!(!copied.join("session.lock").exists());
+        for index in 0..32 {
+            let other = copied.parent().unwrap().join(format!("World-{index}"));
+            assert!(!other.join("session.lock").exists());
+            assert_eq!(fs::read(other.join("level.dat")).unwrap(), [index]);
+        }
         delete_instance_in(&paths, &first.id).unwrap();
         restore_instance_in(&paths, &first.id).unwrap();
         assert_eq!(fs::read(marker).unwrap(), b"unchanged");
