@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 安装或补全 Fabric、Quilt 时，从 Maven 仓库获取清单缺失的依赖摘要，供下载和后续本地校验使用。复用下载缓存前核对标称大小。
 - 安装或补全托管实例时，若同编号的资源索引已有不同修订，新修订单独保存，保留其他实例正在使用的索引。
 - 重新校验或确认补全后清除旧报告，避免失败时仍显示上次成功的提示。取消确认时保留原报告。
 - 版本配置出现无效 UTF-8 编码时，文件校验会列出损坏项，托管实例可继续补全。外部版本的报告不再将文件标为可自动修复。
@@ -19,6 +20,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Use Maven checksums for Fabric and Quilt dependencies missing SHA-1 in the loader profile. Check declared file sizes before reusing cached downloads.
 - Keep different revisions of the same asset index in separate files when installing or repairing managed instances. Existing profiles retain their original index.
 - Clear outdated file checks and repair results on retry. Cancelling the confirmation keeps the previous report.
 - Report invalid UTF-8 in managed version metadata so repair can proceed. Mark issues in external versions as requiring the original launcher.
