@@ -9,11 +9,11 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use walkdir::WalkDir;
 
 mod probe;
@@ -314,12 +314,15 @@ where
         .binary
         .package;
 
-    let archive_file =
-        NamedTempFile::new_in(&paths.downloads_dir).map_err(|source| JavaError::Io {
-            action: "创建 Java 临时下载文件",
+    // The downloader may replace the file when switching transports. Own the
+    // directory so both the archive and its checkpoint have the same lifetime.
+    let download_dir =
+        TempDir::new_in(&paths.downloads_dir).map_err(|source| JavaError::Io {
+            action: "创建 Java 临时下载目录",
             path: paths.downloads_dir.clone(),
             source,
         })?;
+    let archive_path = download_dir.path().join("runtime.zip.part");
     downloader::download(
         &client,
         DownloadRequest {
@@ -327,7 +330,7 @@ where
             url: &package.link,
             expected_size: package.size,
             identity: &package.checksum,
-            temporary_path: archive_file.path(),
+            temporary_path: &archive_path,
         },
         DownloadOptions {
             segment_connections: download_settings.connections_per_download,
@@ -345,9 +348,9 @@ where
         error => JavaError::Download(error.to_string()),
     })?;
 
-    let mut downloaded_archive = archive_file.reopen().map_err(|source| JavaError::Io {
+    let mut downloaded_archive = fs::File::open(&archive_path).map_err(|source| JavaError::Io {
         action: "打开 Java 临时下载文件",
-        path: archive_file.path().to_path_buf(),
+        path: archive_path.clone(),
         source,
     })?;
     let mut hasher = Sha256::new();
@@ -357,7 +360,7 @@ where
             .read(&mut buffer)
             .map_err(|source| JavaError::Io {
                 action: "读取 Java 下载内容",
-                path: archive_file.path().to_path_buf(),
+                path: archive_path.clone(),
                 source,
             })?;
         if read == 0 {
@@ -375,12 +378,12 @@ where
         path: paths.runtimes_dir.clone(),
         source,
     })?;
-    let archive_reader = archive_file.reopen().map_err(|source| JavaError::Io {
-        action: "打开 Java 压缩包",
-        path: archive_file.path().to_path_buf(),
+    downloaded_archive.rewind().map_err(|source| JavaError::Io {
+        action: "定位已校验的 Java 压缩包",
+        path: archive_path,
         source,
     })?;
-    let mut archive = zip::ZipArchive::new(archive_reader)?;
+    let mut archive = zip::ZipArchive::new(downloaded_archive)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let relative = entry.enclosed_name().ok_or(JavaError::UnsafeArchiveEntry)?;

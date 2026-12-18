@@ -187,7 +187,6 @@ where
                 });
             }
             Err(error) if error.permits_streaming_fallback() => {
-                cleanup_partial_state(request.temporary_path);
                 progress(TransferUpdate {
                     downloaded_bytes: 0,
                     speed_bytes_per_second: 0,
@@ -199,8 +198,50 @@ where
         }
     }
 
+    let state_path = resume_path(request.temporary_path);
+    if !state_path
+        .try_exists()
+        .map_err(|e| io_error("检查断点", &state_path, e))?
+    {
+        return stream_with_retries(client, &request, options, control, progress);
+    }
+
+    // A previous segmented attempt owns both files. Never truncate its data
+    // while trying a different transport, even after a failed range probe.
+    let path = request.temporary_path;
+    let parent = path
+        .parent()
+        .ok_or_else(|| DownloadError::State("缺少下载目录".into()))?;
+    let staged = tempfile::Builder::new()
+        .suffix(".part")
+        .tempfile_in(parent)
+        .map_err(|e| io_error("创建回退下载文件", path, e))?
+        .into_temp_path();
+    let stream = DownloadRequest {
+        temporary_path: &staged,
+        ..request
+    };
+    let result = stream_with_retries(client, &stream, options, control, progress)?;
+    fs::remove_file(&state_path).map_err(|e| io_error("清理旧断点", &state_path, e))?;
+    staged
+        .persist(path)
+        .map_err(|e| io_error("替换分片临时文件", path, e.error))?;
+    Ok(result)
+}
+
+fn stream_with_retries<F, C>(
+    client: &Client,
+    request: &DownloadRequest<'_>,
+    options: DownloadOptions,
+    control: &C,
+    progress: &F,
+) -> Result<DownloadOutcome, DownloadError>
+where
+    F: Fn(TransferUpdate) + Sync,
+    C: Fn() -> DownloadControl + Sync,
+{
     for attempt in 0..=options.retry_count {
-        match streaming_download(client, &request, options, control, progress) {
+        match streaming_download(client, request, options, control, progress) {
             Ok(bytes) => return Ok(DownloadOutcome {
                 downloaded_bytes: bytes,
                 engine: DownloadEngine::Streaming,
@@ -225,6 +266,12 @@ pub fn cleanup_partial_state(temporary: &Path) {
     let _ = fs::remove_file(resume_path(temporary));
 }
 
+pub(crate) fn cleanup_unresumable(temporary: &Path) {
+    if !resume_path(temporary).is_file() {
+        let _ = fs::remove_file(temporary);
+    }
+}
+
 fn segmented_download<F, C>(
     client: &Client,
     request: &DownloadRequest<'_>,
@@ -247,17 +294,18 @@ where
     let piece_size = choose_piece_size(probe.total_size, connection_count);
     let pieces = build_pieces(probe.total_size, piece_size);
     let state_path = resume_path(request.temporary_path);
-    let mut state = load_compatible_state(&state_path, request, &probe, piece_size, pieces.len())?
-        .unwrap_or_else(|| ResumeState {
-            schema_version: 1,
-            url: request.url.to_string(),
-            identity: request.identity.to_string(),
-            total_size: probe.total_size,
-            piece_size,
-            completed: vec![false; pieces.len()],
-            etag: probe.etag.clone(),
-            last_modified: probe.last_modified.clone(),
-        });
+    let previous = load_compatible_state(&state_path, request, &probe, piece_size, pieces.len())?;
+    let initialize = previous.is_none();
+    let mut state = previous.unwrap_or_else(|| ResumeState {
+        schema_version: 1,
+        url: request.url.to_string(),
+        identity: request.identity.to_string(),
+        total_size: probe.total_size,
+        piece_size,
+        completed: vec![false; pieces.len()],
+        etag: probe.etag.clone(),
+        last_modified: probe.last_modified.clone(),
+    });
 
     if !request.temporary_path.is_file()
         || fs::metadata(request.temporary_path)
@@ -272,6 +320,9 @@ where
             .map_err(|source| io_error("预分配分片临时文件", request.temporary_path, source))?;
         file.sync_all()
             .map_err(|source| io_error("同步分片临时文件", request.temporary_path, source))?;
+        save_state(&state_path, &state)?;
+    } else if initialize {
+        // Invalidate stale completion bits before writing into a same-size file.
         save_state(&state_path, &state)?;
     }
 
@@ -1214,6 +1265,76 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_stream_preserves_segments_until_a_complete_replacement() {
+        let _guard = network_test_guard();
+        let data = test_data(5 * 1024 * 1024 + 7);
+        for connections in [1, 4] {
+            let server = TestServer::start(data.clone(), ServerMode::DisconnectFirstStream);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("client.part");
+            let state = super::resume_path(&path);
+            let mut original = data.clone();
+            let piece_size = choose_piece_size(data.len() as u64, 4);
+            original[piece_size as usize..].fill(0);
+            std::fs::write(&path, &original).unwrap();
+            save_state(
+                &state,
+                &ResumeState {
+                    schema_version: 1,
+                    url: server.url.clone(),
+                    identity: "client".into(),
+                    total_size: data.len() as u64,
+                    piece_size,
+                    completed: build_pieces(data.len() as u64, piece_size)
+                        .iter()
+                        .map(|p| p.index == 0)
+                        .collect(),
+                    etag: Some("\"nacl-test-v1\"".into()),
+                    last_modified: None,
+                },
+            )
+            .unwrap();
+            let checkpoint = std::fs::read(&state).unwrap();
+            let request = DownloadRequest {
+                label: "client",
+                url: &server.url,
+                expected_size: data.len() as u64,
+                identity: "client",
+                temporary_path: &path,
+            };
+            let options = DownloadOptions {
+                segment_connections: connections,
+                retry_count: 0,
+                ..test_options()
+            };
+            let attempt = || {
+                download(
+                    &test_client(),
+                    request.clone(),
+                    options,
+                    &|| DownloadControl::Running,
+                    &|_| {},
+                )
+            };
+            assert!(attempt().is_err());
+            super::cleanup_unresumable(&path);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                original.len() as u64
+            );
+            assert!(std::fs::read(&path).unwrap() == original);
+            assert_eq!(std::fs::read(&state).unwrap(), checkpoint);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            assert_eq!(attempt().unwrap().engine, DownloadEngine::Streaming);
+            assert!(std::fs::read(&path).unwrap() == data);
+            assert!(!state.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            super::cleanup_unresumable(&path);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn resumes_only_incomplete_pieces() {
         let _guard = network_test_guard();
         let data = test_data(5 * 1024 * 1024 + 7);
@@ -1423,7 +1544,14 @@ mod tests {
             },
             test_options(),
             &|| DownloadControl::Running,
-            &|_| {},
+            &|update| {
+                if update.downloaded_bytes == 0 {
+                    let bytes = std::fs::read(super::resume_path(&temporary)).unwrap();
+                    let current: ResumeState = serde_json::from_slice(&bytes).unwrap();
+                    assert!(!current.completed.iter().any(|done| *done));
+                    assert_eq!(current.etag.as_deref(), Some("\"nacl-test-v2\""));
+                }
+            },
         )
         .unwrap();
         assert_eq!(std::fs::read(temporary).unwrap(), data);

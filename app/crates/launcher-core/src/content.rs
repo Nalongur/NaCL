@@ -1450,16 +1450,18 @@ where
         &|_| {},
     )
     .map_err(|error| match error {
-        downloader::DownloadError::Cancelled => ContentError::Cancelled,
-        error => ContentError::Network(error.to_string()),
+        downloader::DownloadError::Cancelled => {
+            downloader::cleanup_partial_state(&temporary);
+            ContentError::Cancelled
+        }
+        error => {
+            downloader::cleanup_unresumable(&temporary);
+            ContentError::Network(error.to_string())
+        }
     })?;
     if !verify_file(&temporary, file)? {
         downloader::cleanup_partial_state(&temporary);
         return Err(ContentError::ChecksumMismatch(file.filename.clone()));
-    }
-    if destination.exists() {
-        fs::remove_file(destination)
-            .map_err(|source| io_error("替换内容缓存文件", destination, source))?;
     }
     fs::rename(&temporary, destination)
         .map_err(|source| io_error("完成内容下载", destination, source))?;

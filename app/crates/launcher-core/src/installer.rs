@@ -1373,11 +1373,6 @@ where
                     progress(DownloadUpdate::default());
                     continue;
                 }
-                if download.destination.is_file() {
-                    fs::remove_file(&download.destination).map_err(|source| {
-                        io_error("替换旧下载文件", &download.destination, source)
-                    })?;
-                }
                 fs::rename(&temporary, &download.destination)
                     .map_err(|source| io_error("完成下载", &download.destination, source))?;
                 progress(DownloadUpdate {
@@ -1394,7 +1389,7 @@ where
                 return Err(InstallError::Cancelled);
             }
             Err(error) => {
-                downloader::cleanup_partial_state(&temporary);
+                downloader::cleanup_unresumable(&temporary);
                 progress(DownloadUpdate::default());
                 return Err(error);
             }
