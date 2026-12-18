@@ -586,21 +586,43 @@ pub(crate) fn write_version_files(
     instance: &InstanceConfig,
     target: &Path,
 ) -> InstanceResult<()> {
-    let name = instance.version_name()?;
     let profile = instance.cached_profile();
     let metadata = paths.versions_dir.join(format!("{profile}.json"));
-    let raw = fs::read(&metadata).map_err(|source| io_error("读取启动配置", &metadata, source))?;
-    let mut json: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|source| InstanceError::InvalidConfig { path: metadata.clone(), source })?;
-    let object = json.as_object_mut().ok_or(InstanceError::InvalidConfigStructure(metadata))?;
-    // NaCL's cached loader profile already contains the base game's arguments and libraries.
-    object.remove("inheritsFrom");
-    object.remove("jar");
-    object.insert("id".into(), serde_json::Value::String(name.to_owned()));
     let client = paths.versions_dir.join(format!("{profile}.jar"));
     let client = if client.is_file() { client } else { paths.versions_dir.join(format!("{}.jar", instance.game_version)) };
+    publish_version_files(instance, target, metadata, &client, true)
+}
+
+fn publish_version_files(
+    instance: &InstanceConfig,
+    target: &Path,
+    metadata: PathBuf,
+    client: &Path,
+    from_cache: bool,
+) -> InstanceResult<()> {
+    let name = instance.version_name()?;
+    for path in [metadata.as_path(), client] {
+        let info = fs::symlink_metadata(path).map_err(|e| io_error("检查版本文件", path, e))?;
+        if !info.is_file() || is_link(&info) {
+            return Err(InstanceError::InvalidInstanceValue("版本配置和客户端必须是普通文件"));
+        }
+    }
+    let mut json: serde_json::Value = if from_cache {
+        let raw = fs::read(&metadata).map_err(|source| io_error("读取启动配置", &metadata, source))?;
+        serde_json::from_slice(&raw)
+            .map_err(|source| InstanceError::InvalidConfig { path: metadata.clone(), source })?
+    } else {
+        crate::game_directory::read_profile_file(&metadata).map_err(InstanceError::External)?
+    };
+    let object = json.as_object_mut().ok_or(InstanceError::InvalidConfigStructure(metadata))?;
+    if from_cache {
+        // Cached loader profiles already contain the base game's arguments and libraries.
+        object.remove("inheritsFrom");
+        object.remove("jar");
+    }
+    object.insert("id".into(), serde_json::Value::String(name.to_owned()));
     let jar = target.join(format!("{name}.jar"));
-    copy_file_atomically(&client, &jar)?;
+    copy_file_atomically(client, &jar)?;
     let ini = target.join("PCL").join("Setup.ini");
     if !ini.exists() {
         let pcl = target.join("PCL");
@@ -1031,7 +1053,12 @@ pub fn duplicate_instance_in(
             copy_tree(&legacy_state, &state, &[&legacy_state.join("natives")], false)?;
         }
         if duplicate.installation.state == InstallationState::Ready {
-            write_version_files(paths, &duplicate, game_staging.path())?;
+            if is_legacy {
+                write_version_files(paths, &duplicate, game_staging.path())?;
+            } else {
+                let client = metadata.with_extension("jar");
+                publish_version_files(&duplicate, game_staging.path(), metadata, &client, false)?;
+            }
         }
         let game_destination = versions.join(duplicate.version_name()?);
         let config_path = staging_dir.join("instance.json");
@@ -1583,6 +1610,56 @@ mod tests {
                 .starts_with(".create-")));
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    fn installed_fixture(profile: &[u8]) -> (PathBuf, AppPaths, InstanceConfig, PathBuf) {
+        let (root, paths) = temporary_paths();
+        let mut original = create_instance_in(
+            &paths,
+            CreateInstanceRequest {
+                name: "Local".into(),
+                game_version: "1.21.1".into(),
+            },
+        )
+        .unwrap();
+        let source = original.game_path(&paths).unwrap();
+        fs::write(source.join("Local.json"), profile).unwrap();
+        fs::write(source.join("Local.jar"), b"installed client").unwrap();
+        original.installation.state = super::InstallationState::Ready;
+        let config = paths.instances_dir.join(&original.id).join("instance.json");
+        fs::write(config, serde_json::to_vec(&original).unwrap()).unwrap();
+        (root, paths, original, source)
+    }
+
+    #[test]
+    fn ready_copy_preserves_installed_profile_and_client_without_cache() {
+        let profile = br#"{"id":"Local","mainClass":"example.Local","custom":42}"#;
+        let (root, paths, original, source) = installed_fixture(profile);
+
+        let copy = duplicate_instance_in(&paths, &original.id).unwrap();
+        let dir = copy.game_path(&paths).unwrap();
+        let name = copy.version_name().unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(format!("{name}.json"))).unwrap()).unwrap();
+        assert_eq!(metadata["id"], name);
+        assert_eq!(metadata["custom"], 42);
+        assert_eq!(fs::read(dir.join(format!("{name}.jar"))).unwrap(), b"installed client");
+        assert_eq!(fs::read(source.join("Local.json")).unwrap(), profile);
+        assert!(!dir.join("Local.jar").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_installed_profile_cannot_publish_a_partial_copy() {
+        let (root, paths, original, source) = installed_fixture(br#"{"mainClass":"missing.id"}"#);
+        let save = source.join("saves/Fixture/level.dat");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"unchanged").unwrap();
+        assert!(duplicate_instance_in(&paths, &original.id).is_err());
+        assert_eq!(list_instances_in(&paths).unwrap(), vec![original]);
+        assert_eq!(fs::read_dir(paths.minecraft_root.join("versions")).unwrap().count(), 1);
+        assert_eq!(fs::read(save).unwrap(), b"unchanged");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

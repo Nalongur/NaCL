@@ -104,9 +104,13 @@ fn version_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
 fn read_profile(root: &Path, name: &str) -> Result<serde_json::Value, String> {
     let dir = version_dir(root, name)?;
     let path = regular_inside(root, &dir.join(format!("{name}.json")))?;
+    read_profile_file(&path)
+}
+
+pub(crate) fn read_profile_file(path: &Path) -> Result<serde_json::Value, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)
+    std::fs::File::open(path)
         .map_err(|e| e.to_string())?
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
