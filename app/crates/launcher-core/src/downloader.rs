@@ -4,6 +4,7 @@ use reqwest::header::{
     RANGE,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -135,7 +136,9 @@ impl std::error::Error for DownloadError {}
 #[serde(rename_all = "camelCase")]
 struct ResumeState {
     schema_version: u8,
-    url: String,
+    // Schema 1 stored the literal URL. Migrate it before persisting any state.
+    #[serde(alias = "url")]
+    url_sha256: String,
     identity: String,
     total_size: u64,
     piece_size: u64,
@@ -329,10 +332,12 @@ where
     let pieces = build_pieces(probe.total_size, piece_size);
     let state_path = resume_path(request.temporary_path);
     let previous = load_compatible_state(&state_path, request, &probe, piece_size, pieces.len())?;
-    let initialize = previous.is_none();
+    let initialize = previous
+        .as_ref()
+        .is_none_or(|state| state.schema_version == 1);
     let mut state = previous.unwrap_or_else(|| ResumeState {
-        schema_version: 1,
-        url: request.url.to_string(),
+        schema_version: 2,
+        url_sha256: url_digest(request.url),
         identity: request.identity.to_string(),
         total_size: probe.total_size,
         piece_size,
@@ -341,20 +346,25 @@ where
         last_modified: probe.last_modified.clone(),
     });
 
+    if state.schema_version == 1 {
+        state.schema_version = 2;
+        state.url_sha256 = url_digest(request.url);
+    }
     if !request.temporary_path.is_file()
         || fs::metadata(request.temporary_path)
             .map_err(|source| io_error("读取临时文件", request.temporary_path, source))?
             .len()
             != probe.total_size
     {
+        // Persist the empty bitmap before the old file can change length.
         state.completed.fill(false);
+        save_state(&state_path, &state)?;
         let file = File::create(request.temporary_path)
             .map_err(|source| io_error("创建分片临时文件", request.temporary_path, source))?;
         file.set_len(probe.total_size)
             .map_err(|source| io_error("预分配分片临时文件", request.temporary_path, source))?;
         file.sync_all()
             .map_err(|source| io_error("同步分片临时文件", request.temporary_path, source))?;
-        save_state(&state_path, &state)?;
     } else if initialize {
         // Invalidate stale completion bits before writing into a same-size file.
         save_state(&state_path, &state)?;
@@ -395,12 +405,7 @@ where
     let active = Arc::new(AtomicU64::new(0));
     let transfer_rate = Arc::new(Mutex::new(TransferRate::new()));
     let limiter = Arc::new(RateLimiter::new(options.speed_limit_kib_per_second));
-    let validator = probe
-        .etag
-        .as_deref()
-        .filter(|etag| is_strong_entity_tag(etag))
-        .or(probe.last_modified.as_deref())
-        .map(str::to_owned);
+    let probe = &probe;
 
     progress(TransferUpdate {
         downloaded_bytes: completed_bytes,
@@ -421,7 +426,6 @@ where
             let active = Arc::clone(&active);
             let transfer_rate = Arc::clone(&transfer_rate);
             let limiter = Arc::clone(&limiter);
-            let validator = validator.clone();
             scope.spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let piece = {
@@ -436,7 +440,7 @@ where
                         client,
                         request,
                         piece,
-                        validator.as_deref(),
+                        probe,
                         options.retry_count,
                         control,
                         &file,
@@ -449,13 +453,16 @@ where
                     active.fetch_sub(1, Ordering::Relaxed);
                     match result {
                         Ok(()) => {
-                            let save_result = {
-                                let mut state = state
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                state.completed[piece.index] = true;
-                                save_state(state_path_ref, &state)
-                            };
+                            let save_result = file
+                                .sync_data()
+                                .map_err(|e| io_error("同步已完成分片", request.temporary_path, e))
+                                .and_then(|_| {
+                                    let mut state = state
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    state.completed[piece.index] = true;
+                                    save_state(state_path_ref, &state)
+                                });
                             if let Err(error) = save_result {
                                 record_first_error(&first_error, &stop, error);
                                 return;
@@ -502,7 +509,7 @@ fn download_piece<F, C>(
     client: &Client,
     request: &DownloadRequest<'_>,
     piece: Piece,
-    validator: Option<&str>,
+    probe: &ProbeResult,
     retry_count: u8,
     control: &C,
     file: &File,
@@ -523,17 +530,22 @@ where
             .get(request.url)
             .header(ACCEPT_ENCODING, "identity")
             .header(RANGE, format!("bytes={}-{}", piece.start, piece.end));
+        let validator = probe
+            .etag
+            .as_deref()
+            .filter(|etag| is_strong_entity_tag(etag))
+            .or(probe.last_modified.as_deref());
         if let Some(validator) = validator.and_then(|value| HeaderValue::from_str(value).ok()) {
             request_builder = request_builder.header(IF_RANGE, validator);
         }
         let response = match request_builder.send() {
             Ok(response) => response,
             Err(error) => {
-                last_error = Some(DownloadError::Network(error.to_string()));
+                last_error = Some(DownloadError::Network(error.without_url().to_string()));
                 continue;
             }
         };
-        let mut response = match validate_piece_response(response, piece) {
+        let mut response = match validate_piece_response(response, piece, probe) {
             Ok(response) => response,
             Err(error) => {
                 last_error = Some(error);
@@ -613,10 +625,10 @@ where
         .get(request.url)
         .header(ACCEPT_ENCODING, "identity")
         .send()
-        .map_err(|error| DownloadError::Network(error.to_string()))?;
+        .map_err(|error| DownloadError::Network(error.without_url().to_string()))?;
     if !response.status().is_success() {
         return Err(DownloadError::HttpStatus {
-            url: request.url.to_string(),
+            url: response.url().origin().ascii_serialization(),
             status: response.status().as_u16(),
         });
     }
@@ -677,7 +689,7 @@ fn probe_range_support(client: &Client, url: &str) -> Result<ProbeResult, Downlo
         .header(ACCEPT_ENCODING, "identity")
         .header(RANGE, "bytes=0-0")
         .send()
-        .map_err(|error| DownloadError::Network(error.to_string()))?;
+        .map_err(|error| DownloadError::Network(error.without_url().to_string()))?;
     if response.status().as_u16() != 206 {
         return Err(DownloadError::UnsupportedRange(format!(
             "探测请求返回 HTTP {}",
@@ -697,7 +709,11 @@ fn probe_range_support(client: &Client, url: &str) -> Result<ProbeResult, Downlo
     })
 }
 
-fn validate_piece_response(response: Response, piece: Piece) -> Result<Response, DownloadError> {
+fn validate_piece_response(
+    response: Response,
+    piece: Piece,
+    probe: &ProbeResult,
+) -> Result<Response, DownloadError> {
     if response.status().as_u16() != 206 {
         return Err(DownloadError::UnsupportedRange(format!(
             "分片请求返回 HTTP {}",
@@ -706,8 +722,17 @@ fn validate_piece_response(response: Response, piece: Piece) -> Result<Response,
     }
     let content_range = header_string(&response, CONTENT_RANGE)
         .ok_or_else(|| DownloadError::InvalidContentRange("缺少响应头".to_string()))?;
-    let (start, end, _) = parse_content_range(&content_range)?;
-    if start != piece.start || end != piece.end {
+    for (name, expected) in [(ETAG, &probe.etag), (LAST_MODIFIED, &probe.last_modified)] {
+        if let (Some(expected), Some(actual)) = (expected, response.headers().get(name)) {
+            if expected.as_bytes() != actual.as_bytes() {
+                return Err(DownloadError::UnsupportedRange(
+                    "下载期间资源标识发生变化".into(),
+                ));
+            }
+        }
+    }
+    let (start, end, total) = parse_content_range(&content_range)?;
+    if start != piece.start || end != piece.end || total != probe.total_size {
         return Err(DownloadError::InvalidContentRange(content_range));
     }
     if let Some(length) = response
@@ -775,6 +800,10 @@ fn build_pieces(total_size: u64, piece_size: u64) -> Vec<Piece> {
         .collect()
 }
 
+fn url_digest(url: &str) -> String {
+    format!("{:x}", Sha256::digest(url.as_bytes()))
+}
+
 fn load_compatible_state(
     path: &Path,
     request: &DownloadRequest<'_>,
@@ -794,8 +823,12 @@ fn load_compatible_state(
         Err(_) => return Ok(None),
     };
     let validator_matches = state.etag == probe.etag && state.last_modified == probe.last_modified;
-    let matches = state.schema_version == 1
-        && state.url == request.url
+    let url_matches = match state.schema_version {
+        1 => state.url_sha256 == request.url,
+        2 => state.url_sha256 == url_digest(request.url),
+        _ => false,
+    };
+    let matches = url_matches
         && state.identity == request.identity
         && state.total_size == probe.total_size
         && state.piece_size == piece_size
@@ -991,6 +1024,9 @@ mod tests {
     enum ServerMode {
         Range,
         RangeWithChangedEtag,
+        PieceEtagChanged,
+        PieceTotalChanged,
+        Forbidden,
         DisconnectFirstPiece,
         DisconnectFirstStream,
         IgnoreRange,
@@ -1099,11 +1135,18 @@ mod tests {
             (
                 ServerMode::Range
                 | ServerMode::RangeWithChangedEtag
+                | ServerMode::PieceEtagChanged
+                | ServerMode::PieceTotalChanged
                 | ServerMode::DisconnectFirstPiece,
                 Some(range),
             ) => {
                 let (start, end) = parse_request_range(range, data.len() as u64);
-                let etag = if matches!(mode, ServerMode::RangeWithChangedEtag) {
+                let piece_request = range != "bytes=0-0";
+                let total = data.len()
+                    + usize::from(piece_request && matches!(mode, ServerMode::PieceTotalChanged));
+                let etag = if matches!(mode, ServerMode::RangeWithChangedEtag)
+                    || (piece_request && matches!(mode, ServerMode::PieceEtagChanged))
+                {
                     "\"nacl-test-v2\""
                 } else {
                     "\"nacl-test-v1\""
@@ -1128,7 +1171,7 @@ mod tests {
                     &[
                         (
                             "Content-Range",
-                            format!("bytes {start}-{end}/{}", data.len()),
+                            format!("bytes {start}-{end}/{total}"),
                         ),
                         ("ETag", etag.to_string()),
                     ],
@@ -1141,6 +1184,7 @@ mod tests {
                 &[("Content-Range", format!("bytes 1-1/{}", data.len()))],
                 &data[1..2],
             ),
+            (ServerMode::Forbidden, _) => send_response(&mut stream, "403 Forbidden", &[], &[]),
             _ => send_response(&mut stream, "200 OK", &[], data),
         }
     }
@@ -1377,8 +1421,8 @@ mod tests {
             save_state(
                 &state,
                 &ResumeState {
-                    schema_version: 1,
-                    url: server.url.clone(),
+                    schema_version: 2,
+                    url_sha256: super::url_digest(&server.url),
                     identity: "client".into(),
                     total_size: data.len() as u64,
                     piece_size,
@@ -1445,20 +1489,17 @@ mod tests {
         let file = std::fs::File::create(&temporary).unwrap();
         file.set_len(data.len() as u64).unwrap();
         super::write_all_at(&file, &data[..piece_size as usize], 0).unwrap();
-        save_state(
-            &super::resume_path(&temporary),
-            &ResumeState {
-                schema_version: 1,
-                url: server.url.clone(),
-                identity: "resume-v1".to_string(),
-                total_size: data.len() as u64,
-                piece_size,
-                completed: pieces.iter().map(|piece| piece.index == 0).collect(),
-                etag: Some("\"nacl-test-v1\"".to_string()),
-                last_modified: None,
-            },
-        )
-        .unwrap();
+        let legacy = serde_json::json!({
+            "schemaVersion": 1,
+            "url": server.url,
+            "identity": "resume-v1",
+            "totalSize": data.len(),
+            "pieceSize": piece_size,
+            "completed": pieces.iter().map(|piece| piece.index == 0).collect::<Vec<_>>(),
+            "etag": "\"nacl-test-v1\"",
+            "lastModified": null,
+        });
+        std::fs::write(super::resume_path(&temporary), legacy.to_string()).unwrap();
 
         segmented_download(
             &test_client(),
@@ -1471,7 +1512,15 @@ mod tests {
             },
             test_options(),
             &|| DownloadControl::Running,
-            &|_| {},
+            &|update| {
+                if update.downloaded_bytes == piece_size {
+                    let bytes = std::fs::read(super::resume_path(&temporary)).unwrap();
+                    let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(state["schemaVersion"], 2);
+                    assert_eq!(state["urlSha256"], super::url_digest(&server.url));
+                    assert!(state.get("url").is_none());
+                }
+            },
         )
         .unwrap();
         assert_eq!(std::fs::read(temporary).unwrap(), data);
@@ -1607,6 +1656,120 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_piece_headers_force_a_clean_stream() {
+        let _guard = network_test_guard();
+        for mode in [ServerMode::PieceEtagChanged, ServerMode::PieceTotalChanged] {
+            let data = test_data(65536);
+            let server = TestServer::start(data.clone(), mode);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("client.part");
+            let result = download(
+                &test_client(),
+                DownloadRequest {
+                    label: "client",
+                    url: &server.url,
+                    expected_size: data.len() as u64,
+                    identity: "client",
+                    temporary_path: &path,
+                },
+                test_options(),
+                &|| DownloadControl::Running,
+                &|_| {},
+            )
+            .unwrap();
+            assert_eq!(result.engine, DownloadEngine::Streaming);
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            assert!(!super::resume_path(&path).exists());
+        }
+    }
+
+    #[test]
+    fn failed_checkpoint_reset_leaves_short_file_untouched() {
+        let _guard = network_test_guard();
+        let server = TestServer::start(test_data(65536), ServerMode::Range);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.part");
+        std::fs::write(&path, b"short").unwrap();
+        std::fs::create_dir(super::resume_path(&path)).unwrap();
+        let result = segmented_download(
+            &test_client(),
+            &DownloadRequest {
+                label: "client",
+                url: &server.url,
+                expected_size: 65536,
+                identity: "client",
+                temporary_path: &path,
+            },
+            test_options(),
+            &|| DownloadControl::Running,
+            &|_| {},
+        );
+        assert!(matches!(result, Err(super::DownloadError::Io { .. })));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 5);
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+    }
+
+    #[test]
+    fn http_errors_omit_signed_paths_and_queries() {
+        let _guard = network_test_guard();
+        let server = TestServer::start(vec![], ServerMode::Forbidden);
+        let dir = tempfile::tempdir().unwrap();
+        let error = download(
+            &test_client(),
+            DownloadRequest {
+                label: "client",
+                url: &format!("{}/private-path?signature=fixture-value", server.url),
+                expected_size: 1024,
+                identity: "client",
+                temporary_path: &dir.path().join("client.part"),
+            },
+            test_options(),
+            &|| DownloadControl::Running,
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("403"));
+        for message in [error.to_string(), format!("{error:?}")] {
+            assert!(!message.contains("fixture-value"));
+            assert!(!message.contains("private-path"));
+        }
+    }
+
+    #[test]
+    fn checkpoint_keeps_signed_url_private() {
+        let _guard = network_test_guard();
+        let server = TestServer::start(test_data(65536), ServerMode::Range);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.part");
+        let url = format!("{}?signature=fixture-value", server.url);
+        let checked = AtomicBool::new(false);
+        segmented_download(
+            &test_client(),
+            &DownloadRequest {
+                label: "client",
+                url: &url,
+                expected_size: 65536,
+                identity: "client",
+                temporary_path: &path,
+            },
+            test_options(),
+            &|| DownloadControl::Running,
+            &|update| {
+                if update.downloaded_bytes == 0 {
+                    let raw = std::fs::read_to_string(super::resume_path(&path)).unwrap();
+                    assert!(!raw.contains("fixture-value"));
+                    let state: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    assert!(state.get("url").is_none());
+                    assert_eq!(state["urlSha256"].as_str().unwrap().len(), 64);
+                    checked.store(true, Ordering::Release);
+                }
+            },
+        )
+        .unwrap();
+        assert!(checked.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn changed_etag_invalidates_completed_piece_state() {
         let _guard = network_test_guard();
         let data = test_data(5 * 1024 * 1024 + 13);
@@ -1621,8 +1784,8 @@ mod tests {
         save_state(
             &super::resume_path(&temporary),
             &ResumeState {
-                schema_version: 1,
-                url: server.url.clone(),
+                schema_version: 2,
+                url_sha256: super::url_digest(&server.url),
                 identity: "etag-v1".to_string(),
                 total_size: data.len() as u64,
                 piece_size,
