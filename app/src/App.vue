@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createAccounts } from "./modules/accounts";
+import { createLaunchSession } from "./modules/launchSession";
 import { createSettingsStore } from "./modules/settings";
 import { createStorageController } from "./modules/storage";
 import { createStorageRecovery } from "./modules/storageRecovery";
@@ -40,8 +41,6 @@ import type {
   LogFile,
   MinecraftVersion,
   MemoryReport,
-  LaunchResult,
-  GameExited,
   Page,
   SettingsSection,
   StorageReport,
@@ -234,13 +233,13 @@ const {
   useOfflineAccount, useMicrosoftAccount, skinLayerStyle, saveOfflineProfile,
   loadAccounts,
 } = accounts;
-const launchState = ref<"idle" | "preparing" | "running">("idle");
-const launchedInstanceId = ref<string | null>(null);
-const launchError = ref("");
-const failureLogSection = ref<LogSection>("launcher");
-const launchWarning = ref("");
-const lastLaunch = ref<(LaunchResult & { instanceName: string }) | null>(null);
-const lastExitCode = ref<number | null>(null);
+const launchSession = createLaunchSession({
+  invoke, confirm, selection: () => selectedInstance.value, identity: () => launchIdentity.value,
+  showWarnings: () => launcherSettings.value.compatibilityWarnings, refreshLogs: loadLogs,
+});
+const {
+  launchState, launchedInstanceId, launchError, failureLogSection, launchWarning, lastLaunch, lastExitCode,
+} = launchSession;
 const requiredJavaMajor = computed(() => {
   const match = launchError.value.match(/Java\s+(\d+)/i);
   return match ? Number(match[1]) : null;
@@ -674,66 +673,10 @@ function beginAddInstance() {
   versionSearch.value = "";
 }
 
-async function startSelectedGame() {
-  const instance = selectedInstance.value;
-  if (!instance || instance.installation.state !== "ready") return;
-  if (accountBusy.value || launchState.value !== "idle") return;
-  const identity = launchIdentity.value;
-  if (!identity) {
-    openOfflineEditor();
-    return;
-  }
-
-  launchState.value = "preparing";
-  launchedInstanceId.value = instance.id;
-  launchError.value = "";
-  failureLogSection.value = "launcher";
-  launchWarning.value = "";
-  const stillSelected = () => !disposed && selectedInstance.value === instance;
-  function cancelLaunch() {
-    launchState.value = "idle";
-    launchedInstanceId.value = null;
-    launchWarning.value = disposed ? "" : "已取消本次启动，请确认当前实例后重新启动";
-  }
-  try {
-    // Optional warnings never replace the definitive launch validation or failure handling.
-    const warnings = await invoke<string[]>("launch_preflight", { instanceId: instance.id }).catch(() => {
-      launchWarning.value = "兼容性预检未完成，将继续执行启动校验";
-      return [];
-    });
-    if (!stillSelected()) return cancelLaunch();
-    if (launcherSettings.value.compatibilityWarnings && warnings.length
-      && !await confirm(`${warnings.join("\n")}\n仍要启动游戏？`)) {
-      launchState.value = "idle";
-      launchedInstanceId.value = null;
-      return;
-    }
-    if (!stillSelected()) return cancelLaunch();
-    if (identity !== launchIdentity.value) throw "启动账号已变更，请确认后重新启动";
-    const result = await invoke<LaunchResult>("launch_game", {
-      request: {
-        instanceId: instance.id,
-        account: identity.mode,
-      },
-    });
-    if (disposed) return;
-    lastLaunch.value = { ...result, instanceName: instance.name };
-    lastExitCode.value = null;
-    if (
-      launchState.value === "preparing" &&
-      launchedInstanceId.value === instance.id
-    ) {
-      launchState.value = "running";
-      void reconcileGameState();
-    }
-    void loadLogs();
-  } catch (error) {
-    if (disposed) return;
-    launchState.value = "idle";
-    launchedInstanceId.value = null;
-    launchError.value = typeof error === "string" ? error : "启动游戏失败";
-    void loadLogs();
-  }
+function startSelectedGame() {
+  if (accountBusy.value || launchState.value !== "idle" || selectedInstance.value?.installation.state !== "ready") return;
+  if (!launchIdentity.value) return openOfflineEditor();
+  return launchSession.start();
 }
 
 async function openFailureLogs() {
@@ -793,34 +736,6 @@ function handleSettingAction(row: SettingRow) {
     return;
   }
   openInstanceEditor(row.section);
-}
-
-function applyGameExit(result: GameExited) {
-  const launch = lastLaunch.value;
-  if (disposed || launchState.value !== "running" || !launch
-    || result.instanceId !== launch.instanceId || result.processId !== launch.processId
-    || result.startedEpochMs !== launch.startedEpochMs) return;
-  launchState.value = "idle";
-  launchedInstanceId.value = null;
-  lastExitCode.value = result.exitCode;
-  if (result.exitCode !== 0) {
-    failureLogSection.value = "game";
-    launchError.value = result.exitCode === null
-      ? "游戏进程已结束，未返回退出码"
-      : `游戏异常退出（代码 ${result.exitCode}），请查看游戏日志`;
-  }
-  void loadLogs();
-}
-
-async function reconcileGameState() {
-  const instanceId = launchedInstanceId.value;
-  if (!instanceId || launchState.value !== "running") return;
-  try {
-    const exit = await invoke<GameExited | null>("game_exit_result", { instanceId });
-    if (exit) applyGameExit(exit);
-  } catch {
-    // The exit event remains the primary signal; polling only repairs missed events.
-  }
 }
 
 function activeContextSection() {
@@ -1559,8 +1474,8 @@ const launcherEvents = createLauncherEvents({
   clearInterval: id => window.clearInterval(id),
 }, {
   installProgress: progress => { installProgress.value = progress; },
-  gameExited: applyGameExit,
-  reconcile: reconcileGameState,
+  gameExited: launchSession.gameExited,
+  reconcile: launchSession.reconcile,
   error: () => { launchError.value = "任务状态监听不可用，请重新打开启动器"; },
 });
 let disposed = false;
@@ -1586,6 +1501,7 @@ onBeforeUnmount(() => {
   disposed = true;
   discoveryGeneration++;
   accounts.dispose();
+  launchSession.dispose();
   launcherStore.dispose();
   downloadStore.dispose();
   storageController.dispose();
