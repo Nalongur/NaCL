@@ -77,19 +77,18 @@ pub fn list_loader_versions(
     loader: GameLoader,
     game_version: &str,
 ) -> Result<LoaderCatalog, LoaderError> {
-    if loader == GameLoader::Vanilla {
-        return Ok(LoaderCatalog {
-            game_version: game_version.to_owned(),
-            loader,
-            versions: Vec::new(),
-        });
-    }
-    let client = client()?;
     let versions = match loader {
-        GameLoader::Fabric => fabric_versions(&client, game_version)?,
-        GameLoader::Quilt => quilt_versions(&client, game_version)?,
-        GameLoader::Forge => forge_versions(&client, game_version)?,
-        GameLoader::NeoForge => neoforge_versions(&client, game_version)?,
+        GameLoader::Fabric | GameLoader::Quilt => {
+            let api = if loader == GameLoader::Fabric {
+                "https://meta.fabricmc.net/v2"
+            } else {
+                "https://meta.quiltmc.org/v3"
+            };
+            let endpoint = format!("{api}/versions/loader/{game_version}");
+            profile_versions(get_json(&client()?, &endpoint)?)
+        }
+        GameLoader::Forge => forge_versions(&client()?, game_version)?,
+        GameLoader::NeoForge => neoforge_versions(&client()?, game_version)?,
         GameLoader::Vanilla => Vec::new(),
     };
     Ok(LoaderCatalog {
@@ -247,62 +246,40 @@ fn get_json<T: for<'de> Deserialize<'de>>(
 }
 
 #[derive(Deserialize)]
-struct FabricEntry {
-    loader: FabricLoader,
+struct ProfileEntry {
+    loader: ProfileLoader,
 }
 
 #[derive(Deserialize)]
-struct FabricLoader {
+struct ProfileLoader {
     version: String,
-    stable: bool,
+    stable: Option<bool>,
 }
 
-fn fabric_versions(
-    client: &reqwest::blocking::Client,
-    game_version: &str,
-) -> Result<Vec<LoaderVersion>, LoaderError> {
-    let entries: Vec<FabricEntry> = get_json(
-        client,
-        &format!("https://meta.fabricmc.net/v2/versions/loader/{game_version}"),
-    )?;
-    Ok(entries
+fn profile_versions(entries: Vec<ProfileEntry>) -> Vec<LoaderVersion> {
+    // Quilt's catalog is unordered. Fabric also supplies an explicit stability flag.
+    let mut versions: Vec<_> = entries
         .into_iter()
-        .map(|entry| LoaderVersion {
-            version: entry.loader.version,
-            stable: entry.loader.stable,
-            recommended: entry.loader.stable,
+        .map(|entry| {
+            let ProfileLoader { version, stable } = entry.loader;
+            let parsed = semver::Version::parse(&version).ok();
+            let stable =
+                stable.unwrap_or_else(|| parsed.as_ref().is_some_and(|v| v.pre.is_empty()));
+            (
+                parsed,
+                LoaderVersion {
+                    version,
+                    stable,
+                    recommended: false,
+                },
+            )
         })
-        .collect())
-}
-
-#[derive(Deserialize)]
-struct QuiltEntry {
-    loader: QuiltLoader,
-}
-
-#[derive(Deserialize)]
-struct QuiltLoader {
-    version: String,
-}
-
-fn quilt_versions(
-    client: &reqwest::blocking::Client,
-    game_version: &str,
-) -> Result<Vec<LoaderVersion>, LoaderError> {
-    let entries: Vec<QuiltEntry> = get_json(
-        client,
-        &format!("https://meta.quiltmc.org/v3/versions/loader/{game_version}"),
-    )?;
-    Ok(entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, entry)| LoaderVersion {
-            stable: !entry.loader.version.contains("beta")
-                && !entry.loader.version.contains("alpha"),
-            recommended: index == 0,
-            version: entry.loader.version,
-        })
-        .collect())
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((_, latest)) = versions.iter_mut().find(|(_, v)| v.stable) {
+        latest.recommended = true;
+    }
+    versions.into_iter().map(|(_, item)| item).collect()
 }
 
 fn forge_versions(
@@ -563,6 +540,24 @@ mod tests {
         plan_profile_loader_install, xml_versions,
     };
     use crate::instance::GameLoader;
+
+    #[test]
+    fn quilt_recommends_newest_stable_from_unordered_catalog() {
+        let entries = serde_json::from_value(serde_json::json!([
+            {"loader":{"version":"0.20.0-beta.9"}},
+            {"loader":{"version":"0.24.0"}},
+            {"loader":{"version":"0.30.2"}},
+            {"loader":{"version":"0.31.0-beta.1"}},
+            {"loader":{"version":"0.9.0"}}
+        ]))
+        .unwrap();
+        let versions = super::profile_versions(entries);
+        assert_eq!(versions.len(), 5);
+        let recommended: Vec<_> = versions.iter().filter(|v| v.recommended).collect();
+        assert_eq!(recommended.len(), 1);
+        assert_eq!(recommended[0].version, "0.30.2");
+        assert!(recommended[0].stable);
+    }
 
     #[test]
     fn builds_safe_maven_paths() {
