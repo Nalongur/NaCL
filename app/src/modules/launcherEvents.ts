@@ -37,11 +37,16 @@ export function createLauncherEvents(adapter: EventAdapter, handlers: EventHandl
     const current = ++generation;
     const isCurrent = () => active && generation === current;
     const register = async <T>(name: string, handler: (payload: T) => void) => {
-      const release = await adapter.listen<T>(name, event => {
-        if (isCurrent()) handler(event.payload);
-      });
-      if (isCurrent()) releases.push(release);
-      else release();
+      try {
+        const release = await adapter.listen<T>(name, event => {
+          if (isCurrent()) handler(event.payload);
+        });
+        if (isCurrent()) releases.push(release);
+        else release();
+      } catch (error) {
+        // One unavailable channel must not disable the other channel or exit polling.
+        if (isCurrent()) handlers.error?.(error);
+      }
     };
     starting = (async () => {
       try {
@@ -58,10 +63,7 @@ export function createLauncherEvents(adapter: EventAdapter, handlers: EventHandl
           }).finally(() => { polling = false; });
         }, 1500);
       } catch (error) {
-        if (isCurrent()) {
-          stop();
-          handlers.error?.(error);
-        }
+        if (isCurrent()) handlers.error?.(error);
       }
     })();
     return starting;

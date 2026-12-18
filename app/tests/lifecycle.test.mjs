@@ -38,3 +38,40 @@ test('repeated start registers one set of handlers and stop suppresses old event
   assert.equal(delivered, 1);
   assert.equal(released, 2);
 });
+
+for (const failed of ['install-progress', 'game-exited']) {
+  test(`failure of ${failed} keeps the other subscription and exit polling alive`, async () => {
+    const pending = Promise.withResolvers();
+    const handlers = new Map();
+    let tick, released = 0, cleared = 0, polls = 0, received = 0, errors = 0;
+    const events = createLauncherEvents({
+      listen: async (name, handler) => {
+        if (name === failed) throw new Error(name);
+        handlers.set(name, handler);
+        return () => { released++; };
+      },
+      setInterval: handler => { tick = handler; return 9; },
+      clearInterval: id => { assert.equal(id, 9); cleared++; },
+    }, {
+      installProgress: () => { received++; },
+      gameExited: () => { received++; },
+      reconcile: async () => { polls++; await pending.promise; },
+      error: () => { errors++; },
+    });
+    await events.start();
+    assert.equal(errors, 1);
+    assert.equal(handlers.size, 1);
+    const deliver = [...handlers.values()][0];
+    deliver({ payload: {} });
+    tick();
+    tick();
+    assert.equal(polls, 1);
+    events.stop();
+    pending.reject(new Error('late poll'));
+    await new Promise(resolve => setImmediate(resolve));
+    deliver({ payload: {} });
+    tick();
+    assert.deepEqual({ polls, received, errors, released, cleared },
+      { polls: 1, received: 1, errors: 1, released: 1, cleared: 1 });
+  });
+}
