@@ -826,37 +826,37 @@ where
         request.name.trim().to_string()
     };
 
-    let instance = installer::install_instance_controlled_with_language(
-        InstallInstanceRequest {
-            name,
-            version_id: index.dependencies["minecraft"].clone(),
-            loader: Some(loader),
-            loader_version,
-        },
-        |update| {
-            if !matches!(update.stage, installer::InstallStage::Complete) {
-                progress(update);
-            }
-        },
-        &control,
-        false,
-    )?;
-    let result = apply_modpack_archive(
+    let request = InstallInstanceRequest {
+        name,
+        version_id: index.dependencies["minecraft"].clone(),
+        loader: Some(loader),
+        loader_version,
+    };
+    let prepared = installer::prepare_install(&paths, &request, &progress, &control)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".modpack-")
+        .tempdir_in(&paths.minecraft_root)
+        .map_err(|source| io_error("创建整合包暂存目录", &paths.minecraft_root, source))?;
+    let cached = stage_modpack(
         &paths,
         &downloads,
-        &instance,
+        staging.path(),
         &archive_path,
         &index,
         &progress,
         &control,
-    );
-    match result {
-        Ok(()) => Ok(instance),
-        Err(error) => {
-            let _ = instance::delete_instance_in(&paths, &instance.id);
-            Err(error)
-        }
+    )?;
+    installer::wait_for_control(&control)?;
+    let instance = installer::publish_install(&paths, request, prepared, false)?;
+    if let Err(error) = apply_modpack_archive(&paths, &instance, staging.path()) {
+        let _ = instance::delete_instance_in(&paths, &instance.id);
+        return Err(error);
     }
+    for file in &cached {
+        let _ = fs::remove_file(file);
+    }
+    installer::report_complete(&progress, &instance.name, cached.len());
+    Ok(instance)
 }
 
 pub fn set_content_enabled(
@@ -1644,163 +1644,166 @@ fn modpack_loader(index: &ModpackIndex) -> Result<(GameLoader, Option<String>), 
     Ok((loader, Some(version)))
 }
 
-fn apply_modpack_archive<F, C>(
+fn stage_modpack<F, C>(
     paths: &AppPaths,
     downloads: &ContentDownloads,
-    instance: &InstanceConfig,
+    staging: &Path,
     archive_path: &Path,
     index: &ModpackIndex,
     progress: &F,
     control: &C,
-) -> Result<(), ContentError>
+) -> Result<Vec<PathBuf>, ContentError>
 where
     F: Fn(InstallProgress) + Sync + Send,
     C: Fn() -> InstallControl + Sync + Send,
 {
-    let root = instance.game_path(paths)?;
-    let staging = root
-        .join(".nacl")
-        .join(format!("modpack-stage-{}", Uuid::new_v4().simple()));
-    check_private_directory(&root, &staging)?;
-    fs::create_dir_all(&staging)
-        .map_err(|source| io_error("创建整合包暂存目录", &staging, source))?;
-    let result = (|| {
-        let eligible_files = index
-            .files
+    let eligible_files = index
+        .files
+        .iter()
+        .filter(|file| {
+            file.env
+                .as_ref()
+                .is_none_or(|environment| environment.client != "unsupported")
+        })
+        .collect::<Vec<_>>();
+    let total_files = eligible_files.len();
+    let mut cached = Vec::with_capacity(total_files);
+    let mut manifest = ContentManifest::default();
+    for (position, file) in eligible_files.into_iter().enumerate() {
+        installer::wait_for_control(control)?;
+        let relative = safe_relative_path(&file.path)?;
+        let destination = staging.join(&relative);
+        let url = file
+            .downloads
             .iter()
-            .filter(|file| {
-                file.env
-                    .as_ref()
-                    .is_none_or(|environment| environment.client != "unsupported")
-            })
-            .collect::<Vec<_>>();
-        let total_files = eligible_files.len();
-        for (position, file) in eligible_files.iter().enumerate() {
-            if control() == DownloadControl::Cancelled {
-                return Err(ContentError::Cancelled);
-            }
-            let relative = safe_relative_path(&file.path)?;
-            let destination = staging.join(&relative);
-            let url = file
-                .downloads
-                .iter()
-                .find(|url| url.starts_with("https://"))
-                .expect("validated HTTPS URL")
-                .clone();
-            let file_name = relative
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| ContentError::UnsafePath(file.path.clone()))?
-                .to_string();
-            progress(InstallProgress {
-                stage: installer::InstallStage::Finalizing,
-                completed_files: position,
-                total_files,
-                current_file: file.path.clone(),
-                downloaded_bytes: 0,
-                download_speed_bytes_per_second: 0,
-                download_engine: downloader::DownloadEngine::Streaming,
-                active_connections: 0,
-            });
-            download_verified(
-                downloads,
-                &VersionFile {
-                    hashes: file.hashes.clone(),
-                    url,
-                    filename: file_name,
-                    primary: true,
-                    size: file.file_size,
-                },
-                &destination,
-                control,
-            )?;
-        }
-        extract_modpack_overrides(archive_path, &staging)?;
-        move_staged_tree(&staging, &root)?;
-        let language = crate::data::load_or_create_settings(paths)?.default_game_language;
-        let asset_index = instance.version_name().ok().and_then(|name|
-            crate::language::read_language_asset_index(&paths.assets_dir, &root.join(format!("{name}.json")))
-        );
-        crate::language::initialize_default_language_for_version(&root, &language, &instance.game_version, asset_index.as_deref())
-            .map_err(|source| io_error("初始化整合包游戏语言", &root, source))?;
-
-        let metadata_path = root.join(".nacl").join("modpack.json");
-        let metadata_parent = metadata_path.parent().expect("metadata has parent");
-        check_private_directory(&root, metadata_parent)?;
-        let mut temporary = NamedTempFile::new_in(metadata_parent)
-            .map_err(|source| io_error("创建整合包元数据", metadata_parent, source))?;
-        serde_json::to_writer_pretty(temporary.as_file_mut(), index)
-            .map_err(|error| ContentError::Archive(error.to_string()))?;
-        temporary
-            .persist(&metadata_path)
-            .map_err(|error| io_error("保存整合包元数据", &metadata_path, error.error))?;
-
-        let mut manifest = ContentManifest::default();
-        for file in eligible_files {
-            let relative = safe_relative_path(&file.path)?;
-            let mut components = relative.components();
-            let Some(Component::Normal(directory)) = components.next() else {
-                continue;
-            };
-            if components.clone().count() != 1 {
-                continue;
-            }
-            let kind = match directory.to_string_lossy().as_ref() {
-                "mods" => ContentKind::Mod,
-                "resourcepacks" => ContentKind::Resourcepack,
-                "shaderpacks" => ContentKind::Shader,
-                _ => continue,
-            };
-            let file_name = relative
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| ContentError::UnsafePath(file.path.clone()))?
-                .to_string();
-            manifest.items.push(ManagedContent {
-                id: format!("mrpack:{}", stable_id(&file.path)),
-                kind,
-                source: "modrinth".to_string(),
-                project_id: None,
-                version_id: None,
-                version_number: Some(index.version_id.clone()),
-                name: file_name.clone(),
-                file_name,
-                sha1: file.hashes.get("sha1").cloned(),
-                sha512: file.hashes.get("sha512").cloned(),
-                size: file.file_size,
-                enabled: true,
-                managed: true,
-                installed_epoch_ms: now_epoch_ms(),
-                dependencies: Vec::new(),
-                required_versions: Default::default(),
-                mod_metadata: None,
-                diagnostics: Vec::new(),
-                world_name: None,
-            });
-        }
-        save_manifest(&root, &manifest)?;
+            .find(|url| url.starts_with("https://"))
+            .expect("validated HTTPS URL")
+            .clone();
+        let file_name = relative
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| ContentError::UnsafePath(file.path.clone()))?
+            .to_string();
         progress(InstallProgress {
-            stage: installer::InstallStage::Complete,
-            completed_files: total_files,
+            stage: installer::InstallStage::Finalizing,
+            completed_files: position,
             total_files,
-            current_file: index.name.clone(),
+            current_file: file.path.clone(),
             downloaded_bytes: 0,
             download_speed_bytes_per_second: 0,
-            download_engine: downloader::DownloadEngine::Cache,
+            download_engine: downloader::DownloadEngine::Streaming,
             active_connections: 0,
         });
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&staging);
-    result
+        let checksum = file
+            .hashes
+            .get("sha512")
+            .or_else(|| file.hashes.get("sha1"))
+            .ok_or_else(|| ContentError::ChecksumMismatch(file.path.clone()))?;
+        let cache = paths
+            .downloads_dir
+            .join("modpacks")
+            .join(stable_id(checksum))
+            .with_extension("tmp");
+        download_verified(
+            downloads,
+            &VersionFile {
+                hashes: file.hashes.clone(),
+                url,
+                filename: file_name.clone(),
+                primary: true,
+                size: file.file_size,
+            },
+            &cache,
+            control,
+        )?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|source| io_error("创建整合包暂存目录", parent, source))?;
+        }
+        fs::copy(&cache, &destination)
+            .map_err(|source| io_error("暂存整合包文件", &destination, source))?;
+        cached.push(cache);
+
+        let mut components = relative.components();
+        let Some(Component::Normal(directory)) = components.next() else {
+            continue;
+        };
+        if components.clone().count() != 1 {
+            continue;
+        }
+        let kind = match directory.to_string_lossy().as_ref() {
+            "mods" => ContentKind::Mod,
+            "resourcepacks" => ContentKind::Resourcepack,
+            "shaderpacks" => ContentKind::Shader,
+            _ => continue,
+        };
+        manifest.items.push(ManagedContent {
+            id: format!("mrpack:{}", stable_id(&file.path)),
+            kind,
+            source: "modrinth".to_string(),
+            project_id: None,
+            version_id: None,
+            version_number: Some(index.version_id.clone()),
+            name: file_name.clone(),
+            file_name,
+            sha1: file.hashes.get("sha1").cloned(),
+            sha512: file.hashes.get("sha512").cloned(),
+            size: file.file_size,
+            enabled: true,
+            managed: true,
+            installed_epoch_ms: now_epoch_ms(),
+            dependencies: Vec::new(),
+            required_versions: Default::default(),
+            mod_metadata: None,
+            diagnostics: Vec::new(),
+            world_name: None,
+        });
+    }
+    extract_modpack_overrides(archive_path, staging, control)?;
+    save_manifest(staging, &manifest)?;
+    let metadata = staging.join(".nacl/modpack.json");
+    let contents = serde_json::to_vec_pretty(index)
+        .map_err(|error| ContentError::Archive(error.to_string()))?;
+    fs::write(&metadata, contents)
+        .map_err(|source| io_error("保存整合包元数据", &metadata, source))?;
+    Ok(cached)
 }
 
-fn extract_modpack_overrides(archive_path: &Path, staging: &Path) -> Result<(), ContentError> {
+fn apply_modpack_archive(
+    paths: &AppPaths,
+    instance: &InstanceConfig,
+    staging: &Path,
+) -> Result<(), ContentError> {
+    let root = instance.game_path(paths)?;
+    check_private_directory(&root, &root.join(".nacl"))?;
+    move_staged_tree(staging, &root)?;
+    let language = crate::data::load_or_create_settings(paths)?.default_game_language;
+    let asset_index = instance.version_name().ok().and_then(|name| {
+        crate::language::read_language_asset_index(
+            &paths.assets_dir,
+            &root.join(format!("{name}.json")),
+        )
+    });
+    crate::language::initialize_default_language_for_version(
+        &root,
+        &language,
+        &instance.game_version,
+        asset_index.as_deref(),
+    )
+    .map_err(|source| io_error("初始化整合包游戏语言", &root, source))
+}
+
+fn extract_modpack_overrides(
+    archive_path: &Path,
+    staging: &Path,
+    control: &(impl Fn() -> DownloadControl + Sync),
+) -> Result<(), ContentError> {
     let file = fs::File::open(archive_path)
         .map_err(|source| io_error("打开整合包覆盖文件", archive_path, source))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|error| ContentError::Archive(error.to_string()))?;
     for index in 0..archive.len() {
+        installer::wait_for_control(control)?;
         let mut entry = archive
             .by_index(index)
             .map_err(|error| ContentError::Archive(error.to_string()))?;
@@ -2742,7 +2745,11 @@ mod tests {
         archive.write_all(b"gamma:0.5\n").unwrap();
         archive.finish().unwrap();
         let index = ModpackIndex { format_version: 1, game: "minecraft".into(), version_id: "1".into(), name: "Pack".into(), summary: None, files: vec![], dependencies: HashMap::new() };
-        apply_modpack_archive(&paths, &super::ContentDownloads::new(&paths).unwrap(), &instance, &archive_path, &index, &|_| {}, &|| crate::downloader::DownloadControl::Running).unwrap();
+        let staging = tempfile::tempdir_in(&paths.minecraft_root).unwrap();
+        super::stage_modpack(&paths, &super::ContentDownloads::new(&paths).unwrap(),
+            staging.path(), &archive_path, &index, &|_| {},
+            &|| crate::downloader::DownloadControl::Running).unwrap();
+        apply_modpack_archive(&paths, &instance, staging.path()).unwrap();
         assert_eq!(std::fs::read_to_string(game.join("options.txt")).unwrap(), "gamma:0.5\nlang:zh_cn\n");
         assert_eq!(std::fs::read_to_string(external_index).unwrap(), contents);
     }
@@ -2778,9 +2785,11 @@ mod tests {
                 format_version: 1, game: "minecraft".into(), version_id: "1".into(),
                 name: "Pack".into(), summary: None, files: vec![], dependencies: HashMap::new(),
             };
-            apply_modpack_archive(&paths, &super::ContentDownloads::new(&paths).unwrap(),
-                &instance, &archive_path, &index, &|_| {},
+            let staging = tempfile::tempdir_in(&paths.minecraft_root).unwrap();
+            super::stage_modpack(&paths, &super::ContentDownloads::new(&paths).unwrap(),
+                staging.path(), &archive_path, &index, &|_| {},
                 &|| crate::downloader::DownloadControl::Running).unwrap();
+            apply_modpack_archive(&paths, &instance, staging.path()).unwrap();
             assert_eq!(std::fs::read_to_string(instance.game_path(&paths).unwrap().join("options.txt")).unwrap(), expected);
         }
     }

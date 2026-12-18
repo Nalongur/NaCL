@@ -254,23 +254,22 @@ where
     F: Fn(InstallProgress) + Sync + Send,
     C: Fn() -> InstallControl + Sync + Send,
 {
-    install_instance_controlled_with_language(request, progress, control, true)
-}
-
-pub(crate) fn install_instance_controlled_with_language<F, C>(
-    request: InstallInstanceRequest,
-    progress: F,
-    control: C,
-    initialize_language: bool,
-) -> Result<InstanceConfig, InstallError>
-where
-    F: Fn(InstallProgress) + Sync + Send,
-    C: Fn() -> InstallControl + Sync + Send,
-{
     let paths = AppPaths::resolve()?;
     let prepared = prepare_install(&paths, &request, &progress, control)?;
+    let total = prepared.total_files;
+    let instance = publish_install(&paths, request, prepared, true)?;
+    report_complete(&progress, &instance.name, total);
+    Ok(instance)
+}
+
+pub(crate) fn publish_install(
+    paths: &AppPaths,
+    request: InstallInstanceRequest,
+    prepared: PreparedInstall,
+    initialize_language: bool,
+) -> Result<InstanceConfig, InstallError> {
     let mut instance = instance::create_instance_with_language_in(
-        &paths,
+        paths,
         CreateInstanceRequest {
             name: request.name,
             game_version: request.version_id,
@@ -285,8 +284,8 @@ where
             .map_or(0, |duration| duration.as_millis()),
     );
     let created_instance_id = instance.id.clone();
-    let game = instance.game_path(&paths)?;
-    let published = instance::write_version_files(&paths, &instance, &game, prepared.revision.as_ref())
+    let game = instance.game_path(paths)?;
+    let published = instance::write_version_files(paths, &instance, &game, prepared.revision.as_ref())
         .and_then(|()| {
             if initialize_language {
                 crate::language::initialize_default_language_for_version(
@@ -303,15 +302,14 @@ where
             }
             Ok(())
         })
-        .and_then(|()| instance::update_instance_in(&paths, instance));
+        .and_then(|()| instance::update_instance_in(paths, instance));
     let instance = match published {
         Ok(instance) => instance,
         Err(error) => {
-            let _ = instance::delete_instance_in(&paths, &created_instance_id);
+            let _ = instance::delete_instance_in(paths, &created_instance_id);
             return Err(error.into());
         }
     };
-    report_complete(&progress, &instance.name, prepared.total_files);
     Ok(instance)
 }
 
@@ -350,7 +348,7 @@ where
     Ok(())
 }
 
-fn report_complete(progress: &impl Fn(InstallProgress), name: &str, total_files: usize) {
+pub(crate) fn report_complete(progress: &impl Fn(InstallProgress), name: &str, total_files: usize) {
     progress(InstallProgress {
         stage: InstallStage::Complete,
         completed_files: total_files,
@@ -363,7 +361,7 @@ fn report_complete(progress: &impl Fn(InstallProgress), name: &str, total_files:
     });
 }
 
-struct PreparedInstall {
+pub(crate) struct PreparedInstall {
     loader: LoaderConfig,
     revision: Option<instance::AssetIndexRevision>,
     total_files: usize,
@@ -373,7 +371,7 @@ struct PreparedInstall {
 
 // Repairs stop after preparing dependencies and rewriting the existing version.
 // They must never select, register or recycle a temporary player instance.
-fn prepare_install<F, C>(
+pub(crate) fn prepare_install<F, C>(
     paths: &AppPaths,
     request: &InstallInstanceRequest,
     progress: F,
@@ -1480,7 +1478,7 @@ fn cleanup_partial_download(temporary: &Path) {
     downloader::cleanup_partial_state(temporary);
 }
 
-fn wait_for_control(control: &(impl Fn() -> InstallControl + Sync)) -> Result<(), InstallError> {
+pub(crate) fn wait_for_control(control: &(impl Fn() -> InstallControl + Sync)) -> Result<(), InstallError> {
     loop {
         match control() {
             InstallControl::Running => return Ok(()),
