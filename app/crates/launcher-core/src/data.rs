@@ -584,7 +584,7 @@ fn open_lock_file(path: &Path) -> DataResult<fs::File> {
     Ok(lock)
 }
 
-fn is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

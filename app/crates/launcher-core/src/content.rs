@@ -971,6 +971,7 @@ fn remove_in(root: &Path, manifest: &mut ContentManifest, item_id: &str) -> Resu
     let present = source.try_exists().map_err(|e| io_error("检查内容文件", &source, e))?;
     let trash_dir = root.join(".nacl").join("trash");
     if present {
+        check_private_directory(root, &trash_dir)?;
         fs::create_dir_all(&trash_dir)
             .map_err(|error| io_error("创建内容回收目录", &trash_dir, error))?;
     }
@@ -1379,6 +1380,7 @@ fn replace_content(
         return Err(ContentError::Incompatible(format!("实例中已存在同名文件 {}", destination.display())));
     }
     let backups = root.join(".nacl").join("backups");
+    check_private_directory(root, &backups)?;
     fs::create_dir_all(&backups).map_err(|e| io_error("创建内容备份目录", &backups, e))?;
     let backup = backups.join(format!("{}-{}", Uuid::new_v4(), old.file_name().unwrap_or_default().to_string_lossy()));
     move_to_vacant_path(old, &backup).map_err(|e| io_error("备份旧内容文件", old, e))?;
@@ -1651,6 +1653,7 @@ where
     let staging = root
         .join(".nacl")
         .join(format!("modpack-stage-{}", Uuid::new_v4().simple()));
+    check_private_directory(&root, &staging)?;
     fs::create_dir_all(&staging)
         .map_err(|source| io_error("创建整合包暂存目录", &staging, source))?;
     let result = (|| {
@@ -1715,6 +1718,7 @@ where
 
         let metadata_path = root.join(".nacl").join("modpack.json");
         let metadata_parent = metadata_path.parent().expect("metadata has parent");
+        check_private_directory(&root, metadata_parent)?;
         let mut temporary = NamedTempFile::new_in(metadata_parent)
             .map_err(|source| io_error("创建整合包元数据", metadata_parent, source))?;
         serde_json::to_writer_pretty(temporary.as_file_mut(), index)
@@ -1887,9 +1891,41 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, ContentError> {
     Ok(path.to_path_buf())
 }
 
+// Validate each existing component under the instance's private directory.
+// Do not follow links or treat permission failures as missing directories.
+fn check_private_directory(root: &Path, directory: &Path) -> Result<(), ContentError> {
+    let mut current = root.join(".nacl");
+    let relative = directory.strip_prefix(&current)
+        .map_err(|_| ContentError::UnsafePath(directory.display().to_string()))?;
+    let mut components = relative.components();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !crate::data::is_reparse(&meta) => {}
+            Ok(_) => return Err(ContentError::UnsafePath(current.display().to_string())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error("检查内容目录", &current, e)),
+        }
+        match components.next() {
+            Some(Component::Normal(name)) => current.push(name),
+            Some(_) => return Err(ContentError::UnsafePath(directory.display().to_string())),
+            None => return Ok(()),
+        }
+    }
+}
+
+fn check_manifest(root: &Path, path: &Path) -> Result<bool, ContentError> {
+    check_private_directory(root, &root.join(".nacl"))?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !crate::data::is_reparse(&meta) => Ok(true),
+        Ok(_) => Err(ContentError::UnsafePath(path.display().to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error("检查内容清单", path, e)),
+    }
+}
+
 fn load_manifest(root: &Path) -> Result<ContentManifest, ContentError> {
     let path = manifest_path(root);
-    if !path.is_file() {
+    if !check_manifest(root, &path)? {
         return Ok(ContentManifest::default());
     }
     let contents =
@@ -1910,6 +1946,7 @@ fn load_manifest(root: &Path) -> Result<ContentManifest, ContentError> {
 
 fn save_manifest(root: &Path, manifest: &ContentManifest) -> Result<(), ContentError> {
     let path = manifest_path(root);
+    check_manifest(root, &path)?;
     let parent = path.parent().expect("manifest has a parent");
     fs::create_dir_all(parent).map_err(|source| io_error("创建内容清单目录", parent, source))?;
     let mut temporary = NamedTempFile::new_in(parent)
@@ -1991,13 +2028,11 @@ fn enrich_mod_diagnostics(
         .filter(|item| item.kind == ContentKind::Mod)
     {
         item.diagnostics.clear();
+        safe_file_name(&item.file_name)?;
         let path = if item.enabled {
             content_directory(root, ContentKind::Mod, None)?.join(&item.file_name)
         } else {
-            root.join(".nacl")
-                .join("disabled")
-                .join("mod")
-                .join(&item.file_name)
+            disabled_content_directory(root, item)?.join(&item.file_name)
         };
         match inspect_mod_file(&path) {
             Ok(metadata) => {
@@ -2555,6 +2590,7 @@ fn disabled_content_directory(root: &Path, item: &ManagedContent) -> Result<Path
             .ok_or_else(|| ContentError::InvalidResponse("数据包清单缺少目标存档".to_string()))?;
         directory = directory.join(safe_file_name(world_name)?);
     }
+    check_private_directory(root, &directory)?;
     Ok(directory)
 }
 
@@ -2625,6 +2661,63 @@ mod tests {
     use std::io::{Cursor, Write};
     use tempfile::NamedTempFile;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn manifest_only_defaults_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(super::load_manifest(root).unwrap().items.is_empty());
+        let path = super::manifest_path(root);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(super::load_manifest(root).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"bad json").unwrap();
+        assert!(super::load_manifest(root).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"bad json");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_content_junctions_do_not_redirect_player_files() {
+        use std::fs;
+        for name in [".nacl", ".nacl/trash", ".nacl/backups", ".nacl/disabled/mod"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("instance");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let mut link = root.clone();
+            link.extend(name.split('/'));
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let mut manifest = ContentManifest::default();
+            manifest.items.push(serde_json::from_value(serde_json::json!({
+                "id":"demo", "kind":"mod", "source":"local", "name":"demo",
+                "fileName":"demo.jar", "size":3, "enabled":true,
+                "managed":true, "installedEpochMs":0
+            })).unwrap());
+            let original = root.join("mods/demo.jar");
+            fs::create_dir_all(original.parent().unwrap()).unwrap();
+            fs::write(&original, b"old").unwrap();
+            let cache = root.join("cache");
+            fs::write(&cache, b"new").unwrap();
+            match name {
+                ".nacl" => {
+                    assert!(super::load_manifest(&root).is_err());
+                    assert!(super::save_manifest(&root, &manifest).is_err());
+                }
+                ".nacl/trash" => assert!(super::remove_in(&root, &mut manifest, "demo").is_err()),
+                ".nacl/backups" => assert!(super::replace_content(
+                    &root, &manifest, &cache, &original, Some(&original)
+                ).is_err()),
+                _ => assert!(super::set_enabled_in(&root, &mut manifest, "demo", false).is_err()),
+            }
+            assert_eq!(fs::read(&original).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+            assert!(manifest.items[0].enabled);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
