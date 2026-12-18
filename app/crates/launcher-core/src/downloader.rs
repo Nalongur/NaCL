@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -203,7 +203,7 @@ where
         .try_exists()
         .map_err(|e| io_error("检查断点", &state_path, e))?
     {
-        return stream_with_retries(client, &request, options, control, progress);
+        return stream_with_retries(client, &request, options, control, progress, None);
     }
 
     // A previous segmented attempt owns both files. Never truncate its data
@@ -212,20 +212,41 @@ where
     let parent = path
         .parent()
         .ok_or_else(|| DownloadError::State("缺少下载目录".into()))?;
-    let staged = tempfile::Builder::new()
-        .suffix(".part")
-        .tempfile_in(parent)
-        .map_err(|e| io_error("创建回退下载文件", path, e))?
-        .into_temp_path();
-    let stream = DownloadRequest {
-        temporary_path: &staged,
-        ..request
-    };
-    let result = stream_with_retries(client, &stream, options, control, progress)?;
-    fs::remove_file(&state_path).map_err(|e| io_error("清理旧断点", &state_path, e))?;
+    // An anonymous file is reclaimed even if the process is killed mid-stream.
+    let mut staged =
+        tempfile::tempfile_in(parent).map_err(|e| io_error("创建回退下载文件", path, e))?;
+    let result = stream_with_retries(
+        client,
+        &request,
+        options,
+        control,
+        progress,
+        Some(&mut staged),
+    )?;
+    wait_for_control(control)?;
     staged
-        .persist(path)
-        .map_err(|e| io_error("替换分片临时文件", path, e.error))?;
+        .rewind()
+        .map_err(|e| io_error("回读回退文件", path, e))?;
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| io_error("打开分片临时文件", path, e))?;
+    // Invalidate the bitmap before overwriting any completed pieces.
+    fs::remove_file(&state_path).map_err(|e| io_error("清理旧断点", &state_path, e))?;
+    let copied =
+        io::copy(&mut staged, &mut target).map_err(|e| io_error("替换分片临时文件", path, e))?;
+    if copied != result.downloaded_bytes {
+        return Err(DownloadError::SizeMismatch {
+            expected: result.downloaded_bytes,
+            actual: copied,
+        });
+    }
+    target
+        .set_len(copied)
+        .and_then(|_| target.sync_all())
+        .map_err(|e| io_error("同步回退下载文件", path, e))?;
     Ok(result)
 }
 
@@ -235,26 +256,39 @@ fn stream_with_retries<F, C>(
     options: DownloadOptions,
     control: &C,
     progress: &F,
+    mut staged: Option<&mut File>,
 ) -> Result<DownloadOutcome, DownloadError>
 where
     F: Fn(TransferUpdate) + Sync,
     C: Fn() -> DownloadControl + Sync,
 {
     for attempt in 0..=options.retry_count {
-        match streaming_download(client, request, options, control, progress) {
-            Ok(bytes) => return Ok(DownloadOutcome {
-                downloaded_bytes: bytes,
-                engine: DownloadEngine::Streaming,
-            }),
-            Err(DownloadError::Network(_) | DownloadError::HttpStatus { .. } | DownloadError::SizeMismatch { .. })
-                if attempt < options.retry_count => {
-                    progress(TransferUpdate {
-                        downloaded_bytes: 0,
-                        speed_bytes_per_second: 0,
-                        engine: DownloadEngine::Streaming,
-                        active_connections: 0,
-                    });
-                }
+        match streaming_download(
+            client,
+            request,
+            options,
+            control,
+            progress,
+            staged.as_deref_mut(),
+        ) {
+            Ok(bytes) => {
+                return Ok(DownloadOutcome {
+                    downloaded_bytes: bytes,
+                    engine: DownloadEngine::Streaming,
+                })
+            }
+            Err(
+                DownloadError::Network(_)
+                | DownloadError::HttpStatus { .. }
+                | DownloadError::SizeMismatch { .. },
+            ) if attempt < options.retry_count => {
+                progress(TransferUpdate {
+                    downloaded_bytes: 0,
+                    speed_bytes_per_second: 0,
+                    engine: DownloadEngine::Streaming,
+                    active_connections: 0,
+                });
+            }
             Err(error) => return Err(error),
         }
     }
@@ -568,6 +602,7 @@ fn streaming_download<F, C>(
     options: DownloadOptions,
     control: &C,
     progress: &F,
+    staged: Option<&mut File>,
 ) -> Result<u64, DownloadError>
 where
     F: Fn(TransferUpdate) + Sync,
@@ -585,8 +620,17 @@ where
             status: response.status().as_u16(),
         });
     }
-    let mut file = File::create(request.temporary_path)
-        .map_err(|source| io_error("创建流式临时文件", request.temporary_path, source))?;
+    let mut direct;
+    let file = if let Some(file) = staged {
+        file.set_len(0)
+            .and_then(|_| file.rewind())
+            .map_err(|e| io_error("重置回退下载文件", request.temporary_path, e))?;
+        file
+    } else {
+        direct = File::create(request.temporary_path)
+            .map_err(|source| io_error("创建流式临时文件", request.temporary_path, source))?;
+        &mut direct
+    };
     let mut total = 0_u64;
     let mut transfer_rate = TransferRate::new();
     let limiter = RateLimiter::new(options.speed_limit_kib_per_second);
@@ -1268,7 +1312,7 @@ mod tests {
     fn interrupted_stream_preserves_segments_until_a_complete_replacement() {
         let _guard = network_test_guard();
         let data = test_data(5 * 1024 * 1024 + 7);
-        for connections in [1, 4] {
+        for (connections, retries) in [(1, 0), (4, 0), (1, 1), (4, 1)] {
             let server = TestServer::start(data.clone(), ServerMode::DisconnectFirstStream);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("client.part");
@@ -1304,7 +1348,7 @@ mod tests {
             };
             let options = DownloadOptions {
                 segment_connections: connections,
-                retry_count: 0,
+                retry_count: retries,
                 ..test_options()
             };
             let attempt = || {
@@ -1316,15 +1360,17 @@ mod tests {
                     &|_| {},
                 )
             };
-            assert!(attempt().is_err());
-            super::cleanup_unresumable(&path);
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().len(),
-                original.len() as u64
-            );
-            assert!(std::fs::read(&path).unwrap() == original);
-            assert_eq!(std::fs::read(&state).unwrap(), checkpoint);
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            if retries == 0 {
+                assert!(attempt().is_err());
+                super::cleanup_unresumable(&path);
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().len(),
+                    original.len() as u64
+                );
+                assert!(std::fs::read(&path).unwrap() == original);
+                assert_eq!(std::fs::read(&state).unwrap(), checkpoint);
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            }
             assert_eq!(attempt().unwrap().engine, DownloadEngine::Streaming);
             assert!(std::fs::read(&path).unwrap() == data);
             assert!(!state.exists());
