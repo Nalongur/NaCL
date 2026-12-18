@@ -671,6 +671,58 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// Existing world sessions belong to the source. Keep their locks while reading
+/// save data, but do not publish session files in a copy.
+fn lock_world_sessions(game: &Path, excluded: &mut Vec<PathBuf>) -> InstanceResult<Vec<fs::File>> {
+    let mut locks = Vec::new();
+    let saves = game.join("saves");
+    for directory in [game, saves.as_path()] {
+        match fs::symlink_metadata(directory) {
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
+            Ok(_) => {
+                return Err(InstanceError::InvalidInstanceValue(
+                    "游戏和存档目录必须是普通目录",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(locks),
+            Err(error) => return Err(io_error("检查存档目录", directory, error)),
+        }
+    }
+    for entry in fs::read_dir(&saves).map_err(|error| io_error("读取存档目录", &saves, error))?
+    {
+        let world = entry
+            .map_err(|error| io_error("读取存档目录", &saves, error))?
+            .path();
+        let meta =
+            fs::symlink_metadata(&world).map_err(|error| io_error("检查存档", &world, error))?;
+        if is_link(&meta) {
+            return Err(InstanceError::InvalidInstanceValue(
+                "存档目录包含链接，无法安全操作",
+            ));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let path = world.join("session.lock");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {}
+            Ok(_) => return Err(InstanceError::InvalidInstanceValue("存档锁必须是普通文件")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("检查存档锁", &path, error)),
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| io_error("打开存档锁", &path, error))?;
+        file.try_lock()
+            .map_err(|error| io_error("锁定存档，请退出游戏后重试", &path, error.into()))?;
+        locks.push(file);
+        excluded.push(path);
+    }
+    Ok(locks)
+}
+
 pub fn migrate_instance(id: &str) -> InstanceResult<InstanceConfig> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
@@ -696,7 +748,10 @@ fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCon
     let target = versions.join(instance.version_name()?);
     let staging = tempfile::Builder::new().prefix(".nacl-").tempdir_in(&versions)
         .map_err(|error| io_error("创建迁移暂存目录", &versions, error))?;
-    copy_tree(&legacy_game, staging.path(), &[], false)?;
+    let mut excluded = Vec::new();
+    let _sessions = lock_world_sessions(&legacy_game, &mut excluded)?;
+    let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
+    copy_tree(&legacy_game, staging.path(), &excluded, false)?;
     let legacy_state = record.join(".nacl");
     if legacy_state.is_dir() {
         let state = staging.path().join(".nacl");
@@ -736,32 +791,13 @@ fn rollback_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCo
     }
     let shared = instance.game_path(paths)?;
     let name = instance.version_name()?;
-    let saves = shared.join("saves");
     let mut excluded = vec![
         shared.join(format!("{name}.json")),
         shared.join(format!("{name}.jar")),
         shared.join("PCL"),
         shared.join(".nacl"),
     ];
-    let mut world_locks = Vec::new();
-    if saves.is_dir() {
-        for entry in fs::read_dir(&saves).map_err(|error| io_error("读取存档目录", &saves, error))? {
-            let world = entry.map_err(|error| io_error("读取存档目录", &saves, error))?;
-            if !world.file_type().map_err(|error| io_error("读取存档类型", &world.path(), error))?.is_dir() {
-                continue;
-            }
-            let path = world.path().join("session.lock");
-            match fs::OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => {
-                    file.try_lock().map_err(|error| io_error("锁定存档，请退出游戏后重试", &path, error.into()))?;
-                    world_locks.push(file);
-                    excluded.push(path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error("打开存档锁", &path, error)),
-            }
-        }
-    }
+    let _sessions = lock_world_sessions(&shared, &mut excluded)?;
     let staging = tempfile::tempdir_in(&record)
         .map_err(|error| io_error("创建回退暂存目录", &record, error))?;
     let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
@@ -961,10 +997,11 @@ pub fn duplicate_instance_in(
         } else {
             paths.instances_dir.join(&source.id).join("game")
         };
-        let excluded = source.version_directory.as_ref().map(|name| vec![
+        let mut excluded = source.version_directory.as_ref().map(|name| vec![
             source_game.join(format!("{name}.json")),
             source_game.join(format!("{name}.jar")),
         ]).unwrap_or_default();
+        let _sessions = lock_world_sessions(&source_game, &mut excluded)?;
         let excluded_refs: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
         let legacy_state = paths.instances_dir.join(&source.id).join(".nacl");
         let is_legacy = source.version_directory.is_none();
@@ -1052,6 +1089,16 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     let shared_game = if instance.source == InstanceSource::Managed {
         instance.version_directory.as_ref().map(|_| instance.game_path(paths)).transpose()?
     } else { None };
+    let _sessions = if instance.source == InstanceSource::Managed {
+        let legacy = instance_dir.join("game");
+        lock_world_sessions(shared_game.as_deref().unwrap_or(&legacy), &mut Vec::new())?
+    } else {
+        Vec::new()
+    };
+    // Windows refuses to rename the parent while our session handles are open.
+    // The launcher's separate record lock remains held across the entire move.
+    #[cfg(windows)]
+    drop(_sessions);
     let parked = instance_dir.join(".shared-game");
     if let Some(game) = &shared_game {
         move_directory(game, &parked, "移出共享游戏目录")?;
@@ -1643,6 +1690,38 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    #[test]
+    fn open_world_blocks_copy_and_recycle_until_session_lock_is_released() {
+        let (root, paths) = temporary_paths();
+        let first = create_instance_in(
+            &paths,
+            CreateInstanceRequest {
+                name: "WorldLock".to_string(),
+                game_version: "1.21".to_string(),
+            },
+        )
+        .unwrap();
+        let world = first.game_path(&paths).unwrap().join("saves").join("Live");
+        fs::create_dir_all(&world).unwrap();
+        let marker = world.join("level.dat");
+        fs::write(&marker, b"unchanged").unwrap();
+        let session = fs::File::create(world.join("session.lock")).unwrap();
+        session.try_lock().unwrap();
+        assert!(duplicate_instance_in(&paths, &first.id).is_err());
+        assert!(delete_instance_in(&paths, &first.id).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"unchanged");
+        assert_eq!(list_instances_in(&paths).unwrap().len(), 1);
+        drop(session);
+        let copy = duplicate_instance_in(&paths, &first.id).unwrap();
+        let copied = copy.game_path(&paths).unwrap().join("saves").join("Live");
+        assert_eq!(fs::read(copied.join("level.dat")).unwrap(), b"unchanged");
+        assert!(!copied.join("session.lock").exists());
+        delete_instance_in(&paths, &first.id).unwrap();
+        restore_instance_in(&paths, &first.id).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"unchanged");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

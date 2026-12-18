@@ -115,7 +115,7 @@ async fn launch_game(
     request: launcher_core::launch::LaunchGameRequest,
     location: InstanceLocation,
 ) -> Result<launcher_core::launch::LaunchResult, String> {
-    let (storage, _) = location.resolve()?;
+    let (storage, _) = location.reserve(&request.instance_id)?;
     let _ = launcher_core::logs::append_launcher_log(
         "info",
         &format!("请求启动实例 {}", request.instance_id),
@@ -155,13 +155,13 @@ async fn launch_game(
             &format!("实例 {instance_id} 已启动，进程 {}", result.process_id),
         );
         std::thread::spawn(move || {
-            let _storage = storage;
             let mut child = launched.child;
             let exit_code = child.wait().ok().and_then(|status| status.code());
             let exit = GameExited { instance_id, process_id, started_epoch_ms, exit_code };
             if let Ok(mut running) = processes.lock() {
                 running.finish(&exit);
             }
+            drop(storage);
             let _ = app.emit("game-exited", &exit);
             let _ = launcher_core::logs::append_launcher_log(
                 "info",
@@ -304,7 +304,7 @@ fn update_instance(
     location: InstanceLocation,
     instance: launcher_core::instance::InstanceConfig,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let (_storage, paths) = location.resolve()?;
+    let (_storage, paths) = location.reserve(&instance.id)?;
     launcher_core::instance::update_instance_in(&paths, instance).map_err(|error| error.to_string())
 }
 
@@ -357,7 +357,7 @@ fn duplicate_instance(
     location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let (_storage, paths) = location.resolve()?;
+    let (_storage, paths) = location.reserve(&instance_id)?;
     launcher_core::instance::duplicate_instance_in(&paths, &instance_id)
         .map_err(|error| error.to_string())
 }
@@ -367,7 +367,7 @@ fn delete_instance(
     location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::data::LauncherSettings, String> {
-    let (_storage, paths) = location.resolve()?;
+    let (_storage, paths) = location.reserve(&instance_id)?;
     launcher_core::instance::delete_instance_in(&paths, &instance_id).map_err(|error| error.to_string())
 }
 
@@ -384,7 +384,7 @@ fn restore_instance(
     location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let (_storage, paths) = location.resolve()?;
+    let (_storage, paths) = location.reserve(&instance_id)?;
     launcher_core::instance::restore_instance_in(&paths, &instance_id).map_err(|error| error.to_string())
 }
 
@@ -393,7 +393,7 @@ fn permanently_delete_instance(
     location: InstanceLocation,
     instance_id: String,
 ) -> Result<(), String> {
-    let (_storage, paths) = location.resolve()?;
+    let (_storage, paths) = location.reserve(&instance_id)?;
     launcher_core::instance::permanently_delete_instance_in(&paths, &instance_id)
         .map_err(|error| error.to_string())
 }
@@ -711,7 +711,7 @@ async fn repair_instance(
     state: tauri::State<'_, InstallTaskState>,
     instance_id: String,
 ) -> Result<launcher_core::maintenance::RepairInstanceReport, String> {
-    let (storage, paths) = location.resolve()?;
+    let (storage, paths) = location.reserve(&instance_id)?;
     let directories = launcher_core::data::lock_install_directories(&paths)
         .map_err(|error| error.to_string())?;
     let reset = state.begin(None, "已有安装或修复任务正在运行")?;
@@ -751,7 +751,7 @@ async fn export_instance(
     destination: std::path::PathBuf,
 ) -> Result<launcher_core::maintenance::ExportInstanceReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (_storage, _) = location.resolve()?;
+        let (_storage, _) = location.reserve(&instance_id)?;
         launcher_core::maintenance::export_instance(&instance_id, destination)
             .map_err(|error| error.to_string())
     })
@@ -1078,7 +1078,7 @@ struct ContentTask {
 }
 
 struct ContentTaskReset {
-    _storage: std::fs::File,
+    _storage: instance_location::InstanceLease,
     tasks: Arc<Mutex<HashMap<String, ContentTask>>>,
     instance_id: String,
 }
@@ -1112,7 +1112,7 @@ fn acquire_content_task(
     instance_id: &str,
     location: InstanceLocation,
 ) -> Result<ContentTaskReset, String> {
-    let (storage, paths) = location.resolve()?;
+    let (storage, paths) = location.reserve(instance_id)?;
     let tasks = Arc::clone(&state.0);
     {
         let mut active = tasks.lock().map_err(|_| "内容任务状态不可用".to_string())?;
@@ -1339,6 +1339,20 @@ mod tests {
             drop(install);
             assert!(super::hold_install_paths(Some(&candidate)).is_ok());
             return;
+        }
+        let paths = data::AppPaths::resolve().unwrap();
+        let current = instance::list_instances_in(&paths).unwrap().pop().unwrap();
+        let record = data::lock_instance_record(&paths, &current.id);
+        if role == "busy" {
+            assert!(matches!(record, Err(data::DataError::InstanceBusy)));
+            let location = serde_json::from_value(serde_json::json!({
+                "minecraftRoot": paths.minecraft_root,
+                "instancesDir": paths.instances_dir,
+            })).unwrap();
+            assert!(super::delete_instance(location, current.id).is_err());
+            assert_eq!(instance::list_instances_in(&paths).unwrap().len(), 1);
+        } else {
+            drop(record.expect("instance lock should be released after the task"));
         }
         let original = settings.clone();
         settings.game_directories.push(data::GameDirectory { path: candidate.clone(), legacy_instances_directory: None });

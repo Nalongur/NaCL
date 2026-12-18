@@ -10,7 +10,23 @@ pub(crate) struct InstanceLocation {
     instances_dir: PathBuf,
 }
 
+pub(crate) struct InstanceLease {
+    _record: std::fs::File,
+    _storage: std::fs::File,
+}
+
 impl InstanceLocation {
+    pub(crate) fn reserve(self, id: &str) -> Result<(InstanceLease, AppPaths), String> {
+        let (storage, paths) = self.resolve()?;
+        let record = launcher_core::data::lock_instance_record(&paths, id)
+            .map_err(|error| error.to_string())?;
+        let lease = InstanceLease {
+            _record: record,
+            _storage: storage,
+        };
+        Ok((lease, paths))
+    }
+
     pub(crate) fn resolve(self) -> Result<(std::fs::File, AppPaths), String> {
         let storage = super::hold_storage_paths()?;
         let paths = AppPaths::resolve().map_err(|error| error.to_string())?;

@@ -22,6 +22,7 @@ pub enum DataError {
         source: serde_json::Error,
     },
     InstallDirectoryBusy,
+    InstanceBusy,
     InvalidSettingsValue(&'static str),
     SerializeSettings(serde_json::Error),
 }
@@ -55,6 +56,7 @@ impl fmt::Display for DataError {
                 path.display()
             ),
             Self::InstallDirectoryBusy => formatter.write_str("游戏目录或缓存已有安装、修复或清理任务，请稍后重试"),
+            Self::InstanceBusy => formatter.write_str("该实例正在运行或被其他任务使用，请退出游戏或等待任务结束后重试"),
             Self::InvalidSettingsValue(message) => {
                 write!(formatter, "settings value is invalid: {message}")
             }
@@ -518,6 +520,23 @@ pub fn hold_storage_paths() -> DataResult<fs::File> {
     let defaults = AppPaths::installation_defaults()?;
     let lock = open_storage_lock(&defaults)?;
     lock.try_lock_shared().map_err(|error| storage_lock_error(&defaults, error))?;
+    Ok(lock)
+}
+
+/// Keep the lock outside the record so it remains valid during recycling and restore.
+/// Never unlink it on release: another process may already have opened the same file.
+pub fn lock_instance_record(paths: &AppPaths, id: &str) -> DataResult<fs::File> {
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(DataError::InvalidSettingsValue("实例标识无效"));
+    }
+    let path = paths
+        .instances_dir
+        .join(format!(".instance-{}.lock", id.to_ascii_lowercase()));
+    let lock = open_lock_file(&path)?;
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => DataError::InstanceBusy,
+        fs::TryLockError::Error(source) => io_error("lock instance record", &path, source),
+    })?;
     Ok(lock)
 }
 
@@ -1729,6 +1748,26 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn instance_lock_is_scoped_to_one_record_and_released_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(root.path().join("a"), root.path().join("b"));
+        paths.initialize().unwrap();
+        let id = "abcdef0123456789abcdef0123456789";
+        let lock = super::lock_instance_record(&paths, id).unwrap();
+        for same in [id.to_owned(), id.to_uppercase()] {
+            assert!(matches!(
+                super::lock_instance_record(&paths, &same),
+                Err(super::DataError::InstanceBusy)
+            ));
+        }
+        assert!(super::lock_instance_record(&paths, "../unexpected").is_err());
+        let other = super::lock_instance_record(&paths, &"1".repeat(32)).unwrap();
+        drop(lock);
+        assert!(super::lock_instance_record(&paths, id).is_ok());
+        drop(other);
+    }
+
     #[test]
     fn stale_preferences_cannot_revert_or_restore_instance_selection() {
         let root = tempfile::tempdir().unwrap();
