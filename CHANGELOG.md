@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 游戏运行时，其他新版 NaCL 窗口会拒绝重复启动或修改同一实例。复制、迁移时会检查存档占用并跳过世界的 `session.lock` 文件。
 - 在另一窗口切换游戏目录后，旧窗口会拒绝对同编号实例的删除、启动、内容修改和文件维护请求。重新打开启动器并核对目录后再操作。
 - 复制实例后切换主题或保存偏好，不再把上次选择改回原实例。关闭实例记忆并重新开启时，已清除的选择不会被旧设置恢复。
 - 安装进度监听延迟时，启动器仍可读取配置并检查游戏退出状态。
@@ -14,6 +15,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Prevent a second updated NaCL window from launching or modifying the same instance during gameplay. Check for locked worlds and omit world `session.lock` files when copying or migrating.
 - Reject stale instance, launch, content and maintenance requests after another window switches game directories. Reopen the launcher to confirm the active directory.
 - Preserve the selected copy when saving preferences after duplicating an instance. Re-enabling instance memory no longer restores an ID from a stale settings form.
 - Keep loading settings and checking game exits while installation progress registration is pending.
