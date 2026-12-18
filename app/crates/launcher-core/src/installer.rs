@@ -298,7 +298,7 @@ where
     );
     let created_instance_id = instance.id.clone();
     let game = instance.game_path(&paths)?;
-    let published = instance::write_version_files(&paths, &instance, &game)
+    let published = instance::write_version_files(&paths, &instance, &game, prepared.revision.as_ref())
         .and_then(|()| {
             if initialize_language {
                 crate::language::initialize_default_language_for_version(
@@ -357,7 +357,7 @@ where
         return Err(LoaderError::InvalidProfile("修复配置与原实例不匹配".into()).into());
     }
     let game = instance.version_path(paths)?;
-    instance::write_version_files(paths, instance, &game)?;
+    instance::write_version_files(paths, instance, &game, prepared.revision.as_ref())?;
     report_complete(&progress, &instance.name, prepared.total_files);
     Ok(())
 }
@@ -377,6 +377,7 @@ fn report_complete(progress: &impl Fn(InstallProgress), name: &str, total_files:
 
 struct PreparedInstall {
     loader: LoaderConfig,
+    revision: Option<instance::AssetIndexRevision>,
     total_files: usize,
     default_language: String,
     asset_contents: String,
@@ -498,14 +499,13 @@ where
         }
     }
 
-    let asset_index_path = paths
-        .assets_dir
-        .join("indexes")
-        .join(format!("{}.json", metadata.asset_index.id));
+    let indexes = paths.assets_dir.join("indexes");
+    let index_id = local_index_id(&indexes, &metadata.asset_index.id, &metadata.asset_index.sha1)?;
+    let asset_index_path = indexes.join(format!("{index_id}.json"));
     download_one(
         &build_client(&download_settings)?,
         &DownloadSpec {
-            label: format!("assets/indexes/{}.json", metadata.asset_index.id),
+            label: format!("assets/indexes/{index_id}.json"),
             url: metadata.asset_index.url.clone(),
             sha1: metadata.asset_index.sha1.clone(),
             size: metadata.asset_index.size,
@@ -683,8 +683,14 @@ where
         download_engine: DownloadEngine::Streaming,
         active_connections: 0,
     });
+    let revision = (index_id != metadata.asset_index.id).then_some(instance::AssetIndexRevision {
+        original_id: metadata.asset_index.id,
+        local_id: index_id,
+        sha1: metadata.asset_index.sha1,
+    });
     Ok(PreparedInstall {
         loader: loader_config,
+        revision,
         total_files: library_downloads.len() + asset_downloads.len() + loader_artifact_count,
         default_language: launcher_settings.default_game_language,
         asset_contents,
@@ -1182,6 +1188,40 @@ fn ensure_loader_client_alias(
     Ok(())
 }
 
+fn local_index_id(indexes: &Path, id: &str, sha1: &str) -> Result<String, InstallError> {
+    if !valid_profile_id(id) || matches!(id, "." | "..") {
+        return Err(InstallError::InvalidDownloadPath(id.to_owned()));
+    }
+    if !sha1.is_empty() && (sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(InstallError::ChecksumMismatch(format!(
+            "assets/indexes/{id}.json"
+        )));
+    }
+    let exists = |path: &Path, directory: bool| match fs::symlink_metadata(path) {
+        Ok(info) => {
+            let expected_type = if directory { info.is_dir() } else { info.is_file() };
+            if !expected_type || crate::data::is_reparse(&info) {
+                return Err(InstallError::InvalidDownloadPath(path.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error("检查资源索引路径", path, error)),
+    };
+    let base = indexes.join(format!("{id}.json"));
+    if !exists(indexes, true)?
+        || !exists(&base, false)?
+        || sha1.is_empty()
+        || file_sha1(&base)?.eq_ignore_ascii_case(sha1)
+    {
+        return Ok(id.to_owned());
+    }
+    // A different revision may still be pinned by another launcher or instance.
+    let revision = format!("{id}-nacl-{}", sha1.to_ascii_lowercase());
+    exists(&indexes.join(format!("{revision}.json")), false)?;
+    Ok(revision)
+}
+
 fn valid_profile_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1446,6 +1486,93 @@ mod tests {
     use crate::instance::GameLoader;
     use std::collections::HashMap;
     use std::fs;
+
+    #[test]
+    fn asset_index_revisions_keep_existing_instances_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let old = dir.join("17.json");
+        fs::write(&old, b"old revision").unwrap();
+        let old_hash = super::file_sha1(&old).unwrap();
+        let latest = dir.join("new.json");
+        fs::write(&latest, b"new revision").unwrap();
+        let hash = super::file_sha1(&latest).unwrap();
+
+        assert_eq!(super::local_index_id(dir, "17", &old_hash).unwrap(), "17");
+        let selected = super::local_index_id(dir, "17", &hash).unwrap();
+        assert_ne!(selected, "17");
+        fs::copy(latest, dir.join(format!("{selected}.json"))).unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"old revision");
+        assert_eq!(super::local_index_id(dir, "17", &hash).unwrap(), selected);
+        assert_eq!(super::local_index_id(dir, "18", &hash).unwrap(), "18");
+    }
+
+    #[test]
+    fn asset_index_revisions_are_local_to_the_published_version() {
+        use crate::instance::{self, AssetIndexRevision, CreateInstanceRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(temp.path().join("data"), temp.path().join("local"));
+        let instance = instance::create_instance_in(
+            &paths,
+            CreateInstanceRequest {
+                name: "Revision".into(),
+                game_version: "1.21.1".into(),
+            },
+        )
+        .unwrap();
+        let indexes = paths.assets_dir.join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(indexes.join("17.json"), b"old").unwrap();
+        let bytes = br#"{"objects":{}}"#;
+        let staged = indexes.join("staged");
+        fs::write(&staged, bytes).unwrap();
+        let sha1 = super::file_sha1(&staged).unwrap();
+        let local_id = super::local_index_id(&indexes, "17", &sha1).unwrap();
+        fs::rename(staged, indexes.join(format!("{local_id}.json"))).unwrap();
+        let cached = paths.versions_dir.join("1.21.1.json");
+        let profile = serde_json::json!({
+            "id":"1.21.1","assets":"17","assetIndex":{"id":"17","sha1":sha1},
+            "downloads":{"client":{}},"libraries":[]
+        })
+        .to_string();
+        fs::write(&cached, &profile).unwrap();
+        fs::write(paths.versions_dir.join("1.21.1.jar"), b"client").unwrap();
+        let game = instance.game_path(&paths).unwrap();
+        let mut revision = AssetIndexRevision {
+            original_id: "17".into(),
+            local_id,
+            sha1,
+        };
+        instance::write_version_files(&paths, &instance, &game, Some(&revision)).unwrap();
+        let config = game.join("Revision.json");
+        let published = fs::read(&config).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&published).unwrap();
+        assert_eq!(json["assetIndex"]["id"], revision.local_id);
+        assert_eq!(json["assets"], revision.local_id);
+        assert_eq!(fs::read_to_string(cached).unwrap(), profile);
+        assert!(
+            crate::maintenance::scan_instance_files_in(&paths, &instance)
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+        revision.sha1 = "0".repeat(40);
+        assert!(instance::write_version_files(&paths, &instance, &game, Some(&revision)).is_err());
+        assert_eq!(fs::read(config).unwrap(), published);
+    }
+
+    #[test]
+    fn asset_index_revisions_reject_invalid_destinations() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let hash = "a".repeat(40);
+        assert!(super::local_index_id(dir, "../17", &hash).is_err());
+        assert!(super::local_index_id(dir, "17", "../bad").is_err());
+        fs::write(dir.join("17.json"), b"existing").unwrap();
+        fs::create_dir(dir.join(format!("17-nacl-{hash}.json"))).unwrap();
+        assert!(super::local_index_id(dir, "17", &hash).is_err());
+        assert_eq!(fs::read(dir.join("17.json")).unwrap(), b"existing");
+    }
 
     #[test]
     fn rejects_parent_directory_download_paths() {

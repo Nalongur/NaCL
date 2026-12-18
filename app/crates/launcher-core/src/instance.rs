@@ -581,16 +581,40 @@ impl InstanceConfig {
     }
 }
 
+pub(crate) struct AssetIndexRevision {
+    pub original_id: String,
+    pub local_id: String,
+    pub sha1: String,
+}
+
+enum VersionSource<'a> {
+    Cache(Option<&'a AssetIndexRevision>),
+    Installed,
+}
+
 pub(crate) fn write_version_files(
     paths: &AppPaths,
     instance: &InstanceConfig,
     target: &Path,
+    revision: Option<&AssetIndexRevision>,
 ) -> InstanceResult<()> {
     let profile = instance.cached_profile();
     let metadata = paths.versions_dir.join(format!("{profile}.json"));
     let client = paths.versions_dir.join(format!("{profile}.jar"));
-    let client = if client.is_file() { client } else { paths.versions_dir.join(format!("{}.jar", instance.game_version)) };
-    publish_version_files(instance, target, metadata, &client, true)
+    let client = if client.is_file() {
+        client
+    } else {
+        paths
+            .versions_dir
+            .join(format!("{}.jar", instance.game_version))
+    };
+    publish_version_files(
+        instance,
+        target,
+        metadata,
+        &client,
+        VersionSource::Cache(revision),
+    )
 }
 
 fn publish_version_files(
@@ -598,24 +622,51 @@ fn publish_version_files(
     target: &Path,
     metadata: PathBuf,
     client: &Path,
-    from_cache: bool,
+    source: VersionSource<'_>,
 ) -> InstanceResult<()> {
     let name = instance.version_name()?;
     for path in [metadata.as_path(), client] {
         let info = fs::symlink_metadata(path).map_err(|e| io_error("检查版本文件", path, e))?;
         if !info.is_file() || is_link(&info) {
-            return Err(InstanceError::InvalidInstanceValue("版本配置和客户端必须是普通文件"));
+            return Err(InstanceError::InvalidInstanceValue(
+                "版本配置和客户端必须是普通文件",
+            ));
         }
     }
-    let mut json: serde_json::Value = if from_cache {
-        let raw = fs::read(&metadata).map_err(|source| io_error("读取启动配置", &metadata, source))?;
-        serde_json::from_slice(&raw)
-            .map_err(|source| InstanceError::InvalidConfig { path: metadata.clone(), source })?
+    let mut json: serde_json::Value = if matches!(source, VersionSource::Cache(_)) {
+        let raw =
+            fs::read(&metadata).map_err(|source| io_error("读取启动配置", &metadata, source))?;
+        serde_json::from_slice(&raw).map_err(|source| InstanceError::InvalidConfig {
+            path: metadata.clone(),
+            source,
+        })?
     } else {
         crate::game_directory::read_profile_file(&metadata).map_err(InstanceError::External)?
     };
-    let object = json.as_object_mut().ok_or(InstanceError::InvalidConfigStructure(metadata))?;
-    if from_cache {
+    let object = json
+        .as_object_mut()
+        .ok_or(InstanceError::InvalidConfigStructure(metadata))?;
+    if let VersionSource::Cache(revision) = source {
+        if let Some(revision) = revision {
+            let index = object
+                .get_mut("assetIndex")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or(InstanceError::InvalidInstanceValue("启动配置缺少资源索引"))?;
+            if index.get("id").and_then(|v| v.as_str()) != Some(&revision.original_id)
+                || !index
+                    .get("sha1")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(&revision.sha1))
+            {
+                return Err(InstanceError::InvalidInstanceValue(
+                    "启动配置与已下载的资源索引不一致",
+                ));
+            }
+            index.insert("id".into(), revision.local_id.clone().into());
+            if object.get("assets").and_then(|v| v.as_str()) == Some(&revision.original_id) {
+                object.insert("assets".into(), revision.local_id.clone().into());
+            }
+        }
         // Cached loader profiles already contain the base game's arguments and libraries.
         object.remove("inheritsFrom");
         object.remove("jar");
@@ -627,8 +678,11 @@ fn publish_version_files(
     if !ini.exists() {
         let pcl = target.join("PCL");
         fs::create_dir_all(&pcl).map_err(|source| io_error("创建 PCL 配置目录", &pcl, source))?;
-        fs::write(&ini, "VersionArgumentIndie:1\r\nVersionArgumentIndieV2:True\r\n")
-            .map_err(|source| io_error("设置 PCL 版本隔离", &ini, source))?;
+        fs::write(
+            &ini,
+            "VersionArgumentIndie:1\r\nVersionArgumentIndieV2:True\r\n",
+        )
+        .map_err(|source| io_error("设置 PCL 版本隔离", &ini, source))?;
     }
     let metadata = target.join(format!("{name}.json"));
     let contents = serde_json::to_vec_pretty(&json).map_err(InstanceError::SerializeConfig)?;
@@ -792,7 +846,7 @@ fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCon
                 copy_tree(&source, target, &[], true)?;
             }
         }
-        write_version_files(paths, &instance, staging.path())?;
+        write_version_files(paths, &instance, staging.path(), None)?;
         crate::maintenance::verify_migrated_files(paths, &instance, staging.path())?;
     }
     move_directory(staging.path(), &target, "发布共享版本目录")?;
@@ -1054,10 +1108,12 @@ pub fn duplicate_instance_in(
         }
         if duplicate.installation.state == InstallationState::Ready {
             if is_legacy {
-                write_version_files(paths, &duplicate, game_staging.path())?;
+                write_version_files(paths, &duplicate, game_staging.path(), None)?;
             } else {
                 let client = metadata.with_extension("jar");
-                publish_version_files(&duplicate, game_staging.path(), metadata, &client, false)?;
+                publish_version_files(
+                    &duplicate, game_staging.path(), metadata, &client, VersionSource::Installed,
+                )?;
             }
         }
         let game_destination = versions.join(duplicate.version_name()?);
