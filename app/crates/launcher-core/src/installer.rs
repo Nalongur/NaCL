@@ -132,12 +132,39 @@ struct DownloadSpec {
     destination: PathBuf,
 }
 
-const EMPTY_TRANSFER: TransferUpdate = TransferUpdate {
+pub(crate) const EMPTY_TRANSFER: TransferUpdate = TransferUpdate {
     downloaded_bytes: 0,
     speed_bytes_per_second: 0,
     engine: DownloadEngine::Cache,
     active_connections: 0,
 };
+
+pub(crate) const STARTING_TRANSFER: TransferUpdate = TransferUpdate {
+    engine: DownloadEngine::Streaming,
+    ..EMPTY_TRANSFER
+};
+
+pub(crate) fn transfer_reporter<'a>(
+    progress: &'a (impl Fn(InstallProgress) + Sync),
+    stage: InstallStage,
+    label: &'a str,
+    completed_files: usize,
+    total_files: usize,
+    previous_bytes: u64,
+) -> impl Fn(TransferUpdate) + Sync + 'a {
+    move |update| {
+        progress(InstallProgress {
+            stage,
+            completed_files,
+            total_files,
+            current_file: label.to_owned(),
+            downloaded_bytes: previous_bytes + update.downloaded_bytes,
+            download_speed_bytes_per_second: update.speed_bytes_per_second,
+            download_engine: update.engine,
+            active_connections: update.active_connections,
+        });
+    }
+}
 
 #[derive(Debug)]
 pub enum InstallError {
@@ -436,32 +463,14 @@ where
             .find(|runtime| runtime.major_version == Some(required_java_major));
         if selected_java.is_none() {
             if launcher_settings.manage_runtimes {
-                progress(InstallProgress {
-                    stage: InstallStage::Metadata,
-                    completed_files: 0,
-                    total_files: 0,
-                    current_file: format!("Java {required_java_major} 运行环境"),
-                    downloaded_bytes: 0,
-                    download_speed_bytes_per_second: 0,
-                    download_engine: DownloadEngine::Streaming,
-                    active_connections: 0,
-                });
+                let label = format!("Java {required_java_major} 运行环境");
+                let report = transfer_reporter(&progress, InstallStage::Metadata, &label, 0, 0, 0);
+                report(STARTING_TRANSFER);
                 selected_java = Some(
                     java::install_managed_runtime_controlled(
                         required_java_major,
                         &control,
-                        &|update| {
-                            progress(InstallProgress {
-                                stage: InstallStage::Metadata,
-                                completed_files: 0,
-                                total_files: 0,
-                                current_file: format!("Java {required_java_major} 运行环境"),
-                                downloaded_bytes: update.downloaded_bytes,
-                                download_speed_bytes_per_second: update.speed_bytes_per_second,
-                                download_engine: update.engine,
-                                active_connections: update.active_connections,
-                            });
-                        },
+                        &report,
                     )
                     .map_err(|error| match error {
                         JavaError::Cancelled => InstallError::Cancelled,
@@ -1347,22 +1356,8 @@ fn download_single(
     control: &(impl Fn() -> InstallControl + Sync),
     progress: &(impl Fn(InstallProgress) + Sync),
 ) -> Result<(), InstallError> {
-    let report = |update: TransferUpdate| {
-        progress(InstallProgress {
-            stage,
-            completed_files: 0,
-            total_files: 1,
-            current_file: download.label.clone(),
-            downloaded_bytes: update.downloaded_bytes,
-            download_speed_bytes_per_second: update.speed_bytes_per_second,
-            download_engine: update.engine,
-            active_connections: update.active_connections,
-        });
-    };
-    report(TransferUpdate {
-        engine: DownloadEngine::Streaming,
-        ..EMPTY_TRANSFER
-    });
+    let report = transfer_reporter(progress, stage, &download.label, 0, 1, 0);
+    report(STARTING_TRANSFER);
     download_one(
         &build_client(settings)?,
         download,

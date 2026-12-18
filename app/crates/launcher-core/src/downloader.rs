@@ -584,7 +584,6 @@ where
             offset += count as u64;
             attempt_bytes += count as u64;
             let total = downloaded.fetch_add(count as u64, Ordering::Relaxed) + count as u64;
-            limiter.throttle(count as u64, control)?;
             let speed = transfer_rate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -595,6 +594,7 @@ where
                 engine: DownloadEngine::Segmented,
                 active_connections: active.load(Ordering::Relaxed).min(u64::from(u8::MAX)) as u8,
             });
+            limiter.throttle(count as u64, control)?;
         };
         match result {
             Ok(()) => return Ok(()),

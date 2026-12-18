@@ -798,7 +798,15 @@ where
                 version.id,
                 safe_file_name(&file.filename)?
             ));
-            download_verified(&downloads, file, &destination, &control)?;
+            let report = installer::transfer_reporter(
+                &progress,
+                installer::InstallStage::Metadata,
+                &file.filename,
+                0,
+                1,
+                0,
+            );
+            download_verified(&downloads, file, &destination, &control, &report)?;
             destination
         }
         (None, Some(path)) => {
@@ -1269,7 +1277,13 @@ fn install_resolved_version(
         .downloads_dir
         .join("content")
         .join(format!("{}-{file_name}", version.id));
-    download_verified(downloads, &file, &cache_file, &|| DownloadControl::Running)?;
+    download_verified(
+        downloads,
+        &file,
+        &cache_file,
+        &|| DownloadControl::Running,
+        &|_| {},
+    )?;
 
     let existing_index = manifest.items.iter().position(|item| {
         item.project_id.as_ref() == Some(&version.project_id)
@@ -1424,7 +1438,8 @@ fn download_verified<C>(
     file: &VersionFile,
     destination: &Path,
     control: &C,
-) -> Result<(), ContentError>
+    report: &(impl Fn(downloader::TransferUpdate) + Sync),
+) -> Result<u64, ContentError>
 where
     C: Fn() -> DownloadControl + Sync,
 {
@@ -1438,10 +1453,12 @@ where
             .map_err(|source| io_error("创建内容缓存目录", parent, source))?;
     }
     if destination.is_file() && verify_file(destination, file)? {
-        return Ok(());
+        report(installer::EMPTY_TRANSFER);
+        return Ok(0);
     }
     let temporary = destination.with_extension("part");
-    downloader::download(
+    report(installer::STARTING_TRANSFER);
+    let outcome = downloader::download(
         &downloads.client,
         DownloadRequest {
             label: &file.filename,
@@ -1456,7 +1473,7 @@ where
         },
         downloads.options,
         control,
-        &|_| {},
+        report,
     )
     .map_err(|error| match error {
         downloader::DownloadError::Cancelled => {
@@ -1474,7 +1491,7 @@ where
     }
     fs::rename(&temporary, destination)
         .map_err(|source| io_error("完成内容下载", destination, source))?;
-    Ok(())
+    Ok(outcome.downloaded_bytes)
 }
 
 fn verify_file(path: &Path, file: &VersionFile) -> Result<bool, ContentError> {
@@ -1667,6 +1684,7 @@ where
         })
         .collect::<Vec<_>>();
     let total_files = eligible_files.len();
+    let mut downloaded_bytes = 0;
     let mut cached = Vec::with_capacity(total_files);
     let mut manifest = ContentManifest::default();
     for (position, file) in eligible_files.into_iter().enumerate() {
@@ -1684,16 +1702,14 @@ where
             .and_then(|value| value.to_str())
             .ok_or_else(|| ContentError::UnsafePath(file.path.clone()))?
             .to_string();
-        progress(InstallProgress {
-            stage: installer::InstallStage::Finalizing,
-            completed_files: position,
+        let report = installer::transfer_reporter(
+            progress,
+            installer::InstallStage::Finalizing,
+            &file.path,
+            position,
             total_files,
-            current_file: file.path.clone(),
-            downloaded_bytes: 0,
-            download_speed_bytes_per_second: 0,
-            download_engine: downloader::DownloadEngine::Streaming,
-            active_connections: 0,
-        });
+            downloaded_bytes,
+        );
         let checksum = file
             .hashes
             .get("sha512")
@@ -1704,7 +1720,7 @@ where
             .join("modpacks")
             .join(stable_id(checksum))
             .with_extension("tmp");
-        download_verified(
+        downloaded_bytes += download_verified(
             downloads,
             &VersionFile {
                 hashes: file.hashes.clone(),
@@ -1715,6 +1731,7 @@ where
             },
             &cache,
             control,
+            &report,
         )?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)
