@@ -5,7 +5,7 @@ type VersionRequest = { name: string; versionId: string; loader: LoaderKind; loa
 type ModpackRequest = { name: string; versionId: string | null; localPath: string | null };
 type Kind = 'version' | 'modpack';
 type Status = 'idle' | 'installing' | 'paused' | 'cancelling';
-type Snapshot = { status: Status; taskId: string | null };
+type Snapshot = { status: Status; taskId: string | null; name: string; progress: InstallProgress | null };
 type Progress = InstallProgress & { taskId?: string | null };
 type Command = 'pause' | 'resume' | 'cancel';
 
@@ -59,7 +59,8 @@ export function createInstallTask(context: Context) {
         finish();
         kind.value = 'restored';
         taskId.value = snapshot.taskId;
-        installTaskName.value = snapshot.taskId ? '已有安装任务' : '后台维护任务';
+        installTaskName.value = snapshot.name || (snapshot.taskId ? '整合包' : '后台维护任务');
+        installProgress.value = snapshot.progress;
       }
       installState.value = snapshot.status;
     } catch {

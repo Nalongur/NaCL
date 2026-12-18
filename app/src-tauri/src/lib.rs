@@ -714,7 +714,7 @@ async fn repair_instance(
     let (storage, paths) = location.reserve(&instance_id)?;
     let directories = launcher_core::data::lock_install_directories(&paths)
         .map_err(|error| error.to_string())?;
-    let reset = state.begin(None, "已有安装或修复任务正在运行")?;
+    let reset = state.begin(None, "", "已有安装或修复任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _guards = (storage, directories);
         launcher_core::maintenance::repair_instance_controlled(
@@ -781,12 +781,13 @@ async fn install_modpack(
     request: launcher_core::content::InstallModpackRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let storage = hold_install_paths(expected_game_root.as_deref())?;
-    let reset = state.begin(task_id.clone(), "已有安装任务正在运行")?;
+    let reset = state.begin(task_id.clone(), &request.name, "已有安装任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
         let result = launcher_core::content::install_modpack_controlled(
             request,
             |progress| {
+                reset.record(&progress);
                 let _ = app.emit("install-progress", TaskProgress { task_id: task_id.as_deref(), progress });
             },
             || reset.control(),
@@ -812,12 +813,13 @@ async fn install_instance(
     request: launcher_core::installer::InstallInstanceRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let storage = hold_install_paths(expected_game_root.as_deref())?;
-    let reset = state.begin(task_id.clone(), "已有安装任务正在运行")?;
+    let reset = state.begin(task_id.clone(), &request.name, "已有安装任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
         let result = launcher_core::installer::install_instance_controlled(
             request,
             |progress| {
+                reset.record(&progress);
                 let _ = app.emit("install-progress", TaskProgress { task_id: task_id.as_deref(), progress });
             },
             || reset.control(),
@@ -1372,7 +1374,7 @@ mod tests {
     fn install_state_resets_after_normal_exit() {
         let state = InstallTaskState::default();
         {
-            let _reset = state.begin(None, "busy").unwrap();
+            let _reset = state.begin(None, "", "busy").unwrap();
         }
         assert_eq!(state.status(), "idle");
     }
@@ -1382,7 +1384,7 @@ mod tests {
         let state = InstallTaskState::default();
         let unwind_state = state.clone();
         let _ = std::panic::catch_unwind(move || {
-            let _reset = unwind_state.begin(None, "busy").unwrap();
+            let _reset = unwind_state.begin(None, "", "busy").unwrap();
             panic!("simulated installer panic");
         });
         assert_eq!(state.status(), "idle");

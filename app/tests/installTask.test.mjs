@@ -98,10 +98,15 @@ test('pause, resume and cancel are scoped to one id and cancellation cannot hide
 });
 
 test('restored tasks poll until idle, then refresh instances exactly once', async () => {
-  let snapshot = { status: 'paused', taskId: 'restored' };
+  let snapshot = { status: 'paused', taskId: 'restored', name: 'Quilt', progress: { downloadedBytes: 7648 } };
   const { task, reloads, calls } = setup({ get_install_snapshot: () => snapshot });
   await task.sync();
+  assert.equal(task.installTaskName.value, 'Quilt');
+  assert.equal(task.installProgress.value.downloadedBytes, 7648);
   await task.resume();
+  task.progress({ taskId: 'restored', downloadedBytes: 8192 });
+  await task.reconcile();
+  assert.equal(task.installProgress.value.downloadedBytes, 8192);
   assert.equal(calls[1].args.taskId, 'restored');
   snapshot = { status: 'idle', taskId: null };
   await Promise.all([task.reconcile(), task.reconcile()]);
