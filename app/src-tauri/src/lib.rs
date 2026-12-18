@@ -1,4 +1,6 @@
+mod install_task;
 mod notifications;
+use install_task::{Action, InstallTaskState, TaskProgress};
 mod window_behavior;
 
 #[tauri::command]
@@ -300,9 +302,7 @@ async fn change_instance_layout(
     if running.active.contains(&instance_id) {
         return Err("请先退出游戏".into());
     }
-    installs.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "请先结束安装或修复任务".to_string())?;
-    let install_guard = InstallTaskReset(Arc::clone(&installs.0));
+    let install_guard = installs.exclusive("请先结束安装或修复任务")?;
     let content_guard = acquire_content_task(&content, &instance_id)?;
     running.active.insert(instance_id.clone());
     let game_guard = LayoutGameGuard { games: Arc::clone(&games.0), id: instance_id };
@@ -411,9 +411,7 @@ fn update_storage_paths(
     if !content_tasks.is_empty() || !game_tasks.active.is_empty() {
         return Err("请先结束游戏和内容任务，再切换目录".into());
     }
-    install.0.compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "请先结束安装或修复任务，再切换目录".to_string())?;
-    let _reset = InstallTaskReset(Arc::clone(&install.0));
+    let _reset = install.exclusive("请先结束安装或修复任务，再切换目录")?;
     launcher_core::data::update_storage_paths_if_unchanged(settings, expected).map_err(|error| error.to_string())
 }
 
@@ -433,12 +431,10 @@ async fn import_game_version(
     game_directory_choice: launcher_core::game_directory::GameDirectoryChoice,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let storage = hold_storage_paths()?;
-    install.0.compare_exchange(0, 4, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "请等待当前安装、修复或目录操作结束".to_string())?;
-    let control = Arc::clone(&install.0);
+    let guard = install.exclusive("请等待当前安装、修复或目录操作结束")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset = InstallTaskReset(control);
+        let _reset = guard;
         let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
         let expected_root = game_root.canonicalize().map_err(|_| "原游戏目录已不可用，请重新识别".to_string())?;
         let current_root = paths.minecraft_root.canonicalize().map_err(|_| "当前游戏目录不可用".to_string())?;
@@ -457,9 +453,7 @@ fn memory_report() -> Result<launcher_core::system::MemoryReport, String> {
 
 #[tauri::command]
 fn clean_temporary_downloads(state: tauri::State<'_, InstallTaskState>) -> Result<u64, String> {
-    if state.0.load(Ordering::SeqCst) != 0 {
-        return Err("安装任务运行期间不能清理临时下载文件".to_string());
-    }
+    let _reset = state.exclusive("安装任务运行期间不能清理临时下载文件")?;
     let _guards = hold_install_paths(None)?;
     launcher_core::system::clean_temporary_downloads().map_err(|error| error.to_string())
 }
@@ -666,25 +660,15 @@ async fn repair_instance(
     instance_id: String,
 ) -> Result<launcher_core::maintenance::RepairInstanceReport, String> {
     let storage = hold_install_paths(None)?;
-    state
-        .0
-        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "已有安装或修复任务正在运行".to_string())?;
-    let control = Arc::clone(&state.0);
-    let reset = InstallTaskReset(Arc::clone(&control));
+    let reset = state.begin(None, "已有安装或修复任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset_on_exit = reset;
         launcher_core::maintenance::repair_instance_controlled(
             &instance_id,
             |progress| {
                 let _ = app.emit("install-progress", progress);
             },
-            || match control.load(Ordering::SeqCst) {
-                2 => launcher_core::installer::InstallControl::Paused,
-                3 => launcher_core::installer::InstallControl::Cancelled,
-                _ => launcher_core::installer::InstallControl::Running,
-            },
+            || reset.control(),
         )
         .map_err(|error| error.to_string())
     })
@@ -734,34 +718,25 @@ async fn list_loader_versions(
 async fn install_modpack(
     app: tauri::AppHandle,
     state: tauri::State<'_, InstallTaskState>,
+    task_id: Option<String>,
     expected_game_root: Option<std::path::PathBuf>,
     request: launcher_core::content::InstallModpackRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let storage = hold_install_paths(expected_game_root.as_deref())?;
-    state
-        .0
-        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "已有安装任务正在运行".to_string())?;
-    let control = Arc::clone(&state.0);
-    let reset = InstallTaskReset(Arc::clone(&control));
+    let reset = state.begin(task_id.clone(), "已有安装任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset_on_exit = reset;
         let result = launcher_core::content::install_modpack_controlled(
             request,
             |progress| {
-                let _ = app.emit("install-progress", progress);
+                let _ = app.emit("install-progress", TaskProgress { task_id: task_id.as_deref(), progress });
             },
-            || match control.load(Ordering::SeqCst) {
-                2 => launcher_core::installer::InstallControl::Paused,
-                3 => launcher_core::installer::InstallControl::Cancelled,
-                _ => launcher_core::installer::InstallControl::Running,
-            },
+            || reset.control(),
         )
         .map_err(|error| error.to_string());
         match &result {
             Ok(_) => { notify_task(&app, "安装完成", "Minecraft 实例已安装完成"); }
-            Err(_) if control.load(Ordering::SeqCst) != 3 => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
+            Err(_) if !matches!(reset.control(), launcher_core::installer::InstallControl::Cancelled) => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
             _ => {}
         }
         result
@@ -774,34 +749,25 @@ async fn install_modpack(
 async fn install_instance(
     app: tauri::AppHandle,
     state: tauri::State<'_, InstallTaskState>,
+    task_id: Option<String>,
     expected_game_root: Option<std::path::PathBuf>,
     request: launcher_core::installer::InstallInstanceRequest,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let storage = hold_install_paths(expected_game_root.as_deref())?;
-    state
-        .0
-        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "已有安装任务正在运行".to_string())?;
-    let control = Arc::clone(&state.0);
-    let reset = InstallTaskReset(Arc::clone(&control));
+    let reset = state.begin(task_id.clone(), "已有安装任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage;
-        let _reset_on_exit = reset;
         let result = launcher_core::installer::install_instance_controlled(
             request,
             |progress| {
-                let _ = app.emit("install-progress", progress);
+                let _ = app.emit("install-progress", TaskProgress { task_id: task_id.as_deref(), progress });
             },
-            || match control.load(Ordering::SeqCst) {
-                2 => launcher_core::installer::InstallControl::Paused,
-                3 => launcher_core::installer::InstallControl::Cancelled,
-                _ => launcher_core::installer::InstallControl::Running,
-            },
+            || reset.control(),
         )
         .map_err(|error| error.to_string());
         match &result {
             Ok(_) => { notify_task(&app, "安装完成", "Minecraft 实例已安装完成"); }
-            Err(_) if control.load(Ordering::SeqCst) != 3 => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
+            Err(_) if !matches!(reset.control(), launcher_core::installer::InstallControl::Cancelled) => { report_task_failure(&app, launcher_core::logs::FailureKind::Install); }
             _ => {}
         }
         result
@@ -811,41 +777,28 @@ async fn install_instance(
 }
 
 #[tauri::command]
+fn get_install_snapshot(state: tauri::State<'_, InstallTaskState>) -> install_task::Snapshot {
+    state.snapshot()
+}
+
+#[tauri::command]
 fn get_install_status(state: tauri::State<'_, InstallTaskState>) -> &'static str {
-    match state.0.load(Ordering::SeqCst) {
-        1 => "installing",
-        2 => "paused",
-        3 => "cancelling",
-        _ => "idle",
-    }
+    state.status()
 }
 
 #[tauri::command]
-fn pause_install(state: tauri::State<'_, InstallTaskState>) -> Result<(), String> {
-    state
-        .0
-        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
-        .map(|_| ())
-        .map_err(|_| "当前安装任务无法暂停".to_string())
+fn pause_install(state: tauri::State<'_, InstallTaskState>, task_id: Option<String>) -> Result<(), String> {
+    state.apply(task_id.as_deref(), Action::Pause)
 }
 
 #[tauri::command]
-fn resume_install(state: tauri::State<'_, InstallTaskState>) -> Result<(), String> {
-    state
-        .0
-        .compare_exchange(2, 1, Ordering::SeqCst, Ordering::SeqCst)
-        .map(|_| ())
-        .map_err(|_| "当前安装任务没有暂停".to_string())
+fn resume_install(state: tauri::State<'_, InstallTaskState>, task_id: Option<String>) -> Result<(), String> {
+    state.apply(task_id.as_deref(), Action::Resume)
 }
 
 #[tauri::command]
-fn cancel_install(state: tauri::State<'_, InstallTaskState>) -> Result<(), String> {
-    let current = state.0.load(Ordering::SeqCst);
-    if current != 1 && current != 2 {
-        return Err("当前没有可取消的安装任务".to_string());
-    }
-    state.0.store(3, Ordering::SeqCst);
-    Ok(())
+fn cancel_install(state: tauri::State<'_, InstallTaskState>, task_id: Option<String>) -> Result<(), String> {
+    state.apply(task_id.as_deref(), Action::Cancel)
 }
 
 fn notify_task(app: &tauri::AppHandle, title: &str, body: &str) {
@@ -964,6 +917,7 @@ pub fn run() {
             get_offline_profile,
             get_microsoft_account,
             get_install_status,
+            get_install_snapshot,
             inspect_java_runtime,
             install_managed_java,
             install_instance,
@@ -1012,7 +966,7 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 fn configure_edit_menu(webview: &tauri::webview::PlatformWebview) -> windows_core::Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_11;
@@ -1048,10 +1002,7 @@ fn configure_edit_menu(webview: &tauri::webview::PlatformWebview) -> windows_cor
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
-#[derive(Default)]
-struct InstallTaskState(Arc<AtomicU8>);
 
-struct InstallTaskReset(Arc<AtomicU8>);
 
 #[derive(Default)]
 struct ContentTaskState(Arc<Mutex<HashMap<String, ContentTask>>>);
@@ -1167,11 +1118,7 @@ fn release_content_task(tasks: &Arc<Mutex<HashMap<String, ContentTask>>>, instan
     }
 }
 
-impl Drop for InstallTaskReset {
-    fn drop(&mut self) {
-        self.0.store(0, Ordering::SeqCst);
-    }
-}
+
 
 #[derive(Default)]
 struct GameTaskState(Arc<Mutex<GameProcesses>>);
@@ -1219,9 +1166,7 @@ impl Drop for AuthTaskReset {
 
 #[cfg(test)]
 mod tests {
-    use super::InstallTaskReset;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::Arc;
+    use super::InstallTaskState;
 
     #[test]
     fn polling_observes_the_exit_until_the_same_instance_launches_again() {
@@ -1338,22 +1283,22 @@ mod tests {
 
     #[test]
     fn install_state_resets_after_normal_exit() {
-        let state = Arc::new(AtomicU8::new(1));
+        let state = InstallTaskState::default();
         {
-            let _reset = InstallTaskReset(Arc::clone(&state));
+            let _reset = state.begin(None, "busy").unwrap();
         }
-        assert_eq!(state.load(Ordering::SeqCst), 0);
+        assert_eq!(state.status(), "idle");
     }
 
     #[test]
     fn install_state_resets_during_panic_unwind() {
-        let state = Arc::new(AtomicU8::new(1));
-        let unwind_state = Arc::clone(&state);
+        let state = InstallTaskState::default();
+        let unwind_state = state.clone();
         let _ = std::panic::catch_unwind(move || {
-            let _reset = InstallTaskReset(unwind_state);
+            let _reset = unwind_state.begin(None, "busy").unwrap();
             panic!("simulated installer panic");
         });
-        assert_eq!(state.load(Ordering::SeqCst), 0);
+        assert_eq!(state.status(), "idle");
     }
 }
 

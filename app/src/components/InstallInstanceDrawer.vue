@@ -15,6 +15,8 @@ const props = defineProps<{
   version: MinecraftVersion | null;
   installing: boolean;
   paused: boolean;
+  cancelling: boolean;
+  controlsDisabled: boolean;
   progress: InstallProgress | null;
   error: string;
   defaultMemoryMb: number;
@@ -35,7 +37,7 @@ const emit = defineEmits<{
 
 const name = ref("");
 const { loader, loaderVersion, loaderCatalog, loaderState, loaderError } = useLoaderCatalog(
-  () => props.open ? props.version?.id : undefined,
+  () => props.open || props.installing || props.paused ? props.version?.id : undefined,
   (loader, gameVersion) => invoke<LoaderCatalog>("list_loader_versions", { loader, gameVersion }),
 );
 const nameInput = ref<HTMLInputElement | null>(null);
@@ -71,6 +73,7 @@ const loaderLabels: Record<LoaderKind, string> = {
 watch(
   () => [props.open, props.version?.id] as const,
   ([open]) => {
+    if (busy.value) return;
     loader.value = "vanilla";
     if (!open || !props.version) return;
     name.value = `Minecraft ${props.version.id}`;
@@ -95,7 +98,7 @@ watch(
         </header>
         <form
           class="create-form install-drawer-form"
-          @submit.prevent="emit('install', {
+          @submit.prevent="canSubmit && emit('install', {
             name: name.trim(),
             versionId: version.id,
             loader,
@@ -149,9 +152,9 @@ watch(
               {{ progress?.downloadEngine === "segmented" ? `原生分片 ${progress.activeConnections} 连接` : progress?.downloadEngine === "streaming" ? "流式下载" : "缓存命中" }}
             </div>
             <div class="install-controls">
-              <button v-if="!paused" type="button" class="text-action" @click="emit('pause')">暂停</button>
-              <button v-else type="button" class="text-action" @click="emit('resume')">继续</button>
-              <button type="button" class="text-action danger-action" @click="emit('cancel')">取消安装</button>
+              <button v-if="!paused" :disabled="controlsDisabled" type="button" class="text-action" @click="emit('pause')">暂停</button>
+              <button v-else :disabled="controlsDisabled" type="button" class="text-action" @click="emit('resume')">继续</button>
+              <button :disabled="controlsDisabled" type="button" class="text-action danger-action" @click="emit('cancel')">{{ cancelling ? "正在取消…" : "取消安装" }}</button>
             </div>
           </div>
           <div v-if="error" class="form-error" role="alert">{{ error }}</div>
@@ -161,7 +164,7 @@ watch(
               {{ busy ? "收起到安装队列" : "关闭" }}
             </button>
             <button type="submit" class="primary-button" :disabled="!canSubmit">
-              {{ busy ? (paused ? "安装已暂停" : "正在安装…") : "开始安装" }}
+              {{ cancelling ? "正在取消…" : busy ? (paused ? "安装已暂停" : "正在安装…") : "开始安装" }}
             </button>
           </div>
         </form>

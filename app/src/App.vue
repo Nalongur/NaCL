@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createAccounts } from "./modules/accounts";
 import { createLaunchSession } from "./modules/launchSession";
+import { createInstallTask } from "./modules/installTask";
 import { createSettingsStore } from "./modules/settings";
 import { createStorageController } from "./modules/storage";
 import { createStorageRecovery } from "./modules/storageRecovery";
@@ -30,7 +31,6 @@ import type {
   DownloadSettings,
   DiscoveredGameVersion,
   GameDirectoryDiscovery,
-  InstallProgress,
   InstanceTab,
   JavaRuntime,
   LauncherInstance,
@@ -191,12 +191,28 @@ const modpackPanelOpen = ref(false);
 const downloadContentBrowserOpen = ref(false);
 const downloadContentKind = ref<Exclude<ContentKind, "modpack">>("mod");
 const downloadContentInstanceId = ref("");
-const installState = ref<"idle" | "installing" | "paused">("idle");
-const installCancelledByUser = ref(false);
-const installError = ref("");
-const installProgress = ref<InstallProgress | null>(null);
 const selectedVersion = ref<MinecraftVersion | null>(null);
-const installTaskName = ref("");
+const installTask = createInstallTask({
+  invoke, confirm, gameRoot: () => appPaths.value?.minecraftRoot, reload: loadInstances,
+  created(created, kind) {
+    instances.value = [...instances.value.filter(item => item.id !== created.id), created]
+      .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
+    selectedInstanceId.value = created.id;
+    launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
+    const showCreated = kind === "version" ? installPanelOpen.value
+      : currentPage.value === "downloads" && downloadSection.value === "queue";
+    installPanelOpen.value = false;
+    modpackPanelOpen.value = false;
+    if (showCreated) {
+      currentPage.value = "instances";
+      if (kind === "modpack") currentTab.value = "content";
+    }
+  },
+});
+const {
+  installState, installError, installProgress, installTaskName, kind: installKind,
+  controlsDisabled, pause: pauseInstall, resume: resumeInstall, cancel: cancelInstall,
+} = installTask;
 const versionCatalog = ref<VersionCatalog | null>(null);
 const versionState = ref<"idle" | "loading" | "ready" | "unavailable">("idle");
 const versionError = ref("");
@@ -669,7 +685,7 @@ function beginAddInstance() {
   showDeletedInstances.value = false;
   setPage("downloads");
   downloadSection.value = "versions";
-  selectedVersion.value = null;
+  if (installState.value === "idle") selectedVersion.value = null;
   versionSearch.value = "";
 }
 
@@ -686,16 +702,25 @@ async function openFailureLogs() {
   await loadLogs();
 }
 
+function showQueue() {
+  currentPage.value = "downloads";
+  downloadSection.value = "queue";
+}
+
+function openModpackPanel() {
+  if (installState.value !== "idle") return showQueue();
+  installError.value = "";
+  modpackPanelOpen.value = true;
+}
+
 function openInstallPanel(version: MinecraftVersion) {
   if (installState.value !== "idle") {
-    installPanelOpen.value = true;
+    if (installKind.value === "version") installPanelOpen.value = true;
+    else showQueue();
     return;
   }
   selectedVersion.value = version;
   installError.value = "";
-  installProgress.value = null;
-  installState.value = "idle";
-  installCancelledByUser.value = false;
   installPanelOpen.value = true;
 }
 
@@ -1000,115 +1025,12 @@ async function loadVersionCatalog(forceRefresh: boolean) {
   }
 }
 
-async function installSelectedVersion(request: {
-  name: string;
-  versionId: string;
-  loader: LoaderKind;
-  loaderVersion: string | null;
-}) {
-  const expectedGameRoot = appPaths.value?.minecraftRoot;
-  if (!expectedGameRoot) {
-    installError.value = "尚未读取游戏目录，请重新打开启动器后重试";
-    return;
-  }
-  const backendState = await invoke<string>("get_install_status").catch(() => "idle");
-  if (backendState !== "idle") {
-    installState.value = backendState === "paused" ? "paused" : "installing";
-    installError.value = "已有安装任务正在运行，请先完成或取消当前任务";
-    return;
-  }
-  installState.value = "installing";
-  installTaskName.value = `Minecraft ${request.versionId}`;
-  installCancelledByUser.value = false;
-  installError.value = "";
-  installProgress.value = null;
-  try {
-    const created = await invoke<LauncherInstance>("install_instance", {
-      expectedGameRoot, request,
-    });
-    instances.value = [...instances.value, created].sort((left, right) =>
-      left.name.localeCompare(right.name, "zh-CN"),
-    );
-    selectedInstanceId.value = created.id;
-    launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
-    const showCreatedInstance = installPanelOpen.value;
-    installPanelOpen.value = false;
-    if (showCreatedInstance) currentPage.value = "instances";
-  } catch (error) {
-    installError.value = installCancelledByUser.value
-      ? ""
-      : typeof error === "string"
-        ? error
-        : "安装失败，请检查网络后重试";
-  } finally {
-    installState.value = "idle";
-  }
-}
-
-async function installModpack(request: {
-  name: string;
-  versionId: string | null;
-  localPath: string | null;
-}) {
-  const expectedGameRoot = appPaths.value?.minecraftRoot;
-  if (!expectedGameRoot) {
-    installError.value = "尚未读取游戏目录，请重新打开启动器后重试";
-    return;
-  }
-  const backendState = await invoke<string>("get_install_status").catch(() => "idle");
-  if (backendState !== "idle") {
-    installState.value = backendState === "paused" ? "paused" : "installing";
-    installError.value = "已有安装任务正在运行，请先完成或取消当前任务";
-    return;
-  }
-  installState.value = "installing";
-  installTaskName.value = request.name;
-  installCancelledByUser.value = false;
-  installError.value = "";
-  installProgress.value = null;
-  try {
-    const created = await invoke<LauncherInstance>("install_modpack", { expectedGameRoot, request });
-    instances.value = [...instances.value, created].sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
-    selectedInstanceId.value = created.id;
-    launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
+function installModpack(request: { name: string; versionId: string | null; localPath: string | null }) {
+  if (!modpackPanelOpen.value || installState.value !== "idle") return;
+  void installTask.start(request);
+  if (installKind.value === "modpack") {
     modpackPanelOpen.value = false;
-    currentPage.value = "instances";
-    currentTab.value = "content";
-  } catch (error) {
-    installError.value = installCancelledByUser.value
-      ? ""
-      : typeof error === "string" ? error : "整合包安装失败";
-  } finally {
-    installState.value = "idle";
-  }
-}
-
-async function pauseInstall() {
-  try {
-    await invoke("pause_install");
-    installState.value = "paused";
-  } catch (error) {
-    installError.value = typeof error === "string" ? error : "暂停失败";
-  }
-}
-
-async function resumeInstall() {
-  try {
-    await invoke("resume_install");
-    installState.value = "installing";
-  } catch (error) {
-    installError.value = typeof error === "string" ? error : "继续安装失败";
-  }
-}
-
-async function cancelInstall() {
-  if (!await confirm("取消当前安装？已完成并校验的共享文件会保留，之后可复用。")) return;
-  try {
-    installCancelledByUser.value = true;
-    await invoke("cancel_install");
-  } catch (error) {
-    installCancelledByUser.value = false;
-    installError.value = typeof error === "string" ? error : "取消失败";
+    showQueue();
   }
 }
 
@@ -1393,7 +1315,7 @@ async function initializeApplication(): Promise<boolean> {
       return false;
     }
     if (disposed) return false;
-    await syncInstallStatus();
+    await installTask.sync();
     if (disposed) return false;
     await loadInstances();
     if (disposed) return false;
@@ -1459,23 +1381,14 @@ async function loadDeletedInstances() {
   }
 }
 
-async function syncInstallStatus() {
-  try {
-    const status = await invoke<string>("get_install_status");
-    installState.value = status === "paused" ? "paused" : status === "idle" ? "idle" : "installing";
-  } catch {
-    // Browser preview has no native backend.
-  }
-}
-
 const launcherEvents = createLauncherEvents({
   listen,
   setInterval: (handler, milliseconds) => window.setInterval(handler, milliseconds),
   clearInterval: id => window.clearInterval(id),
 }, {
-  installProgress: progress => { installProgress.value = progress; },
+  installProgress: installTask.progress,
   gameExited: launchSession.gameExited,
-  reconcile: launchSession.reconcile,
+  reconcile: async () => { await Promise.all([launchSession.reconcile(), installTask.reconcile()]); },
   error: () => { launchError.value = "任务状态监听不可用，请重新打开启动器"; },
 });
 let disposed = false;
@@ -1502,6 +1415,7 @@ onBeforeUnmount(() => {
   discoveryGeneration++;
   accounts.dispose();
   launchSession.dispose();
+  installTask.dispose();
   launcherStore.dispose();
   downloadStore.dispose();
   storageController.dispose();
@@ -2018,7 +1932,7 @@ watch(
             <div class="home-subtitle">{{ downloadSectionSubtitle }}</div>
           </div>
           <div v-if="downloadSection === 'versions'" class="head-actions">
-            <button class="setting-action" @click="modpackPanelOpen = true">安装整合包</button>
+            <button class="setting-action" @click="openModpackPanel">安装整合包</button>
             <button class="icon-button" aria-label="刷新版本清单" :disabled="versionState === 'loading'" @click="loadVersionCatalog(true)">
               <FlatIcon name="refresh" />
             </button>
@@ -2116,7 +2030,7 @@ watch(
               </button>
             </div>
             <div class="community-download-actions">
-              <button class="setting-action" type="button" @click="modpackPanelOpen = true">安装 Modrinth 整合包</button>
+              <button class="setting-action" type="button" @click="openModpackPanel">安装 Modrinth 整合包</button>
               <button class="primary-button" type="button" @click="openDownloadContentBrowser('mod')">浏览社区内容</button>
             </div>
           </article>
@@ -2129,11 +2043,12 @@ watch(
         </div>
 
         <div v-else-if="downloadSection === 'queue'" class="queue-page">
+          <div v-if="installError" class="inline-error" role="alert">{{ installError }}</div>
           <article v-if="installState !== 'idle'" class="queue-task">
             <div class="queue-task-main">
               <span class="activity-dot" :class="{ 'activity-dot--idle': installState === 'paused' }"></span>
               <div>
-                <div class="feature-kicker">{{ installState === "paused" ? "已暂停" : "正在安装" }}</div>
+                <div class="feature-kicker">{{ installState === "cancelling" ? "正在取消" : installState === "paused" ? "已暂停" : "正在安装" }}</div>
                 <h2>{{ installTaskName || `Minecraft ${selectedVersion?.id ?? ''}` }}</h2>
                 <p>{{ installProgress?.currentFile || "正在连接 Mojang 服务…" }}</p>
               </div>
@@ -2151,10 +2066,10 @@ watch(
               </span>
             </div>
             <div class="queue-actions">
-              <button class="setting-action" @click="installPanelOpen = true">查看详情</button>
-              <button v-if="installState === 'installing'" class="setting-action" @click="pauseInstall">暂停</button>
-              <button v-else class="setting-action" @click="resumeInstall">继续</button>
-              <button class="setting-action danger-action" @click="cancelInstall">取消</button>
+              <button v-if="installKind === 'version'" class="setting-action" @click="installPanelOpen = true">查看详情</button>
+              <button v-if="installState === 'installing'" :disabled="controlsDisabled" class="setting-action" @click="pauseInstall">暂停</button>
+              <button v-if="installState === 'paused'" :disabled="controlsDisabled" class="setting-action" @click="resumeInstall">继续</button>
+              <button :disabled="controlsDisabled" class="setting-action danger-action" @click="cancelInstall">取消</button>
             </div>
           </article>
           <div v-else class="content-empty-block">
@@ -2402,13 +2317,15 @@ watch(
     <InstallInstanceDrawer
       :open="installPanelOpen"
       :version="selectedVersion"
-      :installing="installState === 'installing'"
+      :installing="installState === 'installing' || installState === 'cancelling'"
+      :cancelling="installState === 'cancelling'"
+      :controls-disabled="controlsDisabled"
       :paused="installState === 'paused'"
       :progress="installProgress"
       :error="installError"
       :default-memory-mb="launcherSettings.defaultMemoryMb"
       @close="closeInstallPanel"
-      @install="installSelectedVersion"
+      @install="installTask.start"
       @pause="pauseInstall"
       @resume="resumeInstall"
       @cancel="cancelInstall"
