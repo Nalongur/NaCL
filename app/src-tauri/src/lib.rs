@@ -317,14 +317,13 @@ async fn change_instance_layout(
     instance_id: String,
     rollback: bool,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let (storage, _) = location.resolve()?;
     let (game_guard, content_guard, install_guard) = {
     let mut running = games.0.lock().map_err(|_| "游戏进程状态不可用".to_string())?;
     if running.active.contains(&instance_id) {
         return Err("请先退出游戏".into());
     }
     let install_guard = installs.exclusive("请先结束安装或修复任务")?;
-    let content_guard = acquire_content_task(&content, &instance_id)?;
+    let content_guard = acquire_content_task(&content, &instance_id, location)?;
     running.active.insert(instance_id.clone());
     let game_guard = LayoutGameGuard { games: Arc::clone(&games.0), id: instance_id };
     (game_guard, content_guard, install_guard)
@@ -335,7 +334,7 @@ async fn change_instance_layout(
         } else {
             launcher_core::instance::migrate_instance(&game_guard.id)
         };
-        drop((game_guard, content_guard, install_guard, storage));
+        drop((game_guard, content_guard, install_guard));
         result.map_err(|error| error.to_string())
     }).await.map_err(|error| error.to_string())?
 }
@@ -535,9 +534,11 @@ async fn list_content_versions(
 
 #[tauri::command]
 async fn list_instance_content(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (_storage, _) = location.resolve()?;
         launcher_core::content::list_instance_content(&instance_id)
             .map_err(|error| error.to_string())
     })
@@ -547,9 +548,11 @@ async fn list_instance_content(
 
 #[tauri::command]
 async fn list_instance_worlds(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<Vec<launcher_core::content::WorldInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (_storage, _) = location.resolve()?;
         launcher_core::content::list_instance_worlds(&instance_id)
             .map_err(|error| error.to_string())
     })
@@ -559,11 +562,12 @@ async fn list_instance_worlds(
 
 #[tauri::command]
 async fn install_content(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::InstallContentRequest,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::install_content(request).map_err(|error| error.to_string())
@@ -574,11 +578,12 @@ async fn install_content(
 
 #[tauri::command]
 async fn import_local_content(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::ImportLocalContentRequest,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::import_local_content(request).map_err(|error| error.to_string())
@@ -589,9 +594,11 @@ async fn import_local_content(
 
 #[tauri::command]
 async fn check_content_updates(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<Vec<launcher_core::content::ContentUpdate>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (_storage, _) = location.resolve()?;
         launcher_core::content::check_content_updates(&instance_id)
             .map_err(|error| error.to_string())
     })
@@ -601,12 +608,13 @@ async fn check_content_updates(
 
 #[tauri::command]
 async fn set_content_enabled(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::ContentActionRequest,
     enabled: bool,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::set_content_enabled(request, enabled)
@@ -618,11 +626,12 @@ async fn set_content_enabled(
 
 #[tauri::command]
 async fn remove_content(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::ContentActionRequest,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::remove_content(request).map_err(|error| error.to_string())
@@ -633,12 +642,13 @@ async fn remove_content(
 
 #[tauri::command]
 async fn set_content_enabled_batch(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::ContentBatchActionRequest,
     enabled: bool,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::set_content_enabled_batch(request, enabled)
@@ -650,11 +660,12 @@ async fn set_content_enabled_batch(
 
 #[tauri::command]
 async fn remove_content_batch(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::ContentBatchActionRequest,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::remove_content_batch(request).map_err(|error| error.to_string())
@@ -665,11 +676,12 @@ async fn remove_content_batch(
 
 #[tauri::command]
 async fn update_content_batch(
+    location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
     request: launcher_core::content::ContentBatchActionRequest,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
-    let task = acquire_content_task(&state, &instance_id)?;
+    let task = acquire_content_task(&state, &instance_id, location)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _reset = task;
         launcher_core::content::update_content_batch(request).map_err(|error| error.to_string())
@@ -680,9 +692,11 @@ async fn update_content_batch(
 
 #[tauri::command]
 async fn scan_instance_files(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::maintenance::InstanceFileReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (_storage, _) = location.resolve()?;
         launcher_core::maintenance::scan_instance_files(&instance_id)
             .map_err(|error| error.to_string())
     })
@@ -692,14 +706,17 @@ async fn scan_instance_files(
 
 #[tauri::command]
 async fn repair_instance(
+    location: InstanceLocation,
     app: tauri::AppHandle,
     state: tauri::State<'_, InstallTaskState>,
     instance_id: String,
 ) -> Result<launcher_core::maintenance::RepairInstanceReport, String> {
-    let storage = hold_install_paths(None)?;
+    let (storage, paths) = location.resolve()?;
+    let directories = launcher_core::data::lock_install_directories(&paths)
+        .map_err(|error| error.to_string())?;
     let reset = state.begin(None, "已有安装或修复任务正在运行")?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        let _storage = storage;
+        let _guards = (storage, directories);
         launcher_core::maintenance::repair_instance_controlled(
             &instance_id,
             |progress| {
@@ -715,9 +732,11 @@ async fn repair_instance(
 
 #[tauri::command]
 async fn analyze_instance_crash(
+    location: InstanceLocation,
     instance_id: String,
 ) -> Result<launcher_core::maintenance::CrashAnalysis, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (_storage, _) = location.resolve()?;
         launcher_core::maintenance::analyze_instance_crash(&instance_id)
             .map_err(|error| error.to_string())
     })
@@ -727,10 +746,12 @@ async fn analyze_instance_crash(
 
 #[tauri::command]
 async fn export_instance(
+    location: InstanceLocation,
     instance_id: String,
     destination: std::path::PathBuf,
 ) -> Result<launcher_core::maintenance::ExportInstanceReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (_storage, _) = location.resolve()?;
         launcher_core::maintenance::export_instance(&instance_id, destination)
             .map_err(|error| error.to_string())
     })
@@ -860,7 +881,14 @@ fn report_task_failure(app: &tauri::AppHandle, kind: launcher_core::logs::Failur
 fn open_directory(
     target: launcher_core::system::DirectoryTarget,
     instance_id: Option<String>,
+    location: Option<InstanceLocation>,
 ) -> Result<std::path::PathBuf, String> {
+    let _guard = match target {
+        launcher_core::system::DirectoryTarget::Instance => {
+            Some(location.ok_or("缺少实例目录，请重新打开启动器")?.resolve()?)
+        }
+        _ => None,
+    };
     launcher_core::system::open_directory(target, instance_id).map_err(|error| error.to_string())
 }
 
@@ -1082,12 +1110,12 @@ fn hold_install_paths(expected: Option<&std::path::Path>) -> Result<Vec<std::fs:
 fn acquire_content_task(
     state: &ContentTaskState,
     instance_id: &str,
+    location: InstanceLocation,
 ) -> Result<ContentTaskReset, String> {
-    let storage = hold_storage_paths()?;
+    let (storage, paths) = location.resolve()?;
     let tasks = Arc::clone(&state.0);
     {
         let mut active = tasks.lock().map_err(|_| "内容任务状态不可用".to_string())?;
-        let paths = launcher_core::data::AppPaths::resolve().map_err(|error| error.to_string())?;
         let instance = launcher_core::instance::list_instances_in(&paths)
             .map_err(|error| error.to_string())?.into_iter()
             .find(|instance| instance.id == instance_id).ok_or("找不到实例")?;
@@ -1293,10 +1321,18 @@ mod tests {
             let instance = instance::create_instance(instance::CreateInstanceRequest {
                 name: "Content test".into(), game_version: "1.21.1".into(),
             }).unwrap();
-            let task = super::acquire_content_task(&super::ContentTaskState::default(), &instance.id).unwrap();
+            let paths = data::AppPaths::resolve().unwrap();
+            let location = || serde_json::from_value(serde_json::json!({
+                "minecraftRoot": paths.minecraft_root,
+                "instancesDir": paths.instances_dir,
+            })).unwrap();
+            let state = super::ContentTaskState::default();
+            let task = super::acquire_content_task(&state, &instance.id, location()).unwrap();
             run_storage_test_child("busy", &root);
             drop(task);
             run_storage_test_child("idle", &root);
+            let stale = super::acquire_content_task(&state, &instance.id, location());
+            assert!(matches!(stale, Err(message) if message.contains("目录已更改")));
             assert!(super::hold_install_paths(Some(&root.join("first"))).is_err());
             let install = super::hold_install_paths(Some(&candidate)).unwrap();
             run_storage_test_child("install-busy", &root);

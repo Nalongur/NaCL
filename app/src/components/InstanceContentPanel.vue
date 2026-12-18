@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import type { InstanceLocation } from "../modules/contentBrowser";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type { ContentUpdate, LauncherInstance, ManagedContent, WorldInfo } from "../types";
 import ContentBrowserDrawer from "./ContentBrowserDrawer.vue";
 
-const props = defineProps<{ instance: LauncherInstance }>();
+const props = defineProps<{ instance: LauncherInstance; location: InstanceLocation }>();
+// Keep dialogs opened by this panel bound to its original directories.
+const location = props.location;
 
 const items = ref<ManagedContent[]>([]);
 const state = ref<"loading" | "ready" | "error">("loading");
@@ -49,9 +52,10 @@ async function load() {
   error.value = "";
   try {
     items.value = await invoke<ManagedContent[]>("list_instance_content", {
+      location,
       instanceId: props.instance.id,
     });
-    worlds.value = await invoke<WorldInfo[]>("list_instance_worlds", { instanceId: props.instance.id });
+    worlds.value = await invoke<WorldInfo[]>("list_instance_worlds", { location, instanceId: props.instance.id });
     if (!worlds.value.some((world) => world.name === selectedWorld.value)) {
       selectedWorld.value = worlds.value[0]?.name ?? "";
     }
@@ -67,6 +71,7 @@ async function setEnabled(item: ManagedContent, enabled: boolean) {
   error.value = "";
   try {
     items.value = await invoke<ManagedContent[]>("set_content_enabled", {
+      location,
       request: { instanceId: props.instance.id, itemId: item.id },
       enabled,
     });
@@ -83,6 +88,7 @@ async function remove(item: ManagedContent) {
   error.value = "";
   try {
     items.value = await invoke<ManagedContent[]>("remove_content", {
+      location,
       request: { instanceId: props.instance.id, itemId: item.id },
     });
   } catch (reason) {
@@ -105,6 +111,7 @@ async function importLocal() {
   actionItemId.value = "import";
   try {
     items.value = await invoke<ManagedContent[]>("import_local_content", {
+      location,
       request: {
         instanceId: props.instance.id,
         sourcePath: selected,
@@ -123,7 +130,7 @@ async function checkUpdates() {
   updateState.value = "checking";
   error.value = "";
   try {
-    const result = await invoke<ContentUpdate[]>("check_content_updates", { instanceId: props.instance.id });
+    const result = await invoke<ContentUpdate[]>("check_content_updates", { location, instanceId: props.instance.id });
     updates.value = Object.fromEntries(result.map((update) => [update.itemId, update]));
   } catch (reason) {
     error.value = typeof reason === "string" ? reason : "无法检查内容更新";
@@ -139,6 +146,7 @@ async function installUpdate(item: ManagedContent) {
   error.value = "";
   try {
     items.value = await invoke<ManagedContent[]>("install_content", {
+      location,
       request: {
         instanceId: props.instance.id,
         versionId: update.versionId,
@@ -177,12 +185,13 @@ async function runBatch(action: "enable" | "disable" | "update" | "remove") {
   error.value = "";
   try {
     if (action === "update") {
-      items.value = await invoke<ManagedContent[]>("update_content_batch", { request });
+      items.value = await invoke<ManagedContent[]>("update_content_batch", { location, request });
       await checkUpdates();
     } else if (action === "remove") {
-      items.value = await invoke<ManagedContent[]>("remove_content_batch", { request });
+      items.value = await invoke<ManagedContent[]>("remove_content_batch", { location, request });
     } else {
       items.value = await invoke<ManagedContent[]>("set_content_enabled_batch", {
+        location,
         request,
         enabled: action === "enable",
       });
@@ -301,6 +310,7 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
 
     <ContentBrowserDrawer
       :open="browserOpen"
+      :location="location"
       :instance="instance"
       :initial-kind="activeKind"
       :world-name="activeKind === 'datapack' ? selectedWorld : null"

@@ -2,12 +2,15 @@ import { computed, ref, watch } from "vue";
 import type { invoke as invokeCommand } from "@tauri-apps/api/core";
 import type {
   ContentKind, ContentProject, ContentSearchPage, ContentVersion,
-  LauncherInstance, ManagedContent, WorldInfo,
+  AppPaths, LauncherInstance, ManagedContent, WorldInfo,
 } from "../types";
 
 type Kind = Exclude<ContentKind, "modpack">;
 type State = "idle" | "loading" | "ready" | "error";
+export type InstanceLocation = Pick<AppPaths, "minecraftRoot" | "instancesDir"> | null;
+
 export interface BrowserProps {
+  location: InstanceLocation;
   open: boolean;
   instance: LauncherInstance;
   initialKind: Kind;
@@ -85,7 +88,9 @@ export function useContentBrowser(
     worldsLoading.value = kind.value === "datapack";
     if (!worldsLoading.value) return;
     try {
-      const list = await invoke<WorldInfo[]>("list_instance_worlds", { instanceId: props.instance.id });
+      const list = await invoke<WorldInfo[]>("list_instance_worlds", {
+        instanceId: props.instance.id, location: props.location,
+      });
       if (request !== worldRequest) return;
       worlds.value = list;
       selectedWorld.value = list.find(world => world.name === props.worldName)?.name ?? list[0]?.name ?? "";
@@ -130,17 +135,19 @@ export function useContentBrowser(
     if (!selectedVersion.value || !selectedProject.value || installState.value === "installing") return;
     if (kind.value === "datapack" && !selectedWorld.value) return;
     const instanceId = props.instance.id;
+    const location = props.location;
     const request = view;
     installState.value = "installing";
     error.value = "";
     try {
       const items = await invoke<ManagedContent[]>("install_content", {
+        location,
         request: {
           instanceId, versionId: selectedVersion.value.id, kind: kind.value,
           worldName: kind.value === "datapack" ? selectedWorld.value : null,
         },
       });
-      if (instanceId === props.instance.id) installed(items);
+      if (instanceId === props.instance.id && location === props.location) installed(items);
       if (request === view) close();
     } catch (reason) {
       if (request !== view) return;
@@ -151,7 +158,7 @@ export function useContentBrowser(
   }
 
   watch(
-    () => [props.open, props.instance.id, props.initialKind] as const,
+    () => [props.open, props.instance.id, props.initialKind, props.location] as const,
     ([open], _, onCleanup) => {
       onCleanup(() => { ++view; ++worldRequest; });
       if (!open) return;

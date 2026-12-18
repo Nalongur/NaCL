@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import type { InstanceLocation } from "../modules/contentBrowser";
 import { confirm, save } from "@tauri-apps/plugin-dialog";
 import type {
   CrashAnalysis,
@@ -10,7 +11,9 @@ import type {
   RepairInstanceReport,
 } from "../types";
 
-const props = defineProps<{ instance: LauncherInstance }>();
+const props = defineProps<{ instance: LauncherInstance; location: InstanceLocation }>();
+// Keep dialogs opened by this panel bound to its original directories.
+const location = props.location;
 
 const scanState = ref<"idle" | "running" | "repairing">("idle");
 const crashState = ref<"idle" | "running">("idle");
@@ -31,6 +34,7 @@ async function scanFiles() {
   repairReport.value = null;
   try {
     fileReport.value = await invoke<InstanceFileReport>("scan_instance_files", {
+      location,
       instanceId: props.instance.id,
     });
   } catch (reason) {
@@ -46,6 +50,7 @@ async function repairFiles() {
   error.value = "";
   try {
     repairReport.value = await invoke<RepairInstanceReport>("repair_instance", {
+      location,
       instanceId: props.instance.id,
     });
     fileReport.value = repairReport.value.after;
@@ -61,6 +66,7 @@ async function analyzeCrash() {
   error.value = "";
   try {
     crashReport.value = await invoke<CrashAnalysis>("analyze_instance_crash", {
+      location,
       instanceId: props.instance.id,
     });
   } catch (reason) {
@@ -83,6 +89,7 @@ async function exportFiles() {
     });
     if (!destination) return;
     exportReport.value = await invoke<ExportInstanceReport>("export_instance", {
+      location,
       instanceId: instance.id,
       destination,
     });
@@ -96,7 +103,7 @@ async function exportFiles() {
 async function openInstanceDirectory() {
   error.value = "";
   try {
-    await invoke("open_directory", { target: "instance", instanceId: props.instance.id });
+    await invoke("open_directory", { location, target: "instance", instanceId: props.instance.id });
   } catch (reason) {
     error.value = message(reason, "无法打开实例目录");
   }

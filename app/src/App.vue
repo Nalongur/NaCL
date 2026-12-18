@@ -162,6 +162,8 @@ const storageController = createStorageController(
       && launchState.value === "idle" && instanceSaveState.value === "idle" && !deletedInstancesBusy.value && !importingVersion.value,
     changed: async () => {
       closeInstanceMenu();
+      downloadContentBrowserOpen.value = false;
+      downloadContentInstanceId.value = "";
       instances.value = [];
       deletedInstances.value = [];
       selectedInstanceId.value = null;
@@ -920,6 +922,7 @@ async function openDirectory(
   try {
     await invoke("open_directory", {
       target,
+      location: target === "instance" ? instanceLocation.value : null,
       instanceId: target === "instance" ? instanceId : null,
     });
   } catch {
@@ -1894,11 +1897,13 @@ watch(
         <InstanceContentPanel
           v-if="currentTab === 'content'"
           :key="selectedInstance.id"
+          :location="instanceLocation"
           :instance="selectedInstance"
         />
         <InstanceMaintenancePanel
           v-else-if="currentTab === 'files'"
           :key="'files-' + selectedInstance.id"
+          :location="instanceLocation"
           :instance="selectedInstance"
         />
         <div v-else class="settings-list">
@@ -2352,6 +2357,7 @@ watch(
     <ContentBrowserDrawer
       v-if="downloadContentInstance"
       :open="downloadContentBrowserOpen"
+      :location="instanceLocation"
       :instance="downloadContentInstance"
       :initial-kind="downloadContentKind"
       :world-name="null"
