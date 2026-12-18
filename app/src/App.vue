@@ -239,7 +239,7 @@ const launchedInstanceId = ref<string | null>(null);
 const launchError = ref("");
 const failureLogSection = ref<LogSection>("launcher");
 const launchWarning = ref("");
-const lastLaunch = ref<LaunchResult | null>(null);
+const lastLaunch = ref<(LaunchResult & { instanceName: string }) | null>(null);
 const lastExitCode = ref<number | null>(null);
 const requiredJavaMajor = computed(() => {
   const match = launchError.value.match(/Java\s+(\d+)/i);
@@ -689,21 +689,26 @@ async function startSelectedGame() {
   launchError.value = "";
   failureLogSection.value = "launcher";
   launchWarning.value = "";
-  lastExitCode.value = null;
+  const stillSelected = () => !disposed && selectedInstance.value === instance;
+  function cancelLaunch() {
+    launchState.value = "idle";
+    launchedInstanceId.value = null;
+    launchWarning.value = disposed ? "" : "已取消本次启动，请确认当前实例后重新启动";
+  }
   try {
     // Optional warnings never replace the definitive launch validation or failure handling.
     const warnings = await invoke<string[]>("launch_preflight", { instanceId: instance.id }).catch(() => {
       launchWarning.value = "兼容性预检未完成，将继续执行启动校验";
       return [];
     });
-    if (disposed) return;
+    if (!stillSelected()) return cancelLaunch();
     if (launcherSettings.value.compatibilityWarnings && warnings.length
       && !await confirm(`${warnings.join("\n")}\n仍要启动游戏？`)) {
       launchState.value = "idle";
       launchedInstanceId.value = null;
       return;
     }
-    if (disposed) return;
+    if (!stillSelected()) return cancelLaunch();
     if (identity !== launchIdentity.value) throw "启动账号已变更，请确认后重新启动";
     const result = await invoke<LaunchResult>("launch_game", {
       request: {
@@ -711,7 +716,9 @@ async function startSelectedGame() {
         account: identity.mode,
       },
     });
-    lastLaunch.value = result;
+    if (disposed) return;
+    lastLaunch.value = { ...result, instanceName: instance.name };
+    lastExitCode.value = null;
     if (
       launchState.value === "preparing" &&
       launchedInstanceId.value === instance.id
@@ -721,6 +728,7 @@ async function startSelectedGame() {
     }
     void loadLogs();
   } catch (error) {
+    if (disposed) return;
     launchState.value = "idle";
     launchedInstanceId.value = null;
     launchError.value = typeof error === "string" ? error : "启动游戏失败";
@@ -1956,7 +1964,7 @@ watch(
             <span class="activity-dot" :class="{ 'activity-dot--idle': launchState === 'idle' }"></span>
             <span class="activity-title">{{ launchState === "running" ? "正在运行" : "最近启动" }}</span>
             <span>
-              {{ lastLaunch ? `${selectedInstance.name} · 进程 ${lastLaunch.processId}` : `${selectedInstance.name} · 尚未启动` }}
+              {{ lastLaunch ? `${lastLaunch.instanceName} · 进程 ${lastLaunch.processId}` : `${selectedInstance.name} · 尚未启动` }}
             </span>
             <span>{{ lastExitCode === null ? "—" : `退出码 ${lastExitCode}` }}</span>
           </div>
