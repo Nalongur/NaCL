@@ -158,17 +158,7 @@ pub fn plan_installer_loader_install(
         ),
         _ => return Err(LoaderError::UnsupportedLoader),
     };
-    let sha1 = get_text(&client()?, &format!("{installer_url}.sha1"))?
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if sha1.len() != 40 || !sha1.chars().all(|character| character.is_ascii_hexdigit()) {
-        return Err(LoaderError::InvalidResponse(
-            "安装器 SHA-1 响应无效".to_string(),
-        ));
-    }
+    let sha1 = maven_sha1(&client()?, &installer_url)?;
     Ok(LoaderInstallerPlan {
         installer_url,
         installer_sha1: sha1,
@@ -217,6 +207,18 @@ fn client() -> Result<reqwest::blocking::Client, LoaderError> {
         .user_agent(crate::USER_AGENT)
         .build()
         .map_err(|error| LoaderError::Network(error.to_string()))
+}
+
+pub(crate) fn maven_sha1(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<String, LoaderError> {
+    let body = get_text(client, &format!("{url}.sha1"))?;
+    let hash = body.split_whitespace().next().unwrap_or_default();
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LoaderError::InvalidResponse("Maven SHA-1 响应无效".into()));
+    }
+    Ok(hash.to_ascii_lowercase())
 }
 
 fn get_text(client: &reqwest::blocking::Client, url: &str) -> Result<String, LoaderError> {
@@ -629,7 +631,7 @@ mod tests {
             (GameLoader::Fabric, "0.19.3"),
             (GameLoader::Quilt, "0.20.0-beta.9"),
         ] {
-            let plan = plan_profile_loader_install(loader, "1.21.1", version, &base)
+            let mut plan = plan_profile_loader_install(loader, "1.21.1", version, &base)
                 .expect("official profile should produce an install plan");
             assert_eq!(plan.config.kind, loader);
             assert!(!plan.artifacts.is_empty());
@@ -637,6 +639,23 @@ mod tests {
                 .artifacts
                 .iter()
                 .all(|artifact| artifact.url.starts_with("https://")));
+            crate::installer::resolve_loader_checksums(
+                &mut plan,
+                &crate::data::DownloadSettings::default(),
+                &|| crate::installer::InstallControl::Running,
+            )
+            .unwrap();
+            for artifact in &plan.artifacts {
+                assert_eq!(artifact.sha1.len(), 40);
+                assert!(plan.effective_profile["libraries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|library| {
+                        let file = &library["downloads"]["artifact"];
+                        file["url"] == artifact.url && file["sha1"] == artifact.sha1
+                    }));
+            }
         }
     }
 

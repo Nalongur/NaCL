@@ -555,7 +555,7 @@ where
             .as_deref()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| LoaderError::VersionNotFound("未选择版本".to_string()))?;
-        let plan = match loader_kind {
+        let mut plan = match loader_kind {
             GameLoader::Fabric | GameLoader::Quilt => loaders::plan_profile_loader_install(
                 loader_kind,
                 &request.version_id,
@@ -578,6 +578,7 @@ where
             )?,
             GameLoader::Vanilla => unreachable!(),
         };
+        resolve_loader_checksums(&mut plan, &download_settings, &control)?;
         let loader_downloads = plan
             .artifacts
             .iter()
@@ -706,6 +707,59 @@ fn build_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client
         .build()
         .map_err(InstallError::Network)
 }
+
+// Some Fabric and Quilt profiles omit hashes even though Maven publishes them.
+// Bind the same digest to the transfer and to future offline file checks.
+pub(crate) fn resolve_loader_checksums(
+    plan: &mut loaders::LoaderInstallPlan,
+    settings: &DownloadSettings,
+    control: &(impl Fn() -> InstallControl + Sync),
+) -> Result<(), InstallError> {
+    let missing = plan.artifacts.iter().filter(|a| a.sha1.is_empty()).count();
+    if missing == 0 {
+        return Ok(());
+    }
+    let client = build_client(settings)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(missing.min(usize::from(settings.concurrent_downloads.max(1))))
+        .build()
+        .map_err(|error| InstallError::ThreadPool(error.to_string()))?;
+    pool.install(|| {
+        plan.artifacts
+            .par_iter_mut()
+            .filter(|a| a.sha1.is_empty())
+            .try_for_each(|artifact| {
+                for _ in 0..=settings.retry_count {
+                    wait_for_control(control)?;
+                    if let Ok(hash) = loaders::maven_sha1(&client, &artifact.url) {
+                        artifact.sha1 = hash;
+                        return Ok(());
+                    }
+                }
+                Err(InstallError::Download(format!(
+                    "无法获取有效的依赖 SHA-1：{}",
+                    artifact.label
+                )))
+            })
+    })?;
+    let hashes: HashMap<_, _> = plan
+        .artifacts
+        .iter()
+        .map(|a| (a.url.as_str(), a.sha1.as_str()))
+        .collect();
+    let libraries = plan.effective_profile["libraries"]
+        .as_array_mut()
+        .ok_or_else(|| LoaderError::InvalidProfile("缺少加载器依赖清单".into()))?;
+    for library in libraries {
+        if let Some(file) = library.pointer_mut("/downloads/artifact") {
+            if let Some(hash) = file["url"].as_str().and_then(|url| hashes.get(url)) {
+                file["sha1"] = serde_json::Value::String((*hash).to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 
 fn spec_from_library(
     paths: &AppPaths,
@@ -1343,8 +1397,10 @@ where
     P: Fn(DownloadUpdate) + Sync,
 {
     wait_for_control(control)?;
-    if download.destination.is_file()
-        && (download.sha1.is_empty() || file_sha1(&download.destination)? == download.sha1)
+    if fs::metadata(&download.destination).is_ok_and(|info| {
+        info.is_file() && (download.size == 0 || info.len() == download.size)
+    }) && (download.sha1.is_empty()
+        || file_sha1(&download.destination)?.eq_ignore_ascii_case(&download.sha1))
     {
         progress(DownloadUpdate::default());
         return Ok(downloader::DownloadOutcome {
@@ -1572,6 +1628,41 @@ mod tests {
         fs::create_dir(dir.join(format!("17-nacl-{hash}.json"))).unwrap();
         assert!(super::local_index_id(dir, "17", &hash).is_err());
         assert_eq!(fs::read(dir.join("17.json")).unwrap(), b"existing");
+    }
+
+
+    #[test]
+    fn wrong_size_cannot_hit_cache_without_a_checksum() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("partial.jar");
+        fs::write(&destination, b"short").unwrap();
+        let mut download = super::DownloadSpec {
+            label: "test file".into(),
+            url: "invalid://offline".into(),
+            sha1: String::new(),
+            size: 128,
+            destination: destination.clone(),
+        };
+        let settings = super::DownloadSettings {
+            retry_count: 0,
+            ..Default::default()
+        };
+        let client = super::build_client(&settings).unwrap();
+        let run = |spec: &super::DownloadSpec| {
+            super::download_one(
+                &client,
+                spec,
+                &settings,
+                &|| super::InstallControl::Running,
+                &|_| {},
+            )
+        };
+        assert!(run(&download).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"short");
+        download.size = 5;
+        assert!(run(&download).is_ok());
+        download.sha1 = super::file_sha1(&destination).unwrap().to_ascii_uppercase();
+        assert!(run(&download).is_ok());
     }
 
     #[test]
