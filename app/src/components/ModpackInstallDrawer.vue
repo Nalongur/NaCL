@@ -38,6 +38,8 @@ async function search() {
 
 async function selectProject(project: ContentProject) {
   selectedProject.value = project;
+  versions.value = [];
+  selectedVersionId.value = "";
   instanceName.value = project.title;
   state.value = "loading";
   localError.value = "";
@@ -55,6 +57,11 @@ async function selectProject(project: ContentProject) {
     state.value = "error";
     localError.value = typeof reason === "string" ? reason : "无法读取整合包版本";
   }
+}
+
+function backToResults() {
+  selectedProject.value = null;
+  localError.value = "";
 }
 
 async function importLocal() {
@@ -105,20 +112,24 @@ watch(() => props.open, (isOpen) => {
         </div>
 
         <div v-else class="modpack-detail">
-          <button class="text-action" type="button" :disabled="installing" @click="selectedProject = null">返回搜索结果</button>
+          <button class="text-action" type="button" :disabled="installing" @click="backToResults">返回搜索结果</button>
           <div class="content-detail-title">
             <img v-if="selectedProject.iconUrl" :src="selectedProject.iconUrl" alt="" referrerpolicy="no-referrer" />
             <div><h3>{{ selectedProject.title }}</h3><p>{{ selectedProject.description }}</p></div>
           </div>
           <label class="field"><span class="field-label">实例名称</span><input v-model="instanceName" maxlength="64" /></label>
           <label class="field"><span class="field-label">整合包版本</span>
-            <select v-model="selectedVersionId" :disabled="installing">
-              <option v-for="version in versions" :key="version.id" :value="version.id">{{ version.versionNumber }} · {{ version.versionType }}</option>
+            <select v-model="selectedVersionId" :disabled="installing || !versions.length">
+              <option v-for="version in versions" :key="version.id" :value="version.id">
+                {{ version.versionNumber }} · {{ version.versionType === "release" ? "稳定版" : version.versionType }}
+                {{ version.gameVersions.length ? "· Minecraft " + version.gameVersions.join(", ") : "" }}
+              </option>
             </select>
           </label>
-          <div class="form-intro">将读取整合包声明的 Minecraft 与加载器版本，逐文件校验 SHA-512/SHA-1；任一步失败都会回滚新实例。</div>
+          <div v-if="state === 'ready' && !versions.length" class="data-empty">这个项目没有可安装的 .mrpack 版本</div>
+          <div v-if="versions.length" class="form-intro">将按整合包声明的 Minecraft 和加载器版本安装，逐个校验文件后创建实例。</div>
           <div class="drawer-actions">
-            <button class="secondary-button" type="button" :disabled="installing" @click="selectedProject = null">取消</button>
+            <button class="secondary-button" type="button" :disabled="installing" @click="backToResults">取消</button>
             <button class="primary-button" type="button" :disabled="installing || !selectedVersionId || !instanceName.trim()" @click="emit('install', { name: instanceName.trim(), versionId: selectedVersionId, localPath: null })">
               {{ installing ? "正在安装并校验…" : "创建整合包实例" }}
             </button>
