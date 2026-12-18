@@ -596,6 +596,11 @@ fn scan_world_datapacks(root: &Path, manifest: &mut ContentManifest) -> Result<(
 pub fn install_content(
     request: InstallContentRequest,
 ) -> Result<Vec<ManagedContent>, ContentError> {
+    install_without_rescan(&request)?;
+    list_instance_content(&request.instance_id)
+}
+
+fn install_without_rescan(request: &InstallContentRequest) -> Result<(), ContentError> {
     let paths = paths()?;
     let instance = instance_by_id(&paths, &request.instance_id)?;
     if request.kind == ContentKind::Modpack {
@@ -633,7 +638,7 @@ pub fn install_content(
             request.world_name.as_deref(),
         )?;
     }
-    list_instance_content(&request.instance_id)
+    Ok(())
 }
 
 pub fn import_local_content(
@@ -722,18 +727,25 @@ pub fn check_content_updates(instance_id: &str) -> Result<Vec<ContentUpdate>, Co
     let instance = instance_by_id(&paths, instance_id)?;
     let root = instance.game_path(&paths)?;
     let manifest = load_manifest(&root)?;
+    updates_for(&manifest, None, |project, kind| {
+        list_project_versions(project, &instance.game_version, Some(instance.loader.kind), kind)
+    })
+}
+
+fn updates_for(
+    manifest: &ContentManifest,
+    selected: Option<&HashSet<String>>,
+    mut lookup: impl FnMut(&str, ContentKind) -> Result<Vec<ContentVersion>, ContentError>,
+) -> Result<Vec<ContentUpdate>, ContentError> {
     let mut updates = Vec::new();
-    for item in manifest.items.iter().filter(|item| item.managed) {
+    for item in manifest.items.iter().filter(|item| {
+        item.managed && selected.is_none_or(|ids| ids.contains(&item.id))
+    }) {
         let (Some(project_id), Some(current_version_id)) = (&item.project_id, &item.version_id)
         else {
             continue;
         };
-        let versions = list_project_versions(
-            project_id,
-            &instance.game_version,
-            Some(instance.loader.kind),
-            item.kind,
-        )?;
+        let versions = lookup(project_id, item.kind)?;
         let latest = versions
             .iter()
             .find(|version| version.version_type == "release")
@@ -1025,27 +1037,25 @@ pub fn update_content_batch(
     request: ContentBatchActionRequest,
 ) -> Result<Vec<ManagedContent>, ContentError> {
     validate_batch(&request.item_ids)?;
-    let updates = check_content_updates(&request.instance_id)?;
     let selected = request.item_ids.into_iter().collect::<HashSet<_>>();
-    let mut items = list_instance_content(&request.instance_id)?;
-    for update in updates
-        .into_iter()
-        .filter(|update| selected.contains(&update.item_id))
-    {
-        let item = items
-            .iter()
+    let paths = paths()?;
+    let instance = instance_by_id(&paths, &request.instance_id)?;
+    let manifest = load_manifest(&instance.game_path(&paths)?)?;
+    let updates = updates_for(&manifest, Some(&selected), |project, kind| {
+        list_project_versions(project, &instance.game_version, Some(instance.loader.kind), kind)
+    })?;
+    for update in updates {
+        let item = manifest.items.iter()
             .find(|item| item.id == update.item_id)
             .ok_or_else(|| ContentError::ItemNotFound(update.item_id.clone()))?;
-        let kind = item.kind;
-        let world_name = item.world_name.clone();
-        items = install_content(InstallContentRequest {
+        install_without_rescan(&InstallContentRequest {
             instance_id: request.instance_id.clone(),
             version_id: update.version_id,
-            kind,
-            world_name,
+            kind: item.kind,
+            world_name: item.world_name.clone(),
         })?;
     }
-    Ok(items)
+    list_instance_content(&request.instance_id)
 }
 
 fn validate_batch(item_ids: &[String]) -> Result<(), ContentError> {
@@ -2603,6 +2613,28 @@ mod tests {
             safe_file_name("sodium+1.21.jar").unwrap(),
             "sodium+1.21.jar"
         );
+    }
+
+    #[test]
+    fn batch_queries_only_selected_managed_projects() {
+        let mut manifest = ContentManifest::default();
+        for index in 0..200 {
+            manifest.items.push(serde_json::from_value(serde_json::json!({
+                "id":index.to_string(), "projectId":format!("p{index}"), "versionId":"old",
+                "kind":"mod", "source":"modrinth", "name":"demo", "fileName":"demo.jar",
+                "size":11, "enabled":true, "managed":index != 5, "installedEpochMs":0
+            })).unwrap());
+        }
+        let selected = ["3".to_owned(), "5".to_owned(), "91".to_owned()].into_iter().collect();
+        let mut calls = Vec::new();
+        let mut lookup = |project: &str, _| {
+            calls.push(project.to_owned());
+            Ok(Vec::new())
+        };
+        super::updates_for(&manifest, Some(&selected), &mut lookup).unwrap();
+        super::updates_for(&manifest, None, &mut lookup).unwrap();
+        assert_eq!(&calls[..2], ["p3", "p91"]);
+        assert_eq!(calls.len(), 2 + 199);
     }
 
     #[test]
