@@ -1,4 +1,4 @@
-use crate::data::{load_or_create_settings, save_settings, AppPaths, DataError, LauncherSettings};
+use crate::data::{load_or_create_settings, AppPaths, DataError, LauncherSettings, SettingsEdit};
 use crate::game_directory::GameDirectoryChoice;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -829,7 +829,7 @@ pub(crate) fn create_instance_with_language_in(
     initialize_language: bool,
 ) -> InstanceResult<InstanceConfig> {
     paths.initialize()?;
-    let mut launcher_settings = load_or_create_settings(paths)?;
+    let launcher_settings = load_or_create_settings(paths)?;
 
     let name = request.name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -899,8 +899,7 @@ pub(crate) fn create_instance_with_language_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例创建", &final_dir, source))?;
 
-        launcher_settings.selected_instance_id = launcher_settings.remember_last_instance.then_some(id);
-        save_settings(paths, &launcher_settings)?;
+        remember_instance(paths, id)?;
         Ok(instance)
     })();
 
@@ -1006,9 +1005,7 @@ pub fn duplicate_instance_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例复制", &final_dir, source))?;
 
-        let mut settings = load_or_create_settings(paths)?;
-        settings.selected_instance_id = settings.remember_last_instance.then_some(id);
-        save_settings(paths, &settings)?;
+        remember_instance(paths, id)?;
         Ok(duplicate)
     })();
 
@@ -1027,11 +1024,12 @@ pub fn duplicate_instance_in(
 }
 
 pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult<LauncherSettings> {
+    let mut edit = SettingsEdit::begin(paths)?;
     let instances = list_instances_in(paths)?;
     let instance = instances.iter().find(|candidate| candidate.id == instance_id)
         .ok_or_else(|| InstanceError::InstanceNotFound(instance_id.to_owned()))?;
 
-    let mut settings = load_or_create_settings(paths)?;
+    let settings = &mut edit.settings;
     if !settings.remember_last_instance {
         settings.selected_instance_id = None;
     } else if settings.selected_instance_id.as_deref() == Some(instance_id) {
@@ -1058,13 +1056,15 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     if let Some(game) = &shared_game {
         move_directory(game, &parked, "移出共享游戏目录")?;
     }
-    let result: InstanceResult<()> = (|| {
+    let result: InstanceResult<LauncherSettings> = (|| {
         move_directory(&instance_dir, &deleted_instance_dir, "移动实例到回收区")?;
-        if let Err(error) = save_settings(paths, &settings) {
-            move_directory(&deleted_instance_dir, &instance_dir, "撤回实例删除")?;
-            return Err(error.into());
+        match edit.commit() {
+            Ok(saved) => Ok(saved),
+            Err(error) => {
+                move_directory(&deleted_instance_dir, &instance_dir, "撤回实例删除")?;
+                Err(error.into())
+            }
         }
-        Ok(())
     })();
     if result.is_err() {
         if let Some(game) = &shared_game {
@@ -1073,8 +1073,7 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
             }
         }
     }
-    result?;
-    Ok(settings)
+    result
 }
 
 pub fn restore_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult<InstanceConfig> {
@@ -1145,6 +1144,7 @@ fn unique_copy_name(paths: &AppPaths, source_name: &str) -> InstanceResult<Strin
 }
 
 pub fn select_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult<LauncherSettings> {
+    let mut edit = SettingsEdit::begin(paths)?;
     let exists = list_instances_in(paths)?
         .iter()
         .any(|instance| instance.id == instance_id);
@@ -1152,10 +1152,14 @@ pub fn select_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
         return Err(InstanceError::InstanceNotFound(instance_id.to_owned()));
     }
 
-    let mut settings = load_or_create_settings(paths)?;
-    settings.selected_instance_id = settings.remember_last_instance.then(|| instance_id.to_owned());
-    save_settings(paths, &settings)?;
-    Ok(settings)
+    edit.settings.selected_instance_id = Some(instance_id.to_owned());
+    Ok(edit.commit()?)
+}
+
+fn remember_instance(paths: &AppPaths, id: String) -> InstanceResult<LauncherSettings> {
+    let mut edit = SettingsEdit::begin(paths)?;
+    edit.settings.selected_instance_id = Some(id);
+    Ok(edit.commit()?)
 }
 
 fn io_error(action: &'static str, path: &std::path::Path, source: io::Error) -> InstanceError {
@@ -1639,6 +1643,34 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    #[test]
+    fn settings_contention_keeps_the_existing_instance_and_selection() {
+        let (root, paths) = temporary_paths();
+        let first = create_instance_in(
+            &paths,
+            CreateInstanceRequest {
+                name: "First".to_string(),
+                game_version: "1.21".to_string(),
+            },
+        )
+        .unwrap();
+        let edit = crate::data::SettingsEdit::begin(&paths).unwrap();
+        assert!(delete_instance_in(&paths, &first.id).is_err());
+        assert!(duplicate_instance_in(&paths, &first.id).is_err());
+        assert!(select_instance_in(&paths, &first.id).is_err());
+        let instances = list_instances_in(&paths).unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].id, first.id);
+        assert!(first.game_path(&paths).unwrap().is_dir());
+        drop(edit);
+        let saved = load_or_create_settings(&paths).unwrap();
+        assert_eq!(saved.selected_instance_id.as_deref(), Some(first.id.as_str()));
+        let copy = duplicate_instance_in(&paths, &first.id).unwrap();
+        let saved = load_or_create_settings(&paths).unwrap();
+        assert_eq!(saved.selected_instance_id.as_deref(), Some(copy.id.as_str()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

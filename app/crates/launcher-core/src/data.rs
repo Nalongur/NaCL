@@ -959,21 +959,27 @@ fn validate_storage_paths_against_defaults(
 pub fn set_theme(theme: Theme) -> DataResult<LauncherSettings> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
-    let mut settings = load_or_create_settings(&paths)?;
-    settings.theme = theme;
-    save_settings(&paths, &settings)?;
-    Ok(settings)
+    let mut edit = SettingsEdit::begin(&paths)?;
+    edit.settings.theme = theme;
+    edit.commit()
 }
 
-pub fn update_settings(mut settings: LauncherSettings) -> DataResult<LauncherSettings> {
-    if !settings.remember_last_instance {
-        settings.selected_instance_id = None;
-    }
-    validate_settings(&settings)?;
+pub fn update_settings(settings: LauncherSettings) -> DataResult<LauncherSettings> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
-    save_settings(&paths, &settings)?;
-    Ok(settings)
+    update_settings_in(&paths, settings)
+}
+
+fn update_settings_in(
+    paths: &AppPaths,
+    mut settings: LauncherSettings,
+) -> DataResult<LauncherSettings> {
+    let mut edit = SettingsEdit::begin(paths)?;
+    // Instance operations own the selection. An older preferences form may
+    // still contain the previous ID, even after a successful copy or delete.
+    settings.selected_instance_id = edit.settings.selected_instance_id.take();
+    edit.settings = settings;
+    edit.commit()
 }
 
 pub fn update_download_settings(settings: DownloadSettings) -> DataResult<DownloadSettings> {
@@ -984,11 +990,67 @@ pub fn update_download_settings(settings: DownloadSettings) -> DataResult<Downlo
     Ok(settings)
 }
 
+fn settings_lock(paths: &AppPaths) -> DataResult<fs::File> {
+    fs::create_dir_all(&paths.config_dir)
+        .map_err(|source| io_error("create config directory", &paths.config_dir, source))?;
+    let path = paths.config_dir.join(".launcher-settings.lock");
+    let lock = open_lock_file(&path)?;
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue(
+            "启动器设置正在保存，请稍后重试",
+        ),
+        fs::TryLockError::Error(source) => io_error("lock launcher settings", &path, source),
+    })?;
+    Ok(lock)
+}
+
+pub(crate) struct SettingsEdit<'a> {
+    paths: &'a AppPaths,
+    _lock: fs::File,
+    pub(crate) settings: LauncherSettings,
+}
+
+impl<'a> SettingsEdit<'a> {
+    pub(crate) fn begin(paths: &'a AppPaths) -> DataResult<Self> {
+        let lock = settings_lock(paths)?;
+        let settings = read_settings(paths)?.unwrap_or_default();
+        Ok(Self {
+            paths,
+            _lock: lock,
+            settings,
+        })
+    }
+
+    pub(crate) fn commit(mut self) -> DataResult<LauncherSettings> {
+        if !self.settings.remember_last_instance {
+            self.settings.selected_instance_id = None;
+        }
+        write_settings(self.paths, &self.settings)?;
+        Ok(self.settings)
+    }
+}
+
 pub fn load_or_create_settings(paths: &AppPaths) -> DataResult<LauncherSettings> {
-    if !paths.settings_file.is_file() {
-        let settings = LauncherSettings::default();
-        save_settings(paths, &settings)?;
+    if let Some(settings) = read_settings(paths)? {
         return Ok(settings);
+    }
+    // Recheck under the writer lock before publishing defaults.
+    let _lock = settings_lock(paths)?;
+    if let Some(settings) = read_settings(paths)? {
+        return Ok(settings);
+    }
+    let settings = LauncherSettings::default();
+    write_settings(paths, &settings)?;
+    Ok(settings)
+}
+
+fn read_settings(paths: &AppPaths) -> DataResult<Option<LauncherSettings>> {
+    if !paths
+        .settings_file
+        .try_exists()
+        .map_err(|source| io_error("inspect settings file", &paths.settings_file, source))?
+    {
+        return Ok(None);
     }
 
     let contents = fs::read_to_string(&paths.settings_file)
@@ -1002,10 +1064,15 @@ pub fn load_or_create_settings(paths: &AppPaths) -> DataResult<LauncherSettings>
     if !settings.remember_last_instance {
         settings.selected_instance_id = None;
     }
-    Ok(settings)
+    Ok(Some(settings))
 }
 
 pub fn save_settings(paths: &AppPaths, settings: &LauncherSettings) -> DataResult<()> {
+    let _lock = settings_lock(paths)?;
+    write_settings(paths, settings)
+}
+
+fn write_settings(paths: &AppPaths, settings: &LauncherSettings) -> DataResult<()> {
     validate_settings(settings)?;
     if settings.remember_last_instance {
         save_json_atomically(paths, &paths.settings_file, settings)
@@ -1662,6 +1729,50 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn stale_preferences_cannot_revert_or_restore_instance_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(root.path().join("a"), root.path().join("b"));
+        let current = super::LauncherSettings {
+            selected_instance_id: Some("duplicate".into()),
+            ..Default::default()
+        };
+        super::save_settings(&paths, &current).unwrap();
+        let mut old = super::LauncherSettings {
+            selected_instance_id: Some("old".into()),
+            theme: super::Theme::Light,
+            ..Default::default()
+        };
+        let saved = super::update_settings_in(&paths, old.clone()).unwrap();
+        assert_eq!(saved.selected_instance_id.as_deref(), Some("duplicate"));
+        assert_eq!(saved.theme, super::Theme::Light);
+        old.remember_last_instance = false;
+        let cleared = super::update_settings_in(&paths, old.clone()).unwrap();
+        assert!(cleared.selected_instance_id.is_none());
+        old.remember_last_instance = true;
+        let restored = super::update_settings_in(&paths, old).unwrap();
+        assert!(restored.selected_instance_id.is_none());
+        let disk = super::load_or_create_settings(&paths).unwrap();
+        assert!(disk.selected_instance_id.is_none());
+    }
+
+    #[test]
+    fn competing_settings_edit_cannot_overwrite_or_repair_unreadable_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(root.path().join("a"), root.path().join("b"));
+        let mut edit = super::SettingsEdit::begin(&paths).unwrap();
+        edit.settings.selected_instance_id = Some("chosen".into());
+        assert!(super::update_settings_in(&paths, Default::default()).is_err());
+        assert!(super::load_or_create_settings(&paths).is_err());
+        assert!(!paths.settings_file.exists());
+        edit.commit().unwrap();
+        let saved = super::load_or_create_settings(&paths).unwrap();
+        assert_eq!(saved.selected_instance_id.as_deref(), Some("chosen"));
+        std::fs::write(&paths.settings_file, b"{").unwrap();
+        assert!(super::update_settings_in(&paths, saved).is_err());
+        assert_eq!(std::fs::read(&paths.settings_file).unwrap(), b"{");
+    }
+
     #[test]
     fn unknown_default_page_falls_back_to_home_without_replacing_other_settings() {
         let root = tempfile::tempdir().unwrap();
