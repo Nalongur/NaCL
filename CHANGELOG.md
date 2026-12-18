@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 清单路径异常或实例私有内容目录被联接到其他位置时，停止相关读写并报告错误。
+- Stop affected operations when the content manifest path is invalid or private content directories are redirected.
+- 安装或更新社区内容前检查已禁用的前置、指定版本冲突和循环依赖。保留新安装内容明确指定的前置版本，避免单独更新前置时破坏已有组合。
+- Check for disabled requirements, version conflicts and dependency cycles before installing community content. Remember explicit dependency pins to guard against incompatible updates.
 - 批量更新仅检查勾选的托管项目，全部成功后统一刷新实例内容。
 - Batch updates check only selected managed items and refresh the content list once after success.
 - 修复读取账号时点击离线启动可能打开 Microsoft 登录的问题。启用、禁用、移除和更新内容时，清单保存失败会尝试还原原文件。更新已禁用的 Mod 会保留禁用状态。
