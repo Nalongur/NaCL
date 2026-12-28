@@ -258,7 +258,7 @@ struct ProfileLoader {
 
 fn profile_versions(entries: Vec<ProfileEntry>) -> Vec<LoaderVersion> {
     // Quilt's catalog is unordered. Fabric also supplies an explicit stability flag.
-    let mut versions: Vec<_> = entries
+    let versions = entries
         .into_iter()
         .map(|entry| {
             let ProfileLoader { version, stable } = entry.loader;
@@ -275,6 +275,10 @@ fn profile_versions(entries: Vec<ProfileEntry>) -> Vec<LoaderVersion> {
             )
         })
         .collect();
+    ranked_versions(versions)
+}
+
+fn ranked_versions<K: Ord>(mut versions: Vec<(K, LoaderVersion)>) -> Vec<LoaderVersion> {
     versions.sort_by(|a, b| b.0.cmp(&a.0));
     if let Some((_, latest)) = versions.iter_mut().find(|(_, v)| v.stable) {
         latest.recommended = true;
@@ -290,18 +294,7 @@ fn forge_versions(
         client,
         "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml",
     )?;
-    let prefix = format!("{game_version}-");
-    Ok(xml_versions(&xml)
-        .into_iter()
-        .filter(|version| version.starts_with(&prefix))
-        .rev()
-        .enumerate()
-        .map(|(index, version)| LoaderVersion {
-            stable: true,
-            recommended: index == 0,
-            version,
-        })
-        .collect())
+    Ok(maven_versions(&xml, &format!("{game_version}-")))
 }
 
 fn neoforge_versions(
@@ -314,17 +307,38 @@ fn neoforge_versions(
     )?;
     let prefix = neoforge_prefix(game_version)
         .ok_or_else(|| LoaderError::UnsupportedGameVersion(game_version.to_owned()))?;
-    Ok(xml_versions(&xml)
+    Ok(maven_versions(&xml, &prefix))
+}
+
+fn maven_versions(xml: &str, prefix: &str) -> Vec<LoaderVersion> {
+    // Maven metadata is not chronological. Forge can have four numeric components.
+    let versions = xml_versions(xml)
         .into_iter()
-        .filter(|version| version.starts_with(&prefix))
-        .rev()
-        .enumerate()
-        .map(|(index, version)| LoaderVersion {
-            stable: !version.contains("beta"),
-            recommended: index == 0,
-            version,
+        .filter_map(|version| {
+            let build = version.strip_prefix(prefix)?;
+            // NeoForge appends the target Minecraft snapshot, pre-release or RC.
+            if build.contains('+') {
+                return None;
+            }
+            let (number, suffix) = build.split_once('-').unwrap_or((build, ""));
+            let key = number
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            // Older Forge builds sometimes repeat the game version as a suffix.
+            let stable = suffix.is_empty() || suffix == prefix.trim_end_matches('-');
+            Some((
+                key,
+                LoaderVersion {
+                    version,
+                    stable,
+                    recommended: false,
+                },
+            ))
         })
-        .collect())
+        .collect();
+    ranked_versions(versions)
 }
 
 fn neoforge_prefix(game_version: &str) -> Option<String> {
@@ -332,7 +346,8 @@ fn neoforge_prefix(game_version: &str) -> Option<String> {
     match parts.as_slice() {
         ["1", minor] => Some(format!("{minor}.0.")),
         ["1", minor, patch] => Some(format!("{minor}.{patch}.")),
-        [year, drop] if year.len() == 2 => Some(format!("{year}.{drop}.")),
+        [year, drop] if year.len() == 2 => Some(format!("{year}.{drop}.0.")),
+        [year, drop, patch] if year.len() == 2 => Some(format!("{year}.{drop}.{patch}.")),
         _ => None,
     }
 }
@@ -536,8 +551,8 @@ fn merge_arguments(base: &Value, child: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        maven_path, merge_profiles, neoforge_prefix, plan_installer_loader_install,
-        plan_profile_loader_install, xml_versions,
+        maven_path, maven_versions, merge_profiles, neoforge_prefix, plan_installer_loader_install,
+        plan_profile_loader_install,
     };
     use crate::instance::GameLoader;
 
@@ -573,11 +588,12 @@ mod tests {
     }
 
     #[test]
-    fn extracts_maven_metadata_versions() {
-        assert_eq!(
-            xml_versions("<versions><version>1.0</version><version>2.0</version></versions>"),
-            vec!["1.0", "2.0"]
-        );
+    fn recommends_highest_forge_build_in_unordered_metadata() {
+        let xml = "<versions><version>1.16.5-36.2.42</version><version>1.16.5-36.2.9</version>
+                   <version>1.16.5-36.0.0</version></versions>";
+        let versions = maven_versions(xml, "1.16.5-");
+        assert_eq!(versions[0].version, "1.16.5-36.2.42");
+        assert!(versions[0].recommended);
     }
 
     #[test]
@@ -585,7 +601,13 @@ mod tests {
         assert_eq!(neoforge_prefix("1.20.4").as_deref(), Some("20.4."));
         assert_eq!(neoforge_prefix("1.21").as_deref(), Some("21.0."));
         assert_eq!(neoforge_prefix("1.21.1").as_deref(), Some("21.1."));
-        assert_eq!(neoforge_prefix("26.2").as_deref(), Some("26.2."));
+        assert_eq!(neoforge_prefix("26.1.2").as_deref(), Some("26.1.2."));
+        let xml = "<version>26.1.0.0-alpha.1+snapshot-1</version>
+                   <version>26.1.0.19-beta</version><version>26.1.2.130</version>";
+        let versions = maven_versions(xml, &neoforge_prefix("26.1").unwrap());
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "26.1.0.19-beta");
+        assert!(!versions[0].stable && !versions[0].recommended);
     }
 
     #[test]
