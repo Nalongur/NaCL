@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 启动时不再等待全目录容量统计和已有游戏版本扫描。进入“存储与维护”时再识别版本，容量统计在后台运行。
 - 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
 - 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
 - 添加外部版本时，名称里的加载器字样不再干扰识别。修复带有 `:universal` 等分类标记的 Forge 版本无法添加的问题，并读取 NeoForge 启动参数中声明的版本号。
@@ -55,6 +56,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Startup no longer waits for directory sizes or game profile discovery. Storage usage is calculated in the background, and opening storage settings triggers profile discovery.
 - Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.
 - Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.
 - External profiles now use loader metadata instead of matching loader names in profile IDs. Forge profiles with Maven classifiers such as `:universal` can be imported, and NeoForge versions are read from game arguments when declared.

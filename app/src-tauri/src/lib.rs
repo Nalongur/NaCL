@@ -404,8 +404,11 @@ fn diagnostics() -> Result<launcher_core::system::DiagnosticReport, String> {
 }
 
 #[tauri::command]
-fn storage_report() -> Result<launcher_core::system::StorageReport, String> {
-    launcher_core::system::storage_report().map_err(|error| error.to_string())
+async fn storage_report() -> Result<launcher_core::system::StorageReport, String> {
+    tauri::async_runtime::spawn_blocking(launcher_core::system::storage_report)
+        .await
+        .map_err(|_| "统计存储空间任务失败".to_string())?
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

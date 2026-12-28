@@ -170,8 +170,7 @@ const storageController = createStorageController(
       instanceEditorOpen.value = false;
       resetVersionCatalog();
       if (currentPage.value === "downloads") void loadVersionCatalog(false);
-      await Promise.all([loadInstances(), loadStorage(), loadDeletedInstances()]);
-      await loadGameDirectoryVersions();
+      await Promise.all([loadInstances(), loadDeletedInstances()]);
     },
   },
 );
@@ -202,8 +201,11 @@ const discoveryError = ref("");
 const importingVersion = ref<string | null>(null);
 const gameDirectoryChoices = ref<Record<string, "root" | "version" | "">>({});
 let discoveryGeneration = 0;
-const discoveredVersions = computed(() => (gameDirectoryDiscovery.value?.versions ?? [])
-  .filter(version => !instances.value.some(instance => instance.versionDirectory?.toLowerCase() === version.versionDirectory.toLowerCase())));
+const discoveredVersions = computed(() => {
+  const known = new Set(instances.value.map(instance => instance.versionDirectory?.toLowerCase()));
+  return (gameDirectoryDiscovery.value?.versions ?? [])
+    .filter(version => !known.has(version.versionDirectory.toLowerCase()));
+});
 const installPanelOpen = ref(false);
 const modpackPanelOpen = ref(false);
 const downloadContentBrowserOpen = ref(false);
@@ -249,7 +251,7 @@ const logReadError = ref("");
 const diagnostic = ref<DiagnosticReport | null>(null);
 const diagnosticState = ref<"loading" | "ready" | "unavailable">("loading");
 const copyState = ref<"idle" | "copied" | "error">("idle");
-const storage = ref<StorageReport | null>(null);
+const storage = ref<StorageReport | null>();
 const maintenanceState = ref<"idle" | "working" | "done" | "error">("idle");
 const logSearch = ref("");
 const logSection = ref<LogSection>("game");
@@ -607,11 +609,7 @@ function setPage(page: Page) {
   if (page !== "instances") showDeletedInstances.value = false;
   if (page === "downloads") void loadVersionCatalog(false);
   if (page === "logs") void loadLogs();
-  if (page === "settings") void loadStorage();
-  if (page === "help") {
-    void loadDiagnostics();
-    void loadStorage();
-  }
+  if (page === "help") void loadDiagnostics();
 }
 
 function selectInstance(instance: LauncherInstance, navigateToDetails = currentPage.value !== "home") {
@@ -868,11 +866,14 @@ async function loadDiagnostics() {
   }
 }
 
+let storageGeneration = 0;
 async function loadStorage() {
+  const generation = ++storageGeneration;
   try {
-    storage.value = await invoke<StorageReport>("storage_report");
+    const report = await invoke<StorageReport>("storage_report");
+    if (generation === storageGeneration) storage.value = report;
   } catch {
-    storage.value = null;
+    if (generation === storageGeneration) storage.value = null;
   }
 }
 
@@ -1299,8 +1300,6 @@ async function initializeApplication(): Promise<boolean> {
     if (disposed) return false;
     await loadAccounts();
     if (disposed) return false;
-    await Promise.all([loadStorage(), loadGameDirectoryVersions()]);
-    if (disposed) return false;
     void checkLauncherUpdates();
     void loadJavaRuntimes(true);
     return true;
@@ -1405,6 +1404,24 @@ onBeforeUnmount(() => {
   storageController.dispose();
   storageRecovery.dispose();
   launcherEvents.stop();
+});
+
+const storageView = computed(() => {
+  if (currentPage.value === "help" && helpSection.value === "directories") return "directories";
+  if (currentPage.value === "settings" && settingsSection.value === "storage") return "storage";
+  return null;
+});
+
+watch([storageView, appPaths], ([view, paths], [, previousPaths]) => {
+  if (paths !== previousPaths) {
+    storageGeneration++;
+    discoveryGeneration++;
+    storage.value = undefined;
+    gameDirectoryDiscovery.value = null;
+  }
+  if (!view || !paths) return;
+  void loadStorage();
+  if (view === "storage" && !importingVersion.value) void loadGameDirectoryVersions();
 });
 
 watch(theme, (nextTheme) => {
@@ -2176,12 +2193,13 @@ watch(
           </div>
         </div>
 
-        <div v-if="settingsSection === 'storage'" class="storage-summary">
-          <div><span>配置</span><strong>{{ formatFileSize(storage?.configurationBytes ?? 0) }}</strong></div>
-          <div><span>实例</span><strong>{{ formatFileSize(storage?.instanceBytes ?? 0) }}</strong></div>
-          <div><span>共享缓存</span><strong>{{ formatFileSize(storage?.cacheBytes ?? 0) }}</strong></div>
-          <div><span>运行环境</span><strong>{{ formatFileSize(storage?.runtimeBytes ?? 0) }}</strong></div>
+        <div v-if="settingsSection === 'storage' && storage" class="storage-summary">
+          <div><span>配置</span><strong>{{ formatFileSize(storage.configurationBytes) }}</strong></div>
+          <div><span>实例</span><strong>{{ formatFileSize(storage.instanceBytes) }}</strong></div>
+          <div><span>共享缓存</span><strong>{{ formatFileSize(storage.cacheBytes) }}</strong></div>
+          <div><span>运行环境</span><strong>{{ formatFileSize(storage.runtimeBytes) }}</strong></div>
         </div>
+        <p v-else-if="settingsSection === 'storage'" class="muted-note">{{ storage === null ? "无法统计存储空间" : "正在统计存储空间…" }}</p>
         <SettingsSectionPanel
           :settings="launcherSettings"
           :section="settingsSection"
@@ -2285,11 +2303,12 @@ watch(
             <span><strong>日志</strong><small>{{ appPaths?.logsDir ?? "桌面端读取" }}</small></span>
             <button class="setting-action" @click="openDirectory('logs')">打开</button>
           </div>
-          <div class="storage-summary">
-            <div><span>实例</span><strong>{{ formatFileSize(storage?.instanceBytes ?? 0) }}</strong></div>
-            <div><span>缓存</span><strong>{{ formatFileSize(storage?.cacheBytes ?? 0) }}</strong></div>
-            <div><span>日志</span><strong>{{ formatFileSize(storage?.logBytes ?? 0) }}</strong></div>
+          <div v-if="storage" class="storage-summary">
+            <div><span>实例</span><strong>{{ formatFileSize(storage.instanceBytes) }}</strong></div>
+            <div><span>缓存</span><strong>{{ formatFileSize(storage.cacheBytes) }}</strong></div>
+            <div><span>日志</span><strong>{{ formatFileSize(storage.logBytes) }}</strong></div>
           </div>
+          <p v-else class="muted-note">{{ storage === null ? "无法统计存储空间" : "正在统计存储空间…" }}</p>
         </div>
         <div v-else class="about-panel">
           <img :src="brandIcon" alt="" />
