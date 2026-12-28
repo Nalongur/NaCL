@@ -4,6 +4,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      installer:
+        description: Test one installer on a fresh Windows runner
+        type: choice
+        default: skip
+        options:
+          - skip
+          - msi
+          - nsis
 
 permissions:
   contents: read
@@ -47,3 +56,12 @@ jobs:
         run: cargo check -p nacl --locked
       - name: Test desktop task and notification behavior
         run: cargo test -p nacl --lib --locked
+      - name: Build local Windows packages
+        if: github.event_name == 'workflow_dispatch' && inputs.installer != 'skip'
+        run: npm run release
+      - name: Check installation, reinstall and player data retention
+        if: github.event_name == 'workflow_dispatch' && inputs.installer != 'skip'
+        timeout-minutes: 10
+        env:
+          PACKAGE_KIND: ${{ inputs.installer }}
+        run: ./scripts/test-windows-installer.ps1 -Kind $env:PACKAGE_KIND
