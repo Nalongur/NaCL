@@ -801,13 +801,21 @@ fn maximize_game_window(process_id: u32) {
     });
 }
 
-/// Complete display options omitted by version metadata while respecting explicit arguments.
+/// Custom arguments follow version metadata. Keep the last value for each dimension.
 pub fn apply_display_arguments(arguments: &mut Vec<String>, display: DisplaySettings) {
     for (name, value) in [("--width", display.width), ("--height", display.height)] {
-        if !arguments
-            .iter()
-            .any(|argument| argument == name || argument.starts_with(&format!("{name}=")))
-        {
+        let mut found = false;
+        for i in (0..arguments.len()).rev() {
+            if arguments[i].split('=').next() != Some(name) {
+                continue;
+            }
+            if found {
+                let separate = arguments[i] == name && !arguments[i + 1].starts_with("--");
+                arguments.drain(i..=i + usize::from(separate));
+            }
+            found = true;
+        }
+        if !found {
             arguments.push(name.to_owned());
             arguments.push(value.to_string());
         }
@@ -1045,15 +1053,12 @@ fn split_custom_arguments(value: &str) -> Result<Vec<String>, LaunchError> {
     let mut result = Vec::new();
     let mut current = String::new();
     let mut quote = None;
-    let mut escaped = false;
-    for character in value.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            continue;
-        }
-        if character == '\\' && quote == Some('"') {
-            escaped = true;
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        // Backslashes in quoted Windows paths are literal unless escaping a quote.
+        if character == '\\' && quote == Some('"') && chars.peek() == Some(&'"') {
+            chars.next();
+            current.push('"');
             continue;
         }
         if character == '"' || character == '\'' {
@@ -1074,7 +1079,7 @@ fn split_custom_arguments(value: &str) -> Result<Vec<String>, LaunchError> {
             current.push(character);
         }
     }
-    if quote.is_some() || escaped {
+    if quote.is_some() {
         return Err(LaunchError::InvalidCustomArguments);
     }
     if !current.is_empty() {
@@ -1281,6 +1286,9 @@ mod tests {
         let mut arguments = vec!["--width".to_string(), "1024".to_string()];
         super::apply_display_arguments(&mut arguments, display);
         assert_eq!(arguments, ["--width", "1024", "--height", "768"]);
+        arguments.extend(["--demo", "--width", "1136", "--height=672"].map(String::from));
+        super::apply_display_arguments(&mut arguments, display);
+        assert_eq!(arguments, ["--demo", "--width", "1136", "--height=672"]);
     }
     use super::{
         native_artifact_for_current_arch, offline_uuid, split_custom_arguments, valid_username,
@@ -1302,8 +1310,8 @@ mod tests {
     #[test]
     fn splits_quoted_custom_arguments() {
         assert_eq!(
-            split_custom_arguments(r#"-Dname="Na Craft" --demo"#).unwrap(),
-            vec!["-Dname=Na Craft", "--demo"]
+            split_custom_arguments(r#"-Dname="Na Craft" "-Droot=C:\NaCL Test\profile" --demo"#).unwrap(),
+            [r"-Dname=Na Craft", r"-Droot=C:\NaCL Test\profile", "--demo"]
         );
         assert!(split_custom_arguments(r#""unfinished"#).is_err());
     }
