@@ -204,8 +204,8 @@ async function runBatch(action: "enable" | "disable" | "update" | "remove") {
 }
 
 watch(items, () => { updates.value = {}; updateState.value = "idle"; });
-watch(() => props.instance.id, () => { selectedIds.value = []; void load(); }, { immediate: true });
 watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
+void load();
 </script>
 
 <template>
@@ -258,8 +258,11 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
 
     <div v-if="error" class="inline-error">{{ error }}</div>
     <div v-if="state === 'loading'" class="data-empty">正在扫描实例内容…</div>
-    <div v-else-if="visibleItems.length === 0" class="activity-empty">
-      {{ activeKind === "datapack" && !selectedWorld ? "请先在游戏中创建一个存档。" : `当前实例还没有${kindLabels[activeKind]}。` }}
+    <div v-else-if="state === 'ready' && !visibleItems.length" class="activity-empty">
+      <template v-if="activeKind === 'datapack' && !selectedWorld">请先在游戏中创建一个存档。</template>
+      <template v-else-if="query.trim()">没有符合当前筛选条件的{{ kindLabels[activeKind] }}。</template>
+      <template v-else-if="issuesOnly">未发现有问题的 Mod。</template>
+      <template v-else>{{ activeKind === "datapack" ? "当前存档" : "当前实例" }}还没有{{ kindLabels[activeKind] }}。</template>
     </div>
     <div v-else class="managed-content-list">
       <article v-for="item in visibleItems" :key="item.id" class="managed-content-row">
