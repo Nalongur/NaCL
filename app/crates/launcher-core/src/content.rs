@@ -2136,10 +2136,14 @@ fn enrich_mod_diagnostics(
         }
     }
     let mut present = owners.keys().cloned().collect::<HashSet<_>>();
+    let mut versions = HashMap::new();
     for item in items
         .iter()
         .filter(|item| item.kind == ContentKind::Mod && item.enabled)
     {
+        if let (Some(project), Some(version)) = (&item.project_id, &item.version_id) {
+            versions.insert(project.clone(), (version.clone(), item.name.clone()));
+        }
         if let Some(metadata) = &item.mod_metadata {
             present.extend(
                 metadata
@@ -2153,6 +2157,15 @@ fn enrich_mod_diagnostics(
         .iter_mut()
         .filter(|item| item.kind == ContentKind::Mod && item.enabled)
     {
+        for (project, required) in &item.required_versions {
+            if let Some((current, name)) = versions.get(project) {
+                if current != required {
+                    item.diagnostics.push(format!(
+                        "前置版本不匹配：当前为 {name}，需要 Modrinth 版本 {required}"
+                    ));
+                }
+            }
+        }
         let Some(metadata) = &item.mod_metadata else {
             continue;
         };

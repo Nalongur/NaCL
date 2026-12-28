@@ -6,6 +6,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 已启用的 Modrinth 模组要求特定前置版本时，内容页会标出与已启用前置的版本冲突。
+- 已启用的 Modrinth 模组要求特定前置版本时，内容页会标出与已启用前置的版本冲突。
 - 更新或重装已禁用的模组时，新补装的依赖也保持禁用。重新启用时自动恢复缺失的内容目录。
 - 内容更新按发布时间推荐，避免将较旧的正式版推荐给测试版用户。批量更新跳过未关联文件，筛选无结果时显示对应提示。
 - 批量操作仅选择当前可见的托管文件，部分操作失败后刷新各项的实际状态。
@@ -31,6 +33,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Flag mismatched Modrinth version pins between enabled mods and their enabled dependencies in the content panel.
+- Flag mismatched Modrinth version pins between enabled mods and their enabled dependencies in the content panel.
 - Keep newly installed dependencies disabled when updating or reinstalling a disabled mod. Recreate missing content directories when enabling files.
 - Compare publication dates to avoid recommending older releases to beta users. Skip unlinked files in batch updates and distinguish empty filter results from empty instances.
 - Limit batch selection to visible managed files and refresh their status after partial failures.
