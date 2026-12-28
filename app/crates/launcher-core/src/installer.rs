@@ -630,7 +630,7 @@ where
             path: asset_index_path,
             source,
         })?;
-    let asset_downloads = asset_index
+    let mut asset_downloads = asset_index
         .objects
         .into_iter()
         .map(|(name, object)| {
@@ -651,6 +651,9 @@ where
             }
         })
         .collect::<Vec<_>>();
+    // Several logical names can share one object and therefore one .part file.
+    asset_downloads.sort_unstable_by(|a, b| a.sha1.cmp(&b.sha1));
+    asset_downloads.dedup_by(|a, b| a.sha1 == b.sha1);
     download_group(
         &asset_downloads,
         InstallStage::Assets,
@@ -659,10 +662,11 @@ where
         &control,
     )?;
 
+    let total_files = library_downloads.len() + asset_downloads.len() + loader_artifact_count;
     progress(InstallProgress {
         stage: InstallStage::Finalizing,
-        completed_files: library_downloads.len() + asset_downloads.len() + loader_artifact_count,
-        total_files: library_downloads.len() + asset_downloads.len() + loader_artifact_count,
+        completed_files: total_files,
+        total_files,
         current_file: "instance.json".to_string(),
         downloaded_bytes: 0,
         download_speed_bytes_per_second: 0,
@@ -677,7 +681,7 @@ where
     Ok(PreparedInstall {
         loader: loader_config,
         revision,
-        total_files: library_downloads.len() + asset_downloads.len() + loader_artifact_count,
+        total_files,
         default_language: launcher_settings.default_game_language,
         asset_contents,
     })
