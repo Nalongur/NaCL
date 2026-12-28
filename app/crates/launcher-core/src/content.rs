@@ -135,6 +135,20 @@ pub struct ContentBatchActionRequest {
     pub item_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentUpdateRequest {
+    pub instance_id: String,
+    pub items: HashMap<String, UpdateSelection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSelection {
+    pub installed: String,
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportLocalContentRequest {
@@ -600,14 +614,10 @@ fn scan_world_datapacks(root: &Path, manifest: &mut ContentManifest) -> Result<(
 pub fn install_content(
     request: InstallContentRequest,
 ) -> Result<Vec<ManagedContent>, ContentError> {
-    install_without_rescan(&request)?;
-    list_instance_content(&request.instance_id)
-}
-
-fn install_without_rescan(request: &InstallContentRequest) -> Result<(), ContentError> {
     let paths = paths()?;
     let instance = instance_by_id(&paths, &request.instance_id)?;
-    install_in(&paths, &instance, request)
+    install_in(&paths, &instance, &request)?;
+    list_instance_content(&request.instance_id)
 }
 
 fn install_in(
@@ -753,25 +763,42 @@ pub fn check_content_updates(instance_id: &str) -> Result<Vec<ContentUpdate>, Co
 
 fn updates_for(
     manifest: &ContentManifest,
-    selected: Option<&HashSet<String>>,
+    selected: Option<&HashMap<String, UpdateSelection>>,
     mut lookup: impl FnMut(&str, ContentKind) -> Result<Vec<ContentVersion>, ContentError>,
 ) -> Result<Vec<ContentUpdate>, ContentError> {
     let mut updates = Vec::new();
-    for item in manifest.items.iter().filter(|item| {
-        item.managed && selected.is_none_or(|ids| ids.contains(&item.id))
-    }) {
+    let mut matched = 0;
+    let stale = || ContentError::Incompatible("安装内容或可用版本已变化，请重新检查更新".into());
+    for item in manifest.items.iter().filter(|item| item.managed) {
+        let selection = selected.and_then(|entries| entries.get(&item.id));
+        if selected.is_some() && selection.is_none() {
+            continue;
+        }
         let (Some(project_id), Some(current_version_id)) = (&item.project_id, &item.version_id)
         else {
             continue;
         };
+        if selection.is_some_and(|entry| entry.installed != *current_version_id) {
+            return Err(stale());
+        }
+        matched += 1;
         let versions = lookup(project_id, item.kind)?;
-        if let Some(latest) = newer_version(&versions, current_version_id) {
+        let latest = newer_version(&versions, current_version_id);
+        if let Some(target) = selection.and_then(|entry| entry.target.as_ref()) {
+            if latest.map(|version| &version.id) != Some(target) {
+                return Err(stale());
+            }
+        }
+        if let Some(latest) = latest {
             updates.push(ContentUpdate {
                 item_id: item.id.clone(),
                 version_id: latest.id.clone(),
                 version_number: latest.version_number.clone(),
             });
         }
+    }
+    if selected.is_some_and(|entries| entries.len() != matched) {
+        return Err(stale());
     }
     Ok(updates)
 }
@@ -1071,21 +1098,20 @@ fn move_to_vacant_path(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 pub fn update_content_batch(
-    request: ContentBatchActionRequest,
+    request: ContentUpdateRequest,
 ) -> Result<Vec<ManagedContent>, ContentError> {
-    validate_batch(&request.item_ids)?;
-    let selected = request.item_ids.into_iter().collect::<HashSet<_>>();
+    validate_batch_size(request.items.len())?;
     let paths = paths()?;
     let instance = instance_by_id(&paths, &request.instance_id)?;
     let manifest = load_manifest(&instance.game_path(&paths)?)?;
-    let updates = updates_for(&manifest, Some(&selected), |project, kind| {
+    let updates = updates_for(&manifest, Some(&request.items), |project, kind| {
         list_project_versions(project, &instance.game_version, Some(instance.loader.kind), kind)
     })?;
     for update in updates {
         let item = manifest.items.iter()
             .find(|item| item.id == update.item_id)
             .ok_or_else(|| ContentError::ItemNotFound(update.item_id.clone()))?;
-        install_without_rescan(&InstallContentRequest {
+        install_in(&paths, &instance, &InstallContentRequest {
             instance_id: request.instance_id.clone(),
             version_id: update.version_id,
             kind: item.kind,
@@ -1095,12 +1121,17 @@ pub fn update_content_batch(
     list_instance_content(&request.instance_id)
 }
 
-fn validate_batch(item_ids: &[String]) -> Result<(), ContentError> {
-    if item_ids.is_empty() || item_ids.len() > 200 {
+fn validate_batch_size(size: usize) -> Result<(), ContentError> {
+    if !(1..=200).contains(&size) {
         return Err(ContentError::Incompatible(
             "批量操作必须包含 1–200 个项目".to_string(),
         ));
     }
+    Ok(())
+}
+
+fn validate_batch(item_ids: &[String]) -> Result<(), ContentError> {
+    validate_batch_size(item_ids.len())?;
     let unique = item_ids.iter().collect::<HashSet<_>>();
     if unique.len() != item_ids.len() {
         return Err(ContentError::Incompatible(
@@ -3086,7 +3117,9 @@ mod tests {
                 "size":11, "enabled":true, "managed":index != 5, "installedEpochMs":0
             })).unwrap());
         }
-        let selected = ["3".to_owned(), "5".to_owned(), "91".to_owned()].into_iter().collect();
+        let mut selected: HashMap<_, _> = ["3", "91"].into_iter().map(|id| {
+            (id.to_owned(), super::UpdateSelection { installed: "old".into(), target: None })
+        }).collect();
         let mut calls = Vec::new();
         let mut lookup = |project: &str, _| {
             calls.push(project.to_owned());
@@ -3107,9 +3140,11 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].item_id, "91");
         assert_eq!(updates[0].version_id, "new");
+        selected.insert("removed".into(), super::UpdateSelection { installed: "old".into(), target: None });
+        assert!(super::updates_for(&manifest, Some(&selected), &mut lookup).is_err());
         super::updates_for(&manifest, None, &mut lookup).unwrap();
         assert_eq!(&calls[..2], ["p3", "p91"]);
-        assert_eq!(calls.len(), 2 + 199);
+        assert_eq!(calls.len(), 4 + 199);
     }
 
     #[test]

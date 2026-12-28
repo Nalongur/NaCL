@@ -655,7 +655,7 @@ async fn remove_content_batch(
 async fn update_content_batch(
     location: InstanceLocation,
     state: tauri::State<'_, ContentTaskState>,
-    request: launcher_core::content::ContentBatchActionRequest,
+    request: launcher_core::content::ContentUpdateRequest,
 ) -> Result<Vec<launcher_core::content::ManagedContent>, String> {
     let instance_id = request.instance_id.clone();
     let task = acquire_content_task(&state, &instance_id, location)?;
