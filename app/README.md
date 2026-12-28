@@ -18,12 +18,16 @@ app/
 │     └─ src/
 │        ├─ data.rs      # 用户目录、全局设置与持久化
 │        ├─ instance.rs  # 实例配置模型与路径
-│        ├─ java.rs      # 本机 Java 检测
+│        ├─ java.rs、java/ # Java 探测、选择和托管运行时
+│        ├─ installer.rs、loaders.rs、downloader.rs # 安装、加载器与下载
+│        ├─ launch.rs、auth.rs # 游戏启动与账号认证
+│        ├─ content.rs、maintenance.rs # 模组、整合包和文件校验修复
 │        ├─ logs.rs      # 本地日志索引与安全读取
 │        └─ system.rs    # 诊断信息与 Windows 目录入口
 ├─ src/                  # Vue 界面
 │  ├─ assets/            # 字体与品牌资源
 │  ├─ components/        # 创建、设置和日志侧滑组件
+│  ├─ modules/           # 账号、启动会话、安装任务、目录和设置状态
 │  └─ styles/            # 主题变量与全局样式
 ├─ src-tauri/            # Tauri 桌面壳与前后端命令桥接
 └─ Cargo.toml            # Rust workspace
@@ -31,6 +35,14 @@ app/
 
 构建产物默认进入 `app/target/` 和 `app/dist/`，不放入源码模块中。
 本地隔离验证可显式设置 `CARGO_TARGET_DIR` 或发布脚本的产物目录参数。
+
+## 设置何时生效
+
+全局设置自动保存。`src/modules/settings.ts` 在后端确认写入后更新生效值。读取配置失败时暂停普通设置写入，避免默认值覆盖原文件。
+
+- **外观**。保存后应用主题、密度和标题字体。动画速度同时控制页面切换与抽屉开合。关闭切换动画后，下载进度仍会更新。
+- **窗口与启动**。标题栏关闭按钮和系统关闭请求由 `src-tauri/src/window_behavior.rs` 读取已保存的退出或最小化偏好。默认页面和上次选择的实例在下次打开时恢复。
+- **更新和通知**。自动检查更新在启动时决定是否查询正式版。通知开关控制系统通知，关闭后仍可在应用内查看错误。自动诊断开关控制失败时的本地摘要，手动诊断仍可使用。
 
 ## Windows 用户数据
 
@@ -83,6 +95,7 @@ npm.cmd test
 npm.cmd run build
 cargo test -p nacl-launcher-core --locked
 cargo check -p nacl --locked
+cargo test -p nacl --lib --locked
 npm.cmd run tauri dev
 ```
 
