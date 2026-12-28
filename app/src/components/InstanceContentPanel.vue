@@ -266,7 +266,8 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
         <div class="content-detail">
           <div class="setting-name">{{ item.name }}</div>
           <div class="setting-description">
-            {{ item.versionNumber || item.fileName }} · {{ item.managed ? "NaCL 管理" : "本地文件" }} ·
+            <template v-if="item.versionNumber || item.name !== item.fileName">{{ item.versionNumber || item.fileName }} · </template>
+            {{ item.managed ? "NaCL 管理" : "本地文件" }} ·
             {{ item.enabled ? "已启用" : "已禁用" }}
           </div>
           <div v-if="item.modMetadata" class="metadata-line">

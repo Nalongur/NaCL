@@ -1760,7 +1760,7 @@ where
             source: "modrinth".to_string(),
             project_id: None,
             version_id: None,
-            version_number: Some(index.version_id.clone()),
+            version_number: None,
             name: file_name.clone(),
             file_name,
             sha1: file.hashes.get("sha1").cloned(),
@@ -2043,10 +2043,14 @@ fn enrich_mod_diagnostics(
     instance: &InstanceConfig,
     items: &mut [ManagedContent],
 ) -> Result<(), ContentError> {
-    for item in items
-        .iter_mut()
-        .filter(|item| item.kind == ContentKind::Mod)
-    {
+    for item in items.iter_mut() {
+        // Older imports stored the pack release on every file.
+        if item.id.starts_with("mrpack:") {
+            item.version_number = None;
+        }
+        if item.kind != ContentKind::Mod {
+            continue;
+        }
         item.diagnostics.clear();
         safe_file_name(&item.file_name)?;
         let path = if item.enabled {
@@ -2072,7 +2076,7 @@ fn enrich_mod_diagnostics(
                         loader_name(instance.loader.kind)
                     ));
                 }
-                if item.source == "local" {
+                if item.version_id.is_none() {
                     item.name = metadata.name.clone();
                     item.version_number = Some(metadata.version.clone());
                 }
@@ -2172,9 +2176,7 @@ fn inspect_mod_file(path: &Path) -> Result<ModMetadata, String> {
     let mut archive =
         zip::ZipArchive::new(file).map_err(|error| format!("不是有效的 Mod JAR：{error}"))?;
     if let Some(contents) = read_archive_text(&mut archive, "fabric.mod.json")? {
-        let value: serde_json::Value = serde_json::from_str(&contents)
-            .map_err(|error| format!("fabric.mod.json 无效：{error}"))?;
-        let mut metadata = parse_fabric_metadata_value(&value)?;
+        let (mut metadata, value) = parse_fabric_metadata(&contents)?;
         let mut limits = FabricNestedLimits::default();
         collect_fabric_nested_mod_ids(
             &mut archive,
@@ -2220,11 +2222,27 @@ fn read_archive_text<R: Read + Seek>(
     Ok(Some(contents))
 }
 
-#[cfg(test)]
-fn parse_fabric_metadata(contents: &str) -> Result<ModMetadata, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(contents).map_err(|error| format!("fabric.mod.json 无效：{error}"))?;
-    parse_fabric_metadata_value(&value)
+fn parse_fabric_metadata(contents: &str) -> Result<(ModMetadata, serde_json::Value), String> {
+    let value = serde_json::from_str(contents)
+        .or_else(|error| {
+            // Some Fabric jars ship descriptions with literal line breaks.
+            let mut normalized = String::with_capacity(contents.len());
+            let (mut quoted, mut escaped) = (false, false);
+            for ch in contents.chars() {
+                if ch == '"' && !escaped {
+                    quoted = !quoted;
+                }
+                match ch {
+                    '\n' if quoted => normalized.push_str("\\n"),
+                    '\r' if quoted => normalized.push_str("\\r"),
+                    _ => normalized.push(ch),
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            serde_json::from_str(&normalized).map_err(|_| error)
+        })
+        .map_err(|error| format!("fabric.mod.json 无效：{error}"))?;
+    Ok((parse_fabric_metadata_value(&value)?, value))
 }
 
 fn parse_fabric_metadata_value(value: &serde_json::Value) -> Result<ModMetadata, String> {
@@ -2315,9 +2333,8 @@ fn collect_fabric_nested_mod_ids<R: Read + Seek>(
         let Some(contents) = read_archive_text(&mut nested_archive, "fabric.mod.json")? else {
             continue;
         };
-        let value: serde_json::Value = serde_json::from_str(&contents)
-            .map_err(|error| format!("{path} 中的 fabric.mod.json 无效：{error}"))?;
-        let nested_metadata = parse_fabric_metadata_value(&value)?;
+        let (nested_metadata, value) = parse_fabric_metadata(&contents)
+            .map_err(|error| format!("{path} 中的 {error}"))?;
         mod_ids.extend(nested_metadata.mod_ids);
         collect_fabric_nested_mod_ids(&mut nested_archive, &value, depth + 1, limits, mod_ids)?;
     }
@@ -3259,10 +3276,11 @@ mod tests {
 
     #[test]
     fn reads_fabric_mod_metadata_and_dependencies() {
-        let metadata = parse_fabric_metadata(
+        let (metadata, _) = parse_fabric_metadata(
             r#"{
                 "id":"example", "name":"Example Mod", "version":"1.2.3",
-                "description":"A local mod", "authors":["NaCL"],
+                "description":"A local mod
+with two lines", "authors":["NaCL"],
                 "depends":{"fabricloader":">=0.16", "minecraft":["1.21.x"]},
                 "suggests":{"modmenu":"*"}
             }"#,
@@ -3270,6 +3288,7 @@ mod tests {
         .expect("Fabric metadata should parse");
         assert_eq!(metadata.mod_ids, vec!["example"]);
         assert_eq!(metadata.name, "Example Mod");
+        assert_eq!(metadata.description, "A local mod\nwith two lines");
         assert_eq!(metadata.dependencies.len(), 3);
         assert!(metadata
             .dependencies
