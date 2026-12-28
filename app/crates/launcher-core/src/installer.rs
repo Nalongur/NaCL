@@ -114,14 +114,28 @@ struct LibraryDownloads {
 }
 
 #[derive(Debug, Deserialize)]
-struct AssetIndex {
-    objects: HashMap<String, AssetObject>,
+pub(crate) struct AssetIndex {
+    pub(crate) objects: HashMap<String, AssetObject>,
 }
 
 #[derive(Debug, Deserialize)]
-struct AssetObject {
-    hash: String,
-    size: u64,
+pub(crate) struct AssetObject {
+    pub(crate) hash: String,
+    pub(crate) size: u64,
+}
+
+impl AssetIndex {
+    pub(crate) fn parse(contents: &[u8]) -> serde_json::Result<Self> {
+        let index: Self = serde_json::from_slice(contents)?;
+        if index.objects.values().any(|object| !valid_sha1(&object.hash)) {
+            return Err(serde::de::Error::custom("资源对象缺少有效的 SHA-1"));
+        }
+        Ok(index)
+    }
+}
+
+fn valid_sha1(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone)]
@@ -625,8 +639,8 @@ where
 
     let asset_contents = fs::read_to_string(&asset_index_path)
         .map_err(|source| io_error("读取资源索引", &asset_index_path, source))?;
-    let asset_index: AssetIndex =
-        serde_json::from_str(&asset_contents).map_err(|source| InstallError::InvalidJson {
+    let asset_index =
+        AssetIndex::parse(asset_contents.as_bytes()).map_err(|source| InstallError::InvalidJson {
             path: asset_index_path,
             source,
         })?;
@@ -634,7 +648,7 @@ where
         .objects
         .into_iter()
         .map(|(name, object)| {
-            let prefix = object.hash.get(..2).unwrap_or_default();
+            let prefix = &object.hash[..2];
             DownloadSpec {
                 label: name,
                 url: format!(
@@ -1167,11 +1181,15 @@ fn ensure_loader_client_alias(
     Ok(())
 }
 
+pub(crate) fn valid_index_id(id: &str) -> bool {
+    valid_profile_id(id) && !matches!(id, "." | "..")
+}
+
 fn local_index_id(indexes: &Path, id: &str, sha1: &str) -> Result<String, InstallError> {
-    if !valid_profile_id(id) || matches!(id, "." | "..") {
+    if !valid_index_id(id) {
         return Err(InstallError::InvalidDownloadPath(id.to_owned()));
     }
-    if !sha1.is_empty() && (sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit())) {
+    if !sha1.is_empty() && !valid_sha1(sha1) {
         return Err(InstallError::ChecksumMismatch(format!(
             "assets/indexes/{id}.json"
         )));

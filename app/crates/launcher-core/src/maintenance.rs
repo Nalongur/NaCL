@@ -185,17 +185,6 @@ struct LibraryDownloads {
     classifiers: HashMap<String, Artifact>,
 }
 
-#[derive(Debug, Deserialize)]
-struct AssetIndex {
-    objects: HashMap<String, AssetObject>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssetObject {
-    hash: String,
-    size: u64,
-}
-
 #[derive(Debug, Clone)]
 struct ExpectedFile {
     path: PathBuf,
@@ -648,52 +637,16 @@ fn scan_game_files(
             });
         }
     }
-    let asset_index_path = paths
-        .assets_dir
-        .join("indexes")
-        .join(format!("{}.json", metadata.asset_index.id));
-    insert_expected(
-        &mut expected,
-        ExpectedFile {
-            path: asset_index_path.clone(),
-            category: "asset-index",
-            sha1: metadata.asset_index.sha1.clone(),
-            size: metadata.asset_index.size,
-            repairable: metadata.asset_index.url.starts_with("https://"),
-        },
-    );
-    if let Ok(contents) = fs::read_to_string(&asset_index_path) {
-        if let Ok(index) = serde_json::from_str::<AssetIndex>(&contents) {
-            for object in index.objects.into_values() {
-                let prefix = object.hash.get(..2).unwrap_or_default();
-                insert_expected(
-                    &mut expected,
-                    ExpectedFile {
-                        path: paths
-                            .assets_dir
-                            .join("objects")
-                            .join(prefix)
-                            .join(&object.hash),
-                        category: "asset",
-                        sha1: object.hash,
-                        size: object.size,
-                        repairable: true,
-                    },
-                );
-            }
-        }
-    }
+    let index_check = collect_assets(paths, metadata.asset_index, &mut expected);
 
     let checks = expected
-        .into_values()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(check_file)
+        .par_iter()
+        .map(|(_, file)| check_file(file))
         .collect::<Vec<_>>();
     let mut valid_files = 0;
     let mut missing_files = 0;
     let mut corrupted_files = issues.len();
-    for check in checks {
+    for check in checks.into_iter().chain([index_check]) {
         match check {
             Ok(()) => valid_files += 1,
             Err(issue) => {
@@ -715,6 +668,39 @@ fn scan_game_files(
         corrupted_files,
         issues,
     })
+}
+
+fn collect_assets(
+    paths: &AppPaths,
+    artifact: Artifact,
+    expected: &mut HashMap<PathBuf, ExpectedFile>,
+) -> Result<(), InstanceFileIssue> {
+    let index = ExpectedFile {
+        path: paths.assets_dir.join("indexes").join(format!("{}.json", artifact.id)),
+        category: "asset-index",
+        sha1: artifact.sha1,
+        size: artifact.size,
+        repairable: artifact.url.starts_with("https://"),
+    };
+    if !installer::valid_index_id(&artifact.id) {
+        return Err(index.issue("invalid", "资源索引标识无效".into()));
+    }
+    check_file(&index)?;
+    let bytes = fs::read(&index.path)
+        .map_err(|error| index.issue("read-error", format!("无法读取资源索引：{error}")))?;
+    let assets = installer::AssetIndex::parse(&bytes)
+        .map_err(|error| index.issue("invalid", format!("资源索引无法解析：{error}")))?;
+    for object in assets.objects.into_values() {
+        let path = paths.assets_dir.join("objects").join(&object.hash[..2]).join(&object.hash);
+        insert_expected(expected, ExpectedFile {
+            path,
+            category: "asset",
+            sha1: object.hash,
+            size: object.size,
+            repairable: true,
+        });
+    }
+    Ok(())
 }
 
 fn single_issue_report(
@@ -740,30 +726,37 @@ fn single_issue_report(
     }
 }
 
-fn check_file(expected: ExpectedFile) -> Result<(), InstanceFileIssue> {
-    let issue = |state: &str, detail: String| InstanceFileIssue {
-        path: expected.path.to_string_lossy().into_owned(),
-        category: expected.category.to_string(),
-        state: state.to_string(),
-        detail,
-        repairable: expected.repairable,
-    };
-    let metadata = fs::metadata(&expected.path)
-        .map_err(|error| issue("missing", format!("文件不存在：{error}")))?;
+impl ExpectedFile {
+    fn issue(&self, state: &str, detail: String) -> InstanceFileIssue {
+        InstanceFileIssue {
+            path: self.path.to_string_lossy().into_owned(),
+            category: self.category.to_string(),
+            state: state.to_string(),
+            detail,
+            repairable: self.repairable,
+        }
+    }
+}
+
+fn check_file(expected: &ExpectedFile) -> Result<(), InstanceFileIssue> {
+    let metadata = fs::metadata(&expected.path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => expected.issue("missing", format!("文件不存在：{error}")),
+        _ => expected.issue("read-error", format!("无法读取文件信息：{error}")),
+    })?;
     if !metadata.is_file() {
-        return Err(issue("invalid", "目标不是普通文件".to_string()));
+        return Err(expected.issue("invalid", "目标不是普通文件".to_string()));
     }
     if expected.size > 0 && metadata.len() != expected.size {
-        return Err(issue(
+        return Err(expected.issue(
             "size-mismatch",
             format!("大小应为 {}，实际为 {}", expected.size, metadata.len()),
         ));
     }
     if !expected.sha1.is_empty() {
         let actual = file_sha1(&expected.path)
-            .map_err(|error| issue("read-error", format!("无法计算 SHA-1：{error}")))?;
-        if actual != expected.sha1.to_ascii_lowercase() {
-            return Err(issue("checksum-mismatch", "SHA-1 不匹配".to_string()));
+            .map_err(|error| expected.issue("read-error", format!("无法计算 SHA-1：{error}")))?;
+        if !actual.eq_ignore_ascii_case(&expected.sha1) {
+            return Err(expected.issue("checksum-mismatch", "SHA-1 不匹配".to_string()));
         }
     }
     Ok(())
@@ -1042,9 +1035,15 @@ mod tests {
         std::fs::write(dir.join("1.21.1.jar"), b"client").unwrap();
         let instance = import_game_version_in(&paths, "1.21.1".into(), GameDirectoryChoice::Version)
             .unwrap();
+        let indexes = paths.assets_dir.join("indexes");
+        std::fs::create_dir_all(&indexes).unwrap();
+        std::fs::write(indexes.join("fixture.json"), br#"{"objects":"#).unwrap();
         let scan = || super::scan_instance_files_in(&paths, &instance).unwrap();
         let report = scan();
         assert!(report.issues.iter().any(|issue| issue.category == "library"));
+        assert!(report.issues.iter().any(|issue| {
+            issue.category == "asset-index" && issue.state == "invalid"
+        }));
         assert!(report.issues.iter().all(|issue| !issue.repairable));
         std::fs::write(&profile, [0xff]).unwrap();
         let damaged = scan();
