@@ -1,4 +1,4 @@
-use crate::data::{load_or_create_settings, AppPaths, DataError, LauncherSettings, SettingsEdit};
+use crate::data::{is_reparse as is_link, load_or_create_settings, AppPaths, DataError, LauncherSettings, SettingsEdit};
 use crate::game_directory::GameDirectoryChoice;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -707,14 +707,14 @@ fn write_atomically(destination: &Path, contents: &[u8]) -> InstanceResult<()> {
     Ok(())
 }
 
-fn copy_tree(source: &Path, target: &Path, excluded: &[&Path], reuse: bool) -> InstanceResult<()> {
+fn copy_tree(source: &Path, target: &Path, excluded: &[PathBuf], reuse: bool) -> InstanceResult<()> {
     let metadata = fs::symlink_metadata(source)
         .map_err(|error| io_error("读取复制来源", source, error))?;
     if !metadata.is_dir() || is_link(&metadata) {
         return Err(InstanceError::InvalidInstanceValue("复制来源必须是普通目录"));
     }
     // Each world adds a session lock. Avoid scanning every world for each file.
-    let excluded: HashSet<&Path> = excluded.iter().copied().collect();
+    let excluded: HashSet<&Path> = excluded.iter().map(PathBuf::as_path).collect();
     for entry in walkdir::WalkDir::new(source).min_depth(1).follow_links(false).follow_root_links(false).into_iter()
         .filter_entry(|entry| !excluded.contains(entry.path()))
     {
@@ -739,20 +739,13 @@ fn copy_tree(source: &Path, target: &Path, excluded: &[&Path], reuse: bool) -> I
     Ok(())
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.file_type().is_symlink()
+fn runtime_files(state: &Path) -> [PathBuf; 2] {
+    [state.join("natives"), state.join(".content-task.lock")]
 }
 
 /// Existing world sessions belong to the source. Keep their locks while reading
 /// save data, but do not publish session files in a copy.
-fn lock_world_sessions(game: &Path, excluded: &mut Vec<PathBuf>) -> InstanceResult<Vec<fs::File>> {
+pub(crate) fn lock_world_sessions(game: &Path, excluded: &mut Vec<PathBuf>) -> InstanceResult<Vec<fs::File>> {
     let mut locks = Vec::new();
     let saves = game.join("saves");
     for directory in [game, saves.as_path()] {
@@ -802,18 +795,7 @@ fn lock_world_sessions(game: &Path, excluded: &mut Vec<PathBuf>) -> InstanceResu
     Ok(locks)
 }
 
-pub fn migrate_instance(id: &str) -> InstanceResult<InstanceConfig> {
-    let paths = AppPaths::resolve()?;
-    paths.initialize()?;
-    migrate_instance_in(&paths, id)
-}
-
-pub fn rollback_instance(id: &str) -> InstanceResult<InstanceConfig> {
-    let paths = AppPaths::resolve()?;
-    rollback_instance_in(&paths, id)
-}
-
-fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceConfig> {
+pub fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceConfig> {
     let mut instance = find_instance_in(paths, id)?;
     if instance.version_directory.is_some() {
         return Ok(instance);
@@ -827,15 +809,14 @@ fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCon
     let target = versions.join(instance.version_name()?);
     let staging = tempfile::Builder::new().prefix(".nacl-").tempdir_in(&versions)
         .map_err(|error| io_error("创建迁移暂存目录", &versions, error))?;
-    let mut excluded = Vec::new();
+    let mut excluded = runtime_files(&legacy_game.join(".nacl")).to_vec();
     let _sessions = lock_world_sessions(&legacy_game, &mut excluded)?;
-    let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
     copy_tree(&legacy_game, staging.path(), &excluded, false)?;
     let legacy_state = record.join(".nacl");
     if legacy_state.is_dir() {
         let state = staging.path().join(".nacl");
         fs::create_dir_all(&state).map_err(|error| io_error("创建实例状态目录", &state, error))?;
-        copy_tree(&legacy_state, &state, &[&legacy_state.join("natives")], false)?;
+        copy_tree(&legacy_state, &state, &runtime_files(&legacy_state), false)?;
     }
     if instance.installation.state == InstallationState::Ready {
         for (source, target) in [
@@ -858,7 +839,7 @@ fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCon
     Ok(instance)
 }
 
-fn rollback_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceConfig> {
+pub fn rollback_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceConfig> {
     let mut instance = find_instance_in(paths, id)?;
     if instance.source == InstanceSource::External {
         return Err(InstanceError::InvalidInstanceValue("外部版本不能回退"));
@@ -869,6 +850,7 @@ fn rollback_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCo
         return Err(InstanceError::InvalidInstanceValue("只有从旧布局迁移的实例可以回退"));
     }
     let shared = instance.game_path(paths)?;
+    let _directory = crate::data::lock_game_directory(&shared)?;
     let name = instance.version_name()?;
     let mut excluded = vec![
         shared.join(format!("{name}.json")),
@@ -879,14 +861,13 @@ fn rollback_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<InstanceCo
     let _sessions = lock_world_sessions(&shared, &mut excluded)?;
     let staging = tempfile::tempdir_in(&record)
         .map_err(|error| io_error("创建回退暂存目录", &record, error))?;
-    let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
     copy_tree(&shared, staging.path(), &excluded, false)?;
     let state = record.join(".nacl");
     let shared_state = shared.join(".nacl");
     let staged_state = tempfile::tempdir_in(&record)
         .map_err(|error| io_error("创建内容状态暂存目录", &record, error))?;
     if shared_state.is_dir() {
-        copy_tree(&shared_state, staged_state.path(), &[&shared_state.join("natives")], false)?;
+        copy_tree(&shared_state, staged_state.path(), &runtime_files(&shared_state), false)?;
     }
     let state_backup = record.join(format!(".state-backup-{}", Uuid::new_v4().simple()));
     let backup = record.join(format!(".legacy-backup-{}", Uuid::new_v4().simple()));
@@ -1081,7 +1062,7 @@ pub fn duplicate_instance_in(
             source_game.join(format!("{name}.jar")),
         ]).unwrap_or_default();
         let _sessions = lock_world_sessions(&source_game, &mut excluded)?;
-        let excluded_refs: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
+        excluded.extend(runtime_files(&source_game.join(".nacl")));
         let legacy_state = paths.instances_dir.join(&source.id).join(".nacl");
         let is_legacy = source.version_directory.is_none();
         let metadata = source.version_directory.as_ref()
@@ -1097,14 +1078,14 @@ pub fn duplicate_instance_in(
         let versions = paths.minecraft_root.join("versions");
         let game_staging = tempfile::Builder::new().prefix(".nacl-").tempdir_in(&versions)
             .map_err(|error| io_error("创建副本暂存目录", &versions, error))?;
-        copy_tree(&source_game, game_staging.path(), &excluded_refs, false)?;
+        copy_tree(&source_game, game_staging.path(), &excluded, false)?;
         let language = load_or_create_settings(paths)?.default_game_language;
         crate::language::initialize_default_language_for_version(game_staging.path(), &language, &duplicate.game_version, asset_index.as_deref())
             .map_err(|source| io_error("初始化副本游戏语言", game_staging.path(), source))?;
         if is_legacy && legacy_state.is_dir() {
             let state = game_staging.path().join(".nacl");
             fs::create_dir_all(&state).map_err(|error| io_error("创建实例状态目录", &state, error))?;
-            copy_tree(&legacy_state, &state, &[&legacy_state.join("natives")], false)?;
+            copy_tree(&legacy_state, &state, &runtime_files(&legacy_state), false)?;
         }
         if duplicate.installation.state == InstallationState::Ready {
             if is_legacy {
@@ -1829,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn open_world_blocks_copy_and_recycle_until_session_lock_is_released() {
+    fn open_world_blocks_copy_export_and_recycle_until_session_lock_is_released() {
         let (root, paths) = temporary_paths();
         let first = create_instance_in(
             &paths,
@@ -1845,11 +1826,15 @@ mod tests {
         fs::write(&marker, b"unchanged").unwrap();
         let session = fs::File::create(world.join("session.lock")).unwrap();
         session.try_lock().unwrap();
+        let archive = root.join("live.zip");
+        assert!(crate::maintenance::export_instance_in(&paths, &first.id, archive.clone()).is_err());
+        assert!(!archive.exists());
         assert!(duplicate_instance_in(&paths, &first.id).is_err());
         assert!(delete_instance_in(&paths, &first.id).is_err());
         assert_eq!(fs::read(&marker).unwrap(), b"unchanged");
         assert_eq!(list_instances_in(&paths).unwrap().len(), 1);
         drop(session);
+        crate::maintenance::export_instance_in(&paths, &first.id, archive).unwrap();
         let saves = world.parent().unwrap();
         for index in 0..32 {
             let other = saves.join(format!("World-{index}"));
@@ -1857,8 +1842,17 @@ mod tests {
             fs::write(other.join("session.lock"), b"session").unwrap();
             fs::write(other.join("level.dat"), [index]).unwrap();
         }
+        let state = first.game_path(&paths).unwrap().join(".nacl");
+        fs::create_dir_all(state.join("natives")).unwrap();
+        fs::write(state.join("natives/runtime.dll"), b"runtime").unwrap();
+        fs::write(state.join(".content-task.lock"), b"").unwrap();
+        fs::write(state.join("modpack.json"), b"[]").unwrap();
         let copy = duplicate_instance_in(&paths, &first.id).unwrap();
-        let copied = copy.game_path(&paths).unwrap().join("saves").join("Live");
+        let game = copy.game_path(&paths).unwrap();
+        assert!(!game.join(".nacl/natives").exists());
+        assert!(!game.join(".nacl/.content-task.lock").exists());
+        assert_eq!(fs::read(game.join(".nacl/modpack.json")).unwrap(), b"[]");
+        let copied = game.join("saves").join("Live");
         assert_eq!(fs::read(copied.join("level.dat")).unwrap(), b"unchanged");
         assert!(!copied.join("session.lock").exists());
         for index in 0..32 {

@@ -471,6 +471,7 @@ pub fn export_instance_in(
         return Err(MaintenanceError::DestinationExists(destination));
     }
 
+    let _sessions = instance::lock_world_sessions(&root, &mut Vec::new())?;
     let mut temporary = NamedTempFile::new_in(parent)
         .map_err(|source| io_error("创建导出临时文件", parent, source))?;
     let (files, bytes) = write_instance_archive(&mut temporary, &root, &instance)?;
@@ -900,11 +901,16 @@ fn write_instance_archive(
     let version = instance.version_name()?;
     let version_json = format!("{version}.json");
     let version_jar = format!("{version}.jar");
+    let excluded = [
+        "PCL", &version_json, &version_jar, "logs", "crash-reports",
+        ".nacl/natives", ".nacl/backups", ".nacl/trash", ".nacl/.content-task.lock",
+        "saves/*/session.lock",
+    ];
     let manifest = serde_json::to_vec_pretty(&serde_json::json!({
         "schemaVersion": 1,
         "exportedEpochMs": now_epoch_ms(),
         "instance": instance,
-        "excluded": ["PCL", version_json, version_jar, "logs", "crash-reports", ".nacl/natives", ".nacl/backups", ".nacl/trash"]
+        "excluded": excluded
     }))
     .map_err(|source| MaintenanceError::Json {
         path: root.join("export-manifest.json"),
@@ -918,7 +924,20 @@ fn write_instance_archive(
         .map_err(|source| io_error("写入导出清单", root, source))?;
     let mut files = 1;
     let mut bytes = manifest.len() as u64;
-    for entry in WalkDir::new(root).min_depth(1).follow_links(false) {
+    let entries = WalkDir::new(root).min_depth(1).follow_links(false).into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() > 3 {
+                return true;
+            }
+            let relative = entry.path().strip_prefix(root).expect("entry belongs to game directory");
+            if entry.depth() == 3 {
+                return !(entry.file_name().eq_ignore_ascii_case(std::ffi::OsStr::new("session.lock"))
+                    && relative.iter().next().is_some_and(|dir| dir.eq_ignore_ascii_case(std::ffi::OsStr::new("saves"))));
+            }
+            let path = relative.to_string_lossy().replace('\\', "/");
+            !excluded.iter().any(|item| path.eq_ignore_ascii_case(item))
+        });
+    for entry in entries {
         let entry = entry.map_err(|error| MaintenanceError::Archive(error.to_string()))?;
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
             continue;
@@ -927,9 +946,6 @@ fn write_instance_archive(
             .path()
             .strip_prefix(root)
             .map_err(|error| MaintenanceError::Archive(error.to_string()))?;
-        if export_excluded(relative) || relative == Path::new(&version_json) || relative == Path::new(&version_jar) {
-            continue;
-        }
         let archive_path = relative.to_string_lossy().replace('\\', "/");
         if archive_path.contains("../") || archive_path.starts_with('/') {
             return Err(MaintenanceError::Archive(format!(
@@ -950,22 +966,6 @@ fn write_instance_archive(
         .finish()
         .map_err(|error| MaintenanceError::Archive(error.to_string()))?;
     Ok((files, bytes))
-}
-
-fn export_excluded(relative: &Path) -> bool {
-    let value = relative.to_string_lossy().replace('\\', "/");
-    if value.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("PCL")) {
-        return true;
-    }
-    [
-        "logs/",
-        "crash-reports/",
-        ".nacl/natives/",
-        ".nacl/backups/",
-        ".nacl/trash/",
-    ]
-    .iter()
-    .any(|prefix| value.starts_with(prefix))
 }
 
 fn paths() -> Result<AppPaths, MaintenanceError> {
@@ -997,8 +997,7 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> Maintenance
 
 #[cfg(test)]
 mod tests {
-    use super::{add_finding, export_excluded, sanitize_evidence, CrashFinding};
-    use std::path::Path;
+    use super::{add_finding, sanitize_evidence, CrashFinding};
 
     #[test]
     fn damaged_profile_encoding_is_reported_before_repair() {
@@ -1123,9 +1122,25 @@ mod tests {
 
     #[test]
     fn excludes_runtime_and_private_logs_from_exports() {
-        assert!(export_excluded(Path::new("logs/latest.log")));
-        assert!(export_excluded(Path::new("PCL/Setup.ini")));
-        assert!(export_excluded(Path::new(".nacl/natives/lwjgl.dll")));
-        assert!(!export_excluded(Path::new("mods/example.jar")));
+        use crate::instance::{create_instance_in, CreateInstanceRequest};
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths::from_roots(temp.path().join("data"), temp.path().join("local"));
+        let instance = create_instance_in(&paths, CreateInstanceRequest {
+            name: "Export".into(), game_version: "1.21.1".into(),
+        }).unwrap();
+        let game = instance.game_path(&paths).unwrap();
+        let private = ["Logs/latest.log", "PCL/Setup.ini", ".nacl/natives/lwjgl.dll",
+            ".nacl/.content-task.lock", "saves/World/session.lock"];
+        for file in private.into_iter().chain(["mods/example.jar", "saves/World/level.dat"]) {
+            let path = game.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"fixture").unwrap();
+        }
+        let report = super::export_instance_in(&paths, &instance.id, temp.path().join("export.zip")).unwrap();
+        let archive = zip::ZipArchive::new(fs::File::open(report.destination).unwrap()).unwrap();
+        let names: Vec<_> = archive.file_names().collect();
+        assert!(names.contains(&"mods/example.jar") && names.contains(&"saves/World/level.dat"));
+        assert!(private.iter().all(|file| !names.contains(file)), "{names:?}");
     }
 }

@@ -309,46 +309,25 @@ fn update_instance(
 
 #[tauri::command]
 async fn change_instance_layout(
-    games: tauri::State<'_, GameTaskState>,
     installs: tauri::State<'_, InstallTaskState>,
-    content: tauri::State<'_, ContentTaskState>,
     location: InstanceLocation,
     instance_id: String,
     rollback: bool,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
-    let (game_guard, content_guard, install_guard) = {
-    let mut running = games.0.lock().map_err(|_| "游戏进程状态不可用".to_string())?;
-    if running.active.contains(&instance_id) {
-        return Err("请先退出游戏".into());
-    }
-    let install_guard = installs.exclusive("请先结束安装或修复任务")?;
-    let content_guard = acquire_content_task(&content, &instance_id, location)?;
-    running.active.insert(instance_id.clone());
-    let game_guard = LayoutGameGuard { games: Arc::clone(&games.0), id: instance_id };
-    (game_guard, content_guard, install_guard)
-    };
+    // Legacy records have no version directory until migration succeeds.
+    let (record, paths) = location.reserve(&instance_id)?;
+    let directories = launcher_core::data::lock_install_directories(&paths)
+        .map_err(|error| error.to_string())?;
+    let install = installs.exclusive("请先结束安装或修复任务")?;
     tauri::async_runtime::spawn_blocking(move || {
-        let result = if rollback {
-            launcher_core::instance::rollback_instance(&game_guard.id)
+        let _guards = (record, directories, install);
+        if rollback {
+            launcher_core::instance::rollback_instance_in(&paths, &instance_id)
         } else {
-            launcher_core::instance::migrate_instance(&game_guard.id)
-        };
-        drop((game_guard, content_guard, install_guard));
-        result.map_err(|error| error.to_string())
-    }).await.map_err(|error| error.to_string())?
-}
-
-struct LayoutGameGuard {
-    games: Arc<Mutex<GameProcesses>>,
-    id: String,
-}
-
-impl Drop for LayoutGameGuard {
-    fn drop(&mut self) {
-        if let Ok(mut games) = self.games.lock() {
-            games.active.remove(&self.id);
+            launcher_core::instance::migrate_instance_in(&paths, &instance_id)
         }
-    }
+        .map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -440,7 +419,6 @@ fn update_storage_paths(
     settings: launcher_core::data::StoragePathSettings,
     expected: Option<launcher_core::data::StoragePathSettings>,
 ) -> Result<launcher_core::data::StoragePathConfiguration, String> {
-    // Match layout changes: games is always acquired before content.
     let game_tasks = games.0.lock().map_err(|_| "游戏任务状态不可用".to_string())?;
     let content_tasks = content.0.lock().map_err(|_| "内容任务状态不可用".to_string())?;
     if !content_tasks.is_empty() || !game_tasks.active.is_empty() {

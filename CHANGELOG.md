@@ -6,6 +6,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 修复旧实例迁移时反复提示“请先迁移旧实例”的问题。迁移和回退期间阻止其他 NaCL 进程同时安装或修复。
+- 导出前检查存档占用，跳过大小写不同的日志目录、世界会话锁和启动器任务锁。复制和切换布局时也不再带入临时运行库及任务锁。
 - 共用同一游戏目录的实例在运行游戏或修改内容时会互相排斥，避免另一个启动器窗口同时启动游戏或改写资源包、模组等文件。
 - 安装和补全 Forge、NeoForge 时，直接读取安装器声明的目标配置，避免误选版本号前缀相同的缓存。
 - Forge 按版本号排序，修复部分旧版游戏默认选择最早构建的问题。NeoForge 区分 Minecraft 26 系列的补丁版本，排除面向游戏快照和预发布版的构建，仅推荐稳定版。
@@ -36,6 +38,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Fix a migration prompt that prevented legacy instances from migrating. Other NaCL processes cannot install or repair files in the same game or cache directory during migration or rollback.
+- Check for busy worlds before exporting. Exclude logs regardless of directory name casing, world session locks and launcher task locks from archives. Skip extracted native libraries and task locks when copying instances or changing layouts.
 - Instances that share a game directory now prevent other NaCL windows from launching a second game or modifying content in that directory while a game or content task is active.
 - Read the exact profile declared by the Forge or NeoForge installer during installation and repair to avoid picking a cached version with the same prefix.
 - Sort Forge builds numerically and match NeoForge to the exact Minecraft 26.x patch. Exclude builds for game snapshots and pre-releases from release lists and recommend only stable builds.
