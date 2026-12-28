@@ -1,7 +1,7 @@
 import { ref, type Ref } from 'vue';
 
 /** Persisted values change only after an acknowledged write; UI drafts stay separate. */
-export function createSettingsStore<T extends object>(initial: T, persist: (next: T) => Promise<T>, canWrite: () => boolean = () => true) {
+export function createSettingsStore<T extends object>(initial: T, persist: (changes: Partial<T>) => Promise<T>, canWrite: () => boolean = () => true) {
   const settings = ref(initial) as Ref<T>;
   const saving = ref(false);
   const error = ref('');
@@ -16,7 +16,13 @@ export function createSettingsStore<T extends object>(initial: T, persist: (next
     saving.value = true;
     error.value = '';
     try {
-      const saved = await persist(next);
+      // Both preference forms contain scalar fields. Never replay an unchanged
+      // value over a newer edit saved by another window.
+      const changes: Partial<T> = {};
+      for (const key of Object.keys(next) as (keyof T)[]) {
+        if (next[key] !== settings.value[key]) changes[key] = next[key];
+      }
+      const saved = await persist(changes);
       if (disposed) return false;
       settings.value = saved;
       return true;

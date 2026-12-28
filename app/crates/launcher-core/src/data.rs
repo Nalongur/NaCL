@@ -1008,29 +1008,41 @@ pub fn set_theme(theme: Theme) -> DataResult<LauncherSettings> {
     edit.commit()
 }
 
-pub fn update_settings(settings: LauncherSettings) -> DataResult<LauncherSettings> {
-    let paths = AppPaths::resolve()?;
-    paths.initialize()?;
-    update_settings_in(&paths, settings)
+pub type SettingsPatch = serde_json::Map<String, serde_json::Value>;
+
+fn apply_settings_patch<T: Serialize + serde::de::DeserializeOwned>(
+    current: &T,
+    changes: SettingsPatch,
+) -> DataResult<T> {
+    let mut value = serde_json::to_value(current).map_err(DataError::SerializeSettings)?;
+    for (key, field) in changes {
+        value[key] = field;
+    }
+    serde_json::from_value(value)
+        .map_err(|_| DataError::InvalidSettingsValue("设置值类型无效，请检查输入"))
 }
 
-fn update_settings_in(
-    paths: &AppPaths,
-    mut settings: LauncherSettings,
-) -> DataResult<LauncherSettings> {
+pub fn update_settings(changes: SettingsPatch) -> DataResult<LauncherSettings> {
+    let paths = AppPaths::resolve()?;
+    paths.initialize()?;
+    update_settings_in(&paths, changes)
+}
+
+fn update_settings_in(paths: &AppPaths, mut changes: SettingsPatch) -> DataResult<LauncherSettings> {
     let mut edit = SettingsEdit::begin(paths)?;
-    // Instance operations own the selection. An older preferences form may
-    // still contain the previous ID, even after a successful copy or delete.
-    settings.selected_instance_id = edit.settings.selected_instance_id.take();
-    edit.settings = settings;
+    // Only instance operations own the selection.
+    changes.remove("selectedInstanceId");
+    edit.settings = apply_settings_patch(&edit.settings, changes)?;
     edit.commit()
 }
 
-pub fn update_download_settings(settings: DownloadSettings) -> DataResult<DownloadSettings> {
-    validate_download_settings(&settings)?;
+pub fn update_download_settings(changes: SettingsPatch) -> DataResult<DownloadSettings> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
-    save_download_settings(&paths, &settings)?;
+    let _lock = settings_lock(&paths)?;
+    let current = read_download_settings(&paths)?.unwrap_or_default();
+    let settings = apply_settings_patch(&current, changes)?;
+    write_download_settings(&paths, &settings)?;
     Ok(settings)
 }
 
@@ -1075,35 +1087,43 @@ impl<'a> SettingsEdit<'a> {
 }
 
 pub fn load_or_create_settings(paths: &AppPaths) -> DataResult<LauncherSettings> {
-    if let Some(settings) = read_settings(paths)? {
+    load_or_create_preferences(paths, read_settings, write_settings)
+}
+
+fn load_or_create_preferences<T: Default>(
+    paths: &AppPaths,
+    read: fn(&AppPaths) -> DataResult<Option<T>>,
+    write: fn(&AppPaths, &T) -> DataResult<()>,
+) -> DataResult<T> {
+    if let Some(settings) = read(paths)? {
         return Ok(settings);
     }
     // Recheck under the writer lock before publishing defaults.
     let _lock = settings_lock(paths)?;
-    if let Some(settings) = read_settings(paths)? {
+    if let Some(settings) = read(paths)? {
         return Ok(settings);
     }
-    let settings = LauncherSettings::default();
-    write_settings(paths, &settings)?;
+    let settings = T::default();
+    write(paths, &settings)?;
     Ok(settings)
 }
 
-fn read_settings(paths: &AppPaths) -> DataResult<Option<LauncherSettings>> {
-    if !paths
-        .settings_file
-        .try_exists()
-        .map_err(|source| io_error("inspect settings file", &paths.settings_file, source))?
-    {
-        return Ok(None);
-    }
+fn read_preferences<T: serde::de::DeserializeOwned>(path: &Path) -> DataResult<Option<T>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error("read settings file", path, source)),
+    };
+    serde_json::from_str(&contents).map(Some).map_err(|source| DataError::InvalidSettings {
+        path: path.to_path_buf(),
+        source,
+    })
+}
 
-    let contents = fs::read_to_string(&paths.settings_file)
-        .map_err(|source| io_error("read settings file", &paths.settings_file, source))?;
-    let mut settings: LauncherSettings =
-        serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
-            path: paths.settings_file.clone(),
-            source,
-        })?;
+fn read_settings(paths: &AppPaths) -> DataResult<Option<LauncherSettings>> {
+    let Some(mut settings) = read_preferences::<LauncherSettings>(&paths.settings_file)? else {
+        return Ok(None);
+    };
     validate_settings(&settings)?;
     if !settings.remember_last_instance {
         settings.selected_instance_id = None;
@@ -1127,30 +1147,24 @@ fn write_settings(paths: &AppPaths, settings: &LauncherSettings) -> DataResult<(
     }
 }
 
-pub fn load_or_create_download_settings(paths: &AppPaths) -> DataResult<DownloadSettings> {
-    if !paths.download_settings_file.is_file() {
-        let settings = DownloadSettings::default();
-        save_download_settings(paths, &settings)?;
-        return Ok(settings);
+fn read_download_settings(paths: &AppPaths) -> DataResult<Option<DownloadSettings>> {
+    let settings = read_preferences(&paths.download_settings_file)?;
+    if let Some(value) = &settings {
+        validate_download_settings(value)?;
     }
-
-    let contents = fs::read_to_string(&paths.download_settings_file).map_err(|source| {
-        io_error(
-            "read download settings file",
-            &paths.download_settings_file,
-            source,
-        )
-    })?;
-    let settings =
-        serde_json::from_str(&contents).map_err(|source| DataError::InvalidSettings {
-            path: paths.download_settings_file.clone(),
-            source,
-        })?;
-    validate_download_settings(&settings)?;
     Ok(settings)
 }
 
+pub fn load_or_create_download_settings(paths: &AppPaths) -> DataResult<DownloadSettings> {
+    load_or_create_preferences(paths, read_download_settings, write_download_settings)
+}
+
 pub fn save_download_settings(paths: &AppPaths, settings: &DownloadSettings) -> DataResult<()> {
+    let _lock = settings_lock(paths)?;
+    write_download_settings(paths, settings)
+}
+
+fn write_download_settings(paths: &AppPaths, settings: &DownloadSettings) -> DataResult<()> {
     validate_download_settings(settings)?;
     save_json_atomically(paths, &paths.download_settings_file, settings)
 }
@@ -1802,20 +1816,21 @@ mod tests {
             ..Default::default()
         };
         super::save_settings(&paths, &current).unwrap();
-        let mut old = super::LauncherSettings {
-            selected_instance_id: Some("old".into()),
-            theme: super::Theme::Light,
-            ..Default::default()
-        };
-        let saved = super::update_settings_in(&paths, old.clone()).unwrap();
+        let patch = |changes: serde_json::Value| changes.as_object().unwrap().clone();
+        let saved = super::update_settings_in(&paths, patch(serde_json::json!({
+            "selectedInstanceId": "old", "theme": "light", "defaultWindowWidth": 1600
+        }))).unwrap();
         assert_eq!(saved.selected_instance_id.as_deref(), Some("duplicate"));
         assert_eq!(saved.theme, super::Theme::Light);
-        old.remember_last_instance = false;
-        let cleared = super::update_settings_in(&paths, old.clone()).unwrap();
+        let cleared = super::update_settings_in(&paths, patch(serde_json::json!({
+            "rememberLastInstance": false
+        }))).unwrap();
         assert!(cleared.selected_instance_id.is_none());
-        old.remember_last_instance = true;
-        let restored = super::update_settings_in(&paths, old).unwrap();
+        let restored = super::update_settings_in(&paths, patch(serde_json::json!({
+            "rememberLastInstance": true, "selectedInstanceId": "old"
+        }))).unwrap();
         assert!(restored.selected_instance_id.is_none());
+        assert_eq!(restored.default_window_width, 1600);
         let disk = super::load_or_create_settings(&paths).unwrap();
         assert!(disk.selected_instance_id.is_none());
     }
@@ -1833,7 +1848,7 @@ mod tests {
         let saved = super::load_or_create_settings(&paths).unwrap();
         assert_eq!(saved.selected_instance_id.as_deref(), Some("chosen"));
         std::fs::write(&paths.settings_file, b"{").unwrap();
-        assert!(super::update_settings_in(&paths, saved).is_err());
+        assert!(super::update_settings_in(&paths, Default::default()).is_err());
         assert_eq!(std::fs::read(&paths.settings_file).unwrap(), b"{");
     }
 

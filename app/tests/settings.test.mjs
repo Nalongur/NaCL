@@ -19,12 +19,16 @@ test('failed persistence preserves effective settings and exposes the failure', 
 
 test('successful writes take effect after acknowledgement and later saves use the new values', async () => {
   let acknowledge;
-  const store = createSettingsStore({ theme: 'dark' }, () => new Promise(resolve => { acknowledge = resolve; }));
-  const pending = store.save({ theme: 'light' });
+  const store = createSettingsStore({ theme: 'dark', width: 854 }, changes => new Promise(resolve => {
+    assert.deepEqual(changes, { theme: 'light' });
+    acknowledge = resolve;
+  }));
+  const pending = store.save({ theme: 'light', width: 854 });
   assert.equal(store.settings.value.theme, 'dark');
   assert.equal(store.saving.value, true);
-  acknowledge({ theme: 'light' });
+  acknowledge({ theme: 'light', width: 1280 });
   assert.equal(await pending, true);
   assert.equal(store.settings.value.theme, 'light');
+  assert.equal(store.settings.value.width, 1280);
   assert.equal(store.error.value, '');
 });

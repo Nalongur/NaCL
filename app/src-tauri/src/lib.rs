@@ -227,14 +227,14 @@ fn set_theme(
 
 #[tauri::command]
 fn update_settings(
-    settings: launcher_core::data::LauncherSettings,
+    settings: launcher_core::data::SettingsPatch,
 ) -> Result<launcher_core::data::LauncherSettings, String> {
     launcher_core::data::update_settings(settings).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn update_download_settings(
-    settings: launcher_core::data::DownloadSettings,
+    settings: launcher_core::data::SettingsPatch,
 ) -> Result<launcher_core::data::DownloadSettings, String> {
     launcher_core::data::update_download_settings(settings).map_err(|error| error.to_string())
 }
