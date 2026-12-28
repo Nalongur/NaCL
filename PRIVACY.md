@@ -67,7 +67,7 @@ NaCL 不会主动扫描用户的文档、浏览器数据、密码库、通讯录
 | GitHub | 用户访问仓库、提交 Issue 或主动上传诊断材料 | 用户自行提交的账号信息、Issue 文本、附件及 GitHub 记录的网络元数据 | 项目源码、Issue 与支持沟通 |
 | Modrinth API 与其 CDN | 用户搜索、安装或更新社区内容与整合包 | 搜索词、Minecraft/加载器版本、所请求项目或文件及常规 HTTPS 网络信息 | 项目元数据、版本清单、Mod、资源包、光影包和 `.mrpack` 文件 |
 
-开启系统通知时，安装完成或启动失败的简短提示会交给 Windows 通知系统显示；关闭时不发送。通知不包含令牌或完整日志。
+开启系统通知后，NaCL 会在实例安装完成或失败、游戏启动失败或异常退出时向 Windows 提交通知。通知仅包含事件类型和简短提示，不包含账号、实例名、文件路径、令牌或日志内容。关闭后不再发送新通知。已发送的通知可能保留在 Windows 通知中心。
 
 NaCL 不会把 Microsoft 令牌、离线档案或本地日志发送到 Eclipse Adoptium；也不会把 Java 下载信息发送给 Mojang。各服务只接收完成对应请求所需的信息。
 
@@ -201,7 +201,7 @@ Network activity results from user-triggered version refreshes, instance install
 | GitHub API (`api.github.com`) | Checking stable releases after startup when automatic update checks are enabled | Ordinary HTTPS network information and a User-Agent containing the application version; no settings, account details, tokens, or logs | Stable release metadata; no automatic download or installation |
 | GitHub | The user visits the repository, submits an Issue, or uploads diagnostic material | User-submitted account details, Issue text, attachments, and network metadata recorded by GitHub | Source code, Issues, and support communication |
 
-When system notifications are enabled, brief installation-complete or launch-failure notices are passed to the Windows notification system. Disabled notifications are not sent. Notices do not include tokens or complete logs.
+When enabled, NaCL sends Windows a notification when an instance installation succeeds or fails, a game fails to launch, or a game exits abnormally. Each notice contains only the event type and a brief message. It omits account details, instance names, file paths, tokens and log contents. Turning notifications off stops new notices. Earlier notices may remain in Windows Notification Center.
 
 NaCL does not send Microsoft tokens, offline profiles, or local logs to Eclipse Adoptium, and it does not send Java download information to Mojang. Each provider receives only the requests required for its corresponding operation.
 

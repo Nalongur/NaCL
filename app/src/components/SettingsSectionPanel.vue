@@ -128,7 +128,7 @@ function useRecommendedMemory() {
         <input v-model="draft.checkUpdates" type="checkbox" :disabled="saving" @change="update" />
       </label>
       <label class="setting-control">
-        <span><strong>系统通知</strong><small>安装完成或启动失败时提醒</small></span>
+        <span><strong>系统通知</strong><small>实例安装完成或失败、游戏启动失败或异常退出时提醒</small></span>
         <input v-model="draft.notifications" type="checkbox" :disabled="saving" @change="update" />
       </label>
     </template>
