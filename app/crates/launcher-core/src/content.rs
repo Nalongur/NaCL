@@ -680,7 +680,7 @@ pub fn import_local_content(
     {
         return Err(ContentError::Incompatible(match request.kind {
             ContentKind::Mod => "Mod 必须是 .jar 文件".to_string(),
-            _ => "资源包和光影包必须是 .zip 文件".to_string(),
+            _ => "资源包、光影包和数据包必须是 .zip 文件".to_string(),
         }));
     }
     let root = instance.game_path(&paths)?;
@@ -696,8 +696,18 @@ pub fn import_local_content(
     }
     let mut manifest = load_manifest(&root)?;
     let staged = stage_content(&request.source_path, &destination_directory)?;
-    let sha1 = file_hash::<Sha1>(staged.as_ref())?;
     let sha512 = file_hash::<Sha512>(staged.as_ref())?;
+    if let Some(existing) = manifest.items.iter().find(|item| {
+        item.kind == request.kind
+            && item.world_name == request.world_name
+            && (item.file_name.eq_ignore_ascii_case(&file_name) || item.sha512.as_ref() == Some(&sha512))
+    }) {
+        let action = if existing.enabled { "请先移除原条目再导入" } else { "请启用原条目或先移除再导入" };
+        return Err(ContentError::Incompatible(format!(
+            "已有同名或相同内容的文件 {}，{action}", existing.file_name
+        )));
+    }
+    let sha1 = file_hash::<Sha1>(staged.as_ref())?;
     let size = fs::metadata(&staged)
         .map_err(|source| io_error("读取本地内容文件", staged.as_ref(), source))?
         .len();
@@ -1963,7 +1973,7 @@ fn load_manifest(root: &Path) -> Result<ContentManifest, ContentError> {
     }
     let contents =
         fs::read_to_string(&path).map_err(|source| io_error("读取内容清单", &path, source))?;
-    let manifest: ContentManifest =
+    let mut manifest: ContentManifest =
         serde_json::from_str(&contents).map_err(|source| ContentError::InvalidManifest {
             path: path.clone(),
             source,
@@ -1973,6 +1983,14 @@ fn load_manifest(root: &Path) -> Result<ContentManifest, ContentError> {
             "不支持的内容清单版本 {}",
             manifest.schema_version
         )));
+    }
+    // Older imports of a renamed or disabled file could share a hash-based ID.
+    // Keep reads side-effect free and persist the disambiguated IDs on the next edit.
+    let mut seen = HashSet::new();
+    for (index, item) in manifest.items.iter_mut().enumerate() {
+        if item.source == "local" && !seen.insert(item.id.clone()) {
+            item.id.push_str(&format!(":{index}"));
+        }
     }
     Ok(manifest)
 }
