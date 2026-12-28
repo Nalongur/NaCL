@@ -33,8 +33,30 @@ test('a mode switch invalidates an existing launch selection during preflight', 
   accounts.useOfflineAccount();
   assert.notEqual(accounts.launchIdentity.value, identity);
   assert.equal(accounts.launchIdentity.value.mode, 'offline');
+  assert.equal(accounts.offlineEditorOpen.value, false);
+  accounts.useOfflineAccount();
+  assert.equal(accounts.offlineEditorOpen.value, true);
+  assert.equal(accounts.offlineUsername.value, 'Fixture');
   accounts.dispose();
   assert.equal(accounts.launchIdentity.value, null);
+});
+
+test('creating an offline profile switches the active identity only after saving', async () => {
+  const accounts = createAccounts(async command => {
+    if (command === 'get_offline_profile') return null;
+    if (command === 'get_microsoft_account') return { minecraftName: 'Online', skins: [], capes: [] };
+    if (command === 'save_offline_profile') return { username: 'Local' };
+    throw new Error(command);
+  }, () => false);
+  await accounts.loadAccounts();
+  accounts.useOfflineAccount();
+  accounts.closeOfflineEditor();
+  assert.equal(accounts.launchIdentity.value.mode, 'microsoft');
+  accounts.useOfflineAccount();
+  accounts.offlineUsername.value = 'Local';
+  await accounts.saveOfflineProfile();
+  assert.equal(accounts.launchIdentity.value.mode, 'offline');
+  assert.equal(accounts.currentAccountName.value, 'Local');
 });
 
 test('a login that completes after disposal cannot change the selected identity', async () => {

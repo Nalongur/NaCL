@@ -496,12 +496,14 @@ const launchButtonText = computed(() => {
     return "游戏运行中";
   }
   if (accountBusy.value) return "正在读取账号";
+  if (offlineEditorOpen.value) return "编辑离线档案";
   if (launchIdentity.value?.mode === "microsoft") return "正版启动";
   return launchIdentity.value ? "离线启动" : "创建离线档案";
 });
 
 const launchButtonTitle = computed(() => {
   if (accountBusy.value) return "请等待账号准备完成";
+  if (offlineEditorOpen.value) return "请先保存或取消离线档案编辑";
   if (selectedInstance.value?.installation.state !== "ready") {
     return "请从下载页重新安装";
   }
@@ -678,7 +680,11 @@ function beginAddInstance() {
 
 function startSelectedGame() {
   if (accountBusy.value || launchState.value !== "idle" || selectedInstance.value?.installation.state !== "ready") return;
-  if (!launchIdentity.value) return openOfflineEditor();
+  if (!launchIdentity.value || offlineEditorOpen.value) {
+    setPage("home");
+    if (!offlineEditorOpen.value) openOfflineEditor();
+    return;
+  }
   return launchSession.start();
 }
 
@@ -1132,7 +1138,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
     downloadContentBrowserOpen.value = false;
   } else if (modpackPanelOpen.value && installState.value === "idle") {
     modpackPanelOpen.value = false;
-  } else if (offlineEditorOpen.value) {
+  } else if (currentPage.value === "home" && offlineEditorOpen.value) {
     closeOfflineEditor();
   } else if (instanceEditorOpen.value) {
     closeInstanceEditor();
@@ -1669,7 +1675,7 @@ watch(
               <button
                 v-else-if="selectedInstance"
                 class="launch-button"
-                :disabled="accountBusy || selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
+                :disabled="accountBusy || offlineEditorOpen || selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
                 :title="launchButtonTitle"
                 @click="startSelectedGame"
               >
@@ -1745,17 +1751,17 @@ watch(
                 </div>
               </div>
             </div>
-            <div class="profile-actions">
-              <button class="profile-action" :disabled="microsoftLoginState !== 'idle'" @click="connectMicrosoft">
+            <div v-if="!offlineEditorOpen" class="profile-actions">
+              <button class="profile-action" :disabled="accountBusy" @click="connectMicrosoft">
                 {{ microsoftLoginState === "waiting" ? "等待浏览器登录…" : microsoftAccount ? "切换 Microsoft" : "连接 Microsoft" }}
               </button>
-              <button v-if="microsoftAccount && !usingMicrosoftAccount" class="profile-action" @click="useMicrosoftAccount">
+              <button v-if="microsoftAccount && !usingMicrosoftAccount" class="profile-action" :disabled="accountBusy" @click="useMicrosoftAccount">
                 使用正版账号
               </button>
-              <button class="profile-action" @click="useOfflineAccount">
+              <button class="profile-action" :disabled="accountBusy" @click="useOfflineAccount">
                 {{ offlineProfile ? (usingMicrosoftAccount ? "使用离线档案" : "修改离线档案") : "离线登录" }}
               </button>
-              <button v-if="microsoftAccount" class="profile-action" :disabled="microsoftLoginState !== 'idle'" @click="logoutMicrosoft">退出正版账号</button>
+              <button v-if="microsoftAccount" class="profile-action" :disabled="accountBusy" @click="logoutMicrosoft">退出正版账号</button>
             </div>
             <div v-if="microsoftLoginError" class="inline-error">{{ microsoftLoginError }}</div>
             <form
@@ -1768,12 +1774,13 @@ watch(
                 <input
                   id="offline-username"
                   v-model="offlineUsername"
+                  :disabled="offlineProfileState === 'saving'"
                   maxlength="16"
                   autocomplete="off"
                   autofocus
                   placeholder="3–16 位英文、数字或下划线"
                 />
-                <button type="button" class="profile-action" @click="closeOfflineEditor">取消</button>
+                <button type="button" class="profile-action" :disabled="offlineProfileState === 'saving'" @click="closeOfflineEditor">取消</button>
                 <button
                   type="submit"
                   class="profile-save"

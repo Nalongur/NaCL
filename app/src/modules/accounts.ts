@@ -37,7 +37,6 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
     : offlineProfile.value ? '离线档案' : '需要登录');
 
   function openOfflineEditor() {
-    accountMode.value = 'offline';
     offlineUsername.value = offlineProfile.value?.username ?? '';
     offlineProfileError.value = '';
     offlineEditorOpen.value = true;
@@ -81,8 +80,8 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
     }
   }
   function useOfflineAccount() {
-    accountMode.value = 'offline';
-    if (!offlineProfile.value) openOfflineEditor();
+    if (usingMicrosoftAccount.value && offlineProfile.value) accountMode.value = 'offline';
+    else openOfflineEditor();
   }
   function useMicrosoftAccount() {
     if (microsoftAccount.value) accountMode.value = 'microsoft';
@@ -105,6 +104,7 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
       const profile = await invoke<OfflineProfile>('save_offline_profile', { username: offlineUsername.value });
       if (disposed || generation !== offlineGeneration) return;
       offlineProfile.value = profile;
+      accountMode.value = 'offline';
       offlineEditorOpen.value = false;
     } catch (error) {
       if (!disposed && generation === offlineGeneration) offlineProfileError.value = typeof error === 'string' ? error : '保存离线档案失败';
