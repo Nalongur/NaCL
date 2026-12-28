@@ -130,25 +130,48 @@ pub(crate) fn read_profile_file(path: &Path) -> Result<serde_json::Value, String
     }
     Ok(value)
 }
-fn identify_loader(value: &serde_json::Value) -> &'static str {
-    let text = value.to_string().to_ascii_lowercase();
-    if text.contains("net.neoforged:") || text.contains("neoforge") {
+fn library_names(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    value["libraries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|lib| lib["name"].as_str())
+}
+
+fn identify_loader(value: &serde_json::Value) -> (&'static str, Option<String>) {
+    // Modern NeoForge profiles may only declare their version in the game arguments.
+    if let Some(version) = value["arguments"]["game"].as_array().and_then(|args| {
+        args.windows(2)
+            .find(|pair| pair[0] == "--fml.neoForgeVersion")?[1]
+            .as_str()
+            .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+    }) {
+        return ("neoforge", Some(version.to_owned()));
+    }
+    let main = value["mainClass"].as_str().unwrap_or_default();
+    let uses = |group: &str| {
+        let matches = |name: &str| {
+            name.strip_prefix(group)
+                .is_some_and(|s| s.starts_with(['.', ':']))
+        };
+        matches(main) || library_names(value).any(matches)
+    };
+    let loader = if uses("net.neoforged") {
         "neoforge"
-    } else if text.contains("net.minecraftforge:") || text.contains("minecraftforge") {
+    } else if uses("net.minecraftforge") {
         "forge"
-    } else if text.contains("org.quiltmc:") || text.contains("quiltmc") {
+    } else if uses("org.quiltmc") {
         "quilt"
-    } else if text.contains("net.fabricmc:") || text.contains("fabricmc") {
+    } else if uses("net.fabricmc") {
         "fabric"
     } else if value.get("inheritsFrom").is_some() {
         "unknown"
-    } else if value.get("mainClass").and_then(|v| v.as_str())
-        == Some("net.minecraft.client.main.Main")
-    {
+    } else if main == "net.minecraft.client.main.Main" {
         "vanilla"
     } else {
         "unknown"
-    }
+    };
+    (loader, loader_version(value, loader))
 }
 
 fn pcl_directory_hint(root: &Path, version_dir: &Path) -> Option<GameDirectoryChoice> {
@@ -191,22 +214,49 @@ fn pcl_directory_hint(root: &Path, version_dir: &Path) -> Option<GameDirectoryCh
         _ => None,
     }
 }
-fn discovered_game_version(root: &Path, name: &str) -> Result<String, String> {
+fn client_version(root: &Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    let dir = version_dir(root, name).ok()?;
+    let path = regular_inside(root, &dir.join(format!("{name}.jar"))).ok()?;
+    let mut jar = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+    let entry = jar.by_name("version.json").ok()?;
+    let metadata: serde_json::Value = serde_json::from_reader(entry.take(64 * 1024)).ok()?;
+    metadata["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn discovered_game_version(
+    root: &Path,
+    name: &str,
+    mut value: serde_json::Value,
+) -> Result<String, String> {
     let mut next = name.to_owned();
     let mut seen = std::collections::HashSet::new();
     loop {
         if seen.len() >= 32 || !seen.insert(next.to_ascii_lowercase()) {
             return Err("版本继承循环或层数过多".into());
         }
-        let value = read_profile(root, &next)?;
         match value.get("inheritsFrom") {
-            None => return Ok(value["id"].as_str().unwrap_or_default().to_owned()),
+            None => {
+                let id = value["id"].as_str().unwrap_or_default();
+                // A flattened profile can use the instance name as its id.
+                if !id.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                    let jar = value["jar"].as_str().unwrap_or(&next);
+                    if let Some(version) = client_version(root, jar) {
+                        return Ok(version);
+                    }
+                }
+                return Ok(id.to_owned());
+            }
             Some(parent) => {
                 next = parent
                     .as_str()
                     .filter(|v| safe_component(v))
                     .ok_or("父版本名称不安全")?
-                    .to_owned()
+                    .to_owned();
+                value = read_profile(root, &next)?;
             }
         }
     }
@@ -219,12 +269,11 @@ fn loader_version(value: &serde_json::Value, loader: &str) -> Option<String> {
         "neoforge" => "net.neoforged:neoforge:",
         _ => return None,
     };
-    value
-        .get("libraries")?
-        .as_array()?
-        .iter()
-        .filter_map(|v| v.get("name")?.as_str())
-        .find_map(|name| name.strip_prefix(prefix).map(str::to_owned))
+    library_names(value)
+        .find_map(|name| name.strip_prefix(prefix))?
+        .split([':', '@'])
+        .next()
+        .map(str::to_owned)
 }
 pub fn discover(root: &Path) -> Result<DiscoveryReport, String> {
     let root = root
@@ -296,30 +345,31 @@ pub fn discover(root: &Path) -> Result<DiscoveryReport, String> {
             .get("inheritsFrom")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        let loader = identify_loader(&json);
+        let (loader, loader_version) = identify_loader(&json);
         if loader == "unknown" {
             issues.push("无法确定加载器或版本布局".into());
         }
-        let game_version = match discovered_game_version(&root, &name) {
+        let metadata_id = json["id"].as_str().unwrap_or_default().to_owned();
+        let has_jar = json.get("jar").is_some();
+        let game_version = match discovered_game_version(&root, &name, json) {
             Ok(v) => Some(v),
             Err(e) => {
                 issues.push(format!("无法解析基础版本: {e}"));
                 None
             }
         };
-        let loader_version = loader_version(&json, loader);
         let recommended_game_directory = pcl_directory_hint(&root, &entry.path());
         if recommended_game_directory.is_none() {
             issues.push("无法确认原启动器的游戏目录，请选择根目录或版本目录".into());
         }
         let jar = entry.path().join(format!("{name}.jar"));
         let client_path = regular_inside(&root, &jar).ok();
-        if client_path.is_none() && inherits_from.is_none() && json.get("jar").is_none() {
+        if client_path.is_none() && inherits_from.is_none() && !has_jar {
             issues.push("客户端 jar 缺失或不安全".into());
         }
         report.versions.push(DiscoveredVersion {
             version_directory: name,
-            metadata_id: json["id"].as_str().unwrap_or_default().into(),
+            metadata_id,
             loader: loader.into(),
             loader_version,
             game_version,

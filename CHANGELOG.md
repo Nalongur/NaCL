@@ -6,6 +6,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
+- 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
+- 添加外部版本时，名称里的加载器字样不再干扰识别。修复带有 `:universal` 等分类标记的 Forge 版本无法添加的问题，并读取 NeoForge 启动参数中声明的版本号。
 - 修复版本清单和附加游戏参数重复指定窗口尺寸时，游戏可能退回默认尺寸的问题。宽度和高度分别采用最后指定的值。带引号的 Windows 路径也会保留普通反斜杠。
 - 多个窗口编辑同一实例时，保存只会更新本次修改的字段。另一窗口保存的内存、窗口尺寸和启动参数会保留。合并后的内存范围无效时，原文件保持不变。
 - 修复切换主页面时旧页面可能提前消失的问题。切换会等待页面自身的淡出和位移动画结束，页面内的进度动画不影响导航。
@@ -52,6 +55,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.
+- Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.
+- External profiles now use loader metadata instead of matching loader names in profile IDs. Forge profiles with Maven classifiers such as `:universal` can be imported, and NeoForge versions are read from game arguments when declared.
 - Custom game arguments can override width and height independently without duplicating the version's resolution options. Quoted Windows paths retain literal backslashes.
 - Saving instance settings now preserves unrelated changes made in other windows. If the combined memory range is invalid, the file stays unchanged.
 - Page navigation now waits for the outgoing page's fade and slide to finish without waiting for progress animations inside the page.

@@ -1582,7 +1582,7 @@ mod tests {
         fs::write(base.join("1.20.1.json"), br#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main","assetIndex":{"id":"1.20"},"arguments":{"game":[]},"libraries":[]}"#).unwrap();
         fs::write(base.join("1.20.1.jar"), b"jar").unwrap();
         let child = paths.minecraft_root.join("versions/模组版本");
-        fs::write(child.join("模组版本.json"), br#"{"id":"custom","inheritsFrom":"1.20.1","mainClass":"net.fabricmc.loader.Main","libraries":[]}"#).unwrap();
+        fs::write(child.join("模组版本.json"), br#"{"id":"NeoForge-to-Fabric","inheritsFrom":"1.20.1","mainClass":"net.fabricmc.loader.Main","libraries":[]}"#).unwrap();
         let imported = super::import_game_version_in(&paths, "模组版本".into(), crate::game_directory::GameDirectoryChoice::Version).unwrap();
         assert_eq!(imported.loader.kind, super::GameLoader::Fabric);
         assert_eq!(imported.loader.version, None);
@@ -1590,6 +1590,20 @@ mod tests {
         assert_eq!(imported.game_version, "1.20.1");
         assert_eq!(imported.game_path(&paths).unwrap().canonicalize().unwrap(), child.canonicalize().unwrap());
         assert_eq!(list_instances_in(&paths).unwrap()[0].id, imported.id);
+
+        let forge = paths.minecraft_root.join("versions/Forge");
+        fs::create_dir_all(&forge).unwrap();
+        fs::write(forge.join("Forge.json"), br#"{"id":"My Forge","mainClass":"net.minecraftforge.bootstrap.ForgeBootstrap","assetIndex":{"id":"1.20"},"arguments":{"game":[]},"libraries":[{"name":"net.minecraftforge:forge:1.20.1-47.2.0:universal"}]}"#).unwrap();
+        use std::io::Write;
+        let mut jar = zip::ZipWriter::new(fs::File::create(forge.join("Forge.jar")).unwrap());
+        jar.start_file("version.json", zip::write::SimpleFileOptions::default()).unwrap();
+        jar.write_all(br#"{"id":"1.20.1"}"#).unwrap();
+        jar.finish().unwrap();
+        let imported = super::import_game_version_in(&paths, "Forge".into(), crate::game_directory::GameDirectoryChoice::Version).unwrap();
+        let saved = list_instances_in(&paths).unwrap().into_iter().find(|item| item.id == imported.id).unwrap();
+        assert_eq!(saved.loader.kind, super::GameLoader::Forge);
+        assert_eq!(saved.game_version, "1.20.1");
+        assert_eq!(saved.loader.version.as_deref(), Some("1.20.1-47.2.0"));
         fs::remove_dir_all(root).unwrap();
     }
 
