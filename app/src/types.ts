@@ -377,7 +377,7 @@ export interface InstallProgress {
   currentFile: string;
   downloadedBytes: number;
   downloadSpeedBytesPerSecond: number;
-  downloadEngine: "cache" | "segmented" | "streaming";
+  downloadEngine: "cache" | "segmented" | "streaming" | "mixed";
   activeConnections: number;
 }
 

@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 安装队列和详情现在显示整批下载的合计速度与连接数。命中缓存时，其他文件仍在进行的下载会继续显示。分片和流式下载同时进行时会标明两种方式。
 - 批量安装时，正在下载的文件共享速度上限。已缓存或已完成的文件不再占用带宽配额。
 - 游戏、Java 运行时和社区文件下载现在共用设置中的超时时间。修复社区文件连接成功后仍按固定时长等待响应、Java 下载忽略超时设置的问题。
 - 修复多个窗口分别修改全局设置或下载策略时，后保存的窗口把其他选项恢复为旧值的问题。
@@ -46,6 +47,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Installation details and the queue now show batch-wide speed and connection counts. A cache hit no longer hides active transfers, and mixed streaming and segmented downloads are labeled together.
 - Active files in an installation batch now share the speed limit. Cached and completed files no longer reserve bandwidth.
 - Game, Java runtime and community file downloads now use the configured timeout, including when waiting for a response after connecting.
 - Saving preferences or download settings in one window now preserves unrelated edits made in another window.

@@ -22,7 +22,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
@@ -1206,6 +1205,83 @@ fn valid_profile_id(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || ".-_+".contains(character))
 }
 
+struct BatchProgress {
+    pending: HashMap<usize, TransferUpdate>,
+    completed: usize,
+    completed_bytes: u64,
+    sampled_bytes: u64,
+    sampled_at: Instant,
+}
+
+impl BatchProgress {
+    fn record(
+        &mut self,
+        index: usize,
+        update: Option<TransferUpdate>,
+        downloads: &[DownloadSpec],
+        stage: InstallStage,
+    ) -> Option<InstallProgress> {
+        let first = self.completed == 0 && self.pending.is_empty();
+        let latest = match update {
+            Some(value) => {
+                // The first segmented update includes bytes restored from a checkpoint.
+                if self.pending.insert(index, value).is_none()
+                    && value.engine == DownloadEngine::Segmented
+                {
+                    self.sampled_bytes += value.downloaded_bytes;
+                }
+                value
+            }
+            None => {
+                let value = self.pending.remove(&index)?;
+                self.completed += 1;
+                self.completed_bytes += value.downloaded_bytes;
+                value
+            }
+        };
+        let finished = self.completed == downloads.len();
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.sampled_at);
+        if !first && !finished && elapsed < Duration::from_millis(250) {
+            return None;
+        }
+        let mut bytes = self.completed_bytes;
+        let mut connections = 0;
+        let mut engine = latest.engine;
+        let mut current = index;
+        for (&id, file) in &self.pending {
+            bytes += file.downloaded_bytes;
+            if file.active_connections == 0 {
+                continue;
+            }
+            if connections == 0 {
+                engine = file.engine;
+                current = id;
+            } else if engine != file.engine {
+                engine = DownloadEngine::Mixed;
+            }
+            connections += file.active_connections;
+        }
+        let speed = if first || finished {
+            0
+        } else {
+            (bytes.saturating_sub(self.sampled_bytes) as f64 / elapsed.as_secs_f64()) as u64
+        };
+        self.sampled_bytes = bytes;
+        self.sampled_at = now;
+        Some(InstallProgress {
+            stage,
+            completed_files: self.completed,
+            total_files: downloads.len(),
+            current_file: downloads[current].label.clone(),
+            downloaded_bytes: bytes,
+            download_speed_bytes_per_second: speed,
+            download_engine: engine,
+            active_connections: connections,
+        })
+    }
+}
+
 fn download_group<F>(
     downloads: &[DownloadSpec],
     stage: InstallStage,
@@ -1217,14 +1293,13 @@ where
     F: Fn(InstallProgress) + Sync + Send,
 {
     let total = downloads.len();
-    let completed = AtomicUsize::new(0);
-    let downloaded_bytes = AtomicU64::new(0);
-    let download_speed = AtomicU64::new(0);
-    let last_progress_emit = Mutex::new(
-        Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now),
-    );
+    let state = Mutex::new(BatchProgress {
+        pending: HashMap::new(),
+        completed: 0,
+        completed_bytes: 0,
+        sampled_bytes: 0,
+        sampled_at: Instant::now(),
+    });
     let client = build_client(settings)?;
     let mut concurrency = usize::from(settings.concurrent_downloads).min(total).max(1);
     if settings.speed_limit_kib_per_second > 0 {
@@ -1240,70 +1315,18 @@ where
         .map_err(|error| InstallError::ThreadPool(error.to_string()))?;
 
     pool.install(|| {
-        downloads.par_iter().try_for_each(|download| {
-            let task_downloaded_bytes = AtomicU64::new(0);
-            let task_speed = AtomicU64::new(0);
-            let report_download = |update: TransferUpdate| {
-                replace_atomic_contribution(
-                    &downloaded_bytes,
-                    &task_downloaded_bytes,
-                    update.downloaded_bytes,
-                );
-                replace_atomic_contribution(
-                    &download_speed,
-                    &task_speed,
-                    update.speed_bytes_per_second,
-                );
-
-                let should_emit = {
-                    let mut last_emit = last_progress_emit
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if last_emit.elapsed() >= Duration::from_millis(250) {
-                        *last_emit = Instant::now();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_emit {
-                    progress(InstallProgress {
-                        stage,
-                        completed_files: completed.load(Ordering::Relaxed),
-                        total_files: total,
-                        current_file: download.label.clone(),
-                        downloaded_bytes: downloaded_bytes.load(Ordering::Relaxed),
-                        download_speed_bytes_per_second: download_speed.load(Ordering::Relaxed),
-                        download_engine: update.engine,
-                        active_connections: update.active_connections,
-                    });
+        downloads.par_iter().enumerate().try_for_each(|(index, download)| {
+            let report = |update| {
+                let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(snapshot) = state.record(index, update, downloads, stage) {
+                    progress(snapshot);
                 }
             };
-            let outcome =
-                download_one(&client, download, &batch, control, &report_download)?;
-            let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            progress(InstallProgress {
-                stage,
-                completed_files: current,
-                total_files: total,
-                current_file: download.label.clone(),
-                downloaded_bytes: downloaded_bytes.load(Ordering::Relaxed),
-                download_speed_bytes_per_second: download_speed.load(Ordering::Relaxed),
-                download_engine: outcome.engine,
-                active_connections: 0,
-            });
+            download_one(&client, download, &batch, control, &|update| report(Some(update)))?;
+            report(None);
             Ok::<(), InstallError>(())
         })
     })
-}
-
-fn replace_atomic_contribution(total: &AtomicU64, previous: &AtomicU64, value: u64) {
-    let old = previous.swap(value, Ordering::Relaxed);
-    if value >= old {
-        total.fetch_add(value - old, Ordering::Relaxed);
-    } else {
-        total.fetch_sub(old - value, Ordering::Relaxed);
-    }
 }
 
 fn download_single(
@@ -1456,6 +1479,54 @@ mod tests {
     use crate::data::AppPaths;
     use std::collections::HashMap;
     use std::fs;
+
+    #[test]
+    fn cache_completion_preserves_parallel_transfers_and_final_totals() {
+        use super::{BatchProgress, DownloadEngine, DownloadSpec, InstallStage, TransferUpdate, EMPTY_TRANSFER};
+        use std::time::{Duration, Instant};
+
+        let files = ["client", "library", "cached"].map(|label| DownloadSpec {
+            label: label.into(),
+            url: String::new(),
+            sha1: String::new(),
+            size: 0,
+            destination: label.into(),
+        });
+        let mut batch = BatchProgress {
+            pending: HashMap::new(),
+            completed: 0,
+            completed_bytes: 0,
+            sampled_bytes: 0,
+            sampled_at: Instant::now(),
+        };
+        let stage = InstallStage::Libraries;
+        let client = TransferUpdate {
+            engine: DownloadEngine::Segmented,
+            active_connections: 2,
+            downloaded_bytes: 4096,
+            ..EMPTY_TRANSFER
+        };
+        batch.record(0, Some(client), &files, stage);
+        batch.record(1, Some(TransferUpdate {
+            engine: DownloadEngine::Streaming,
+            active_connections: 1,
+            downloaded_bytes: 512,
+            ..EMPTY_TRANSFER
+        }), &files, stage);
+        batch.record(2, Some(EMPTY_TRANSFER), &files, stage);
+        batch.sampled_at -= Duration::from_secs(1);
+        let mixed = batch.record(2, None, &files, stage).unwrap();
+        assert_eq!(mixed.download_engine, DownloadEngine::Mixed);
+        assert_eq!(mixed.active_connections, 3);
+        assert_ne!(mixed.current_file, "cached");
+        assert_eq!(mixed.downloaded_bytes, 4608);
+        assert!(mixed.download_speed_bytes_per_second <= 512);
+
+        batch.record(0, None, &files, stage);
+        let done = batch.record(1, None, &files, stage).unwrap();
+        assert_eq!((done.completed_files, done.downloaded_bytes), (3, 4608));
+        assert_eq!((done.active_connections, done.download_speed_bytes_per_second), (0, 0));
+    }
 
     #[test]
     fn asset_index_revisions_keep_existing_instances_intact() {

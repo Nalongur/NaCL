@@ -14,8 +14,12 @@ export function progressPercent(progress: InstallProgress | null) {
 export function transferSummary(progress: InstallProgress | null, paused: boolean) {
   if (!progress) return paused ? "已暂停" : "准备中";
   const rate = paused ? "已暂停" : `${formatFileSize(progress.downloadSpeedBytesPerSecond)}/s`;
-  const engine = progress.downloadEngine === "segmented"
-    ? `原生分片 ${progress.activeConnections} 连接`
-    : progress.downloadEngine === "streaming" ? "流式下载" : "缓存命中";
-  return `${rate} · ${engine}`;
+  const engine = {
+    segmented: "原生分片",
+    streaming: "流式下载",
+    mixed: "分片与流式下载",
+    cache: "缓存命中",
+  }[progress.downloadEngine];
+  const connections = progress.activeConnections ? ` ${progress.activeConnections} 连接` : "";
+  return `${rate} · ${engine}${connections}`;
 }

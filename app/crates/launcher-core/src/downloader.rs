@@ -34,6 +34,7 @@ pub enum DownloadEngine {
     Cache,
     Segmented,
     Streaming,
+    Mixed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -455,6 +456,7 @@ where
             .open(request.temporary_path)
             .map_err(|source| io_error("打开分片临时文件", request.temporary_path, source))?,
     );
+    let connection_count = usize::from(connection_count).min(queue.len()) as u8;
     let queue = Arc::new(Mutex::new(queue));
     let state = Arc::new(Mutex::new(state));
     let first_error = Arc::new(Mutex::new(None::<DownloadError>));
