@@ -123,18 +123,34 @@ try {
         }
 
         $version = (Get-Content -LiteralPath (Join-Path $appDir 'package.json') -Raw | ConvertFrom-Json).version
-        $artifacts = if ($customArtifacts) { $customArtifacts } else { Join-Path $appDir ('target/privacy-artifacts/' + $version) }
-        New-Item -ItemType Directory -Force -Path $artifacts | Out-Null
-        Copy-Item -LiteralPath $exe -Destination (Join-Path $artifacts ('NaCL_' + $version + '_windows-x64-portable.exe'))
-
+        $folder = if ($NoBundle) { "$version-portable" } else { $version }
+        $artifacts = if ($customArtifacts) { $customArtifacts } else { Join-Path $appDir "target/privacy-artifacts/$folder" }
+        $prefix = "NaCL_${version}_windows-x64"
+        # Bundling can patch nacl.exe. Keep the portable bytes that passed the privacy check.
+        $payloads = [ordered]@{ "$prefix-portable.exe" = $bytes }
         if (-not $NoBundle) {
             & npm.cmd run tauri -- bundle --bundles msi,nsis --ci
             if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed.' }
-            Copy-Item -LiteralPath (Join-Path $releaseDir ('bundle/nsis/NaCL_' + $version + '_x64-setup.exe')) -Destination (Join-Path $artifacts ('NaCL_' + $version + '_windows-x64-setup.exe'))
-            Copy-Item -LiteralPath (Join-Path $releaseDir ('bundle/msi/NaCL_' + $version + '_x64_en-US.msi')) -Destination (Join-Path $artifacts ('NaCL_' + $version + '_windows-x64.msi'))
+            $payloads["$prefix-setup.exe"] = [IO.File]::ReadAllBytes((Join-Path $releaseDir "bundle/nsis/NaCL_${version}_x64-setup.exe"))
+            $payloads["$prefix.msi"] = [IO.File]::ReadAllBytes((Join-Path $releaseDir "bundle/msi/NaCL_${version}_x64_en-US.msi"))
         }
+
+        New-Item -ItemType Directory -Force -Path $artifacts | Out-Null
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {
+            $lines = foreach ($name in $payloads.Keys) {
+                [IO.File]::WriteAllBytes((Join-Path $artifacts $name), $payloads[$name])
+                $hash = [BitConverter]::ToString($sha256.ComputeHash($payloads[$name])).Replace('-', '').ToLowerInvariant()
+                "$hash  $name"
+            }
+        } finally {
+            $sha256.Dispose()
+        }
+        [IO.File]::WriteAllLines((Join-Path $artifacts 'SHA256SUMS.txt'), [string[]]$lines, [Text.Encoding]::ASCII)
         Write-Host 'Release executable privacy check passed.'
-        Get-ChildItem -LiteralPath $artifacts -File | Select-Object Name, Length
+        @($payloads.Keys) + 'SHA256SUMS.txt' | ForEach-Object {
+            Get-Item -LiteralPath (Join-Path $artifacts $_)
+        } | Select-Object Name, Length
     } finally {
         Pop-Location
     }

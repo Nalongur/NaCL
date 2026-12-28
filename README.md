@@ -91,9 +91,9 @@ cd app
 npm.cmd run release
 ```
 
-发布构建会替换编译器记录的本机目录，并在打包前检查程序是否仍包含用户目录。便携版、安装包和 MSI 输出到 `app/target/privacy-artifacts/<version>/`。
+发布构建会替换编译器记录的本机目录，并在打包前检查程序是否仍包含用户目录。完整构建默认把便携版、NSIS 和 MSI 写入 `app/target/privacy-artifacts/<version>/`。使用 `-NoBundle` 时，便携版单独写入同级的 `<version>-portable/`。各目录的 `SHA256SUMS.txt` 只列出本次构建的文件。
 
-Release builds remap local compiler paths and check the executable for user-directory paths before packaging. Portable, setup, and MSI files are written to `app/target/privacy-artifacts/<version>/`.
+Release builds remap local compiler paths and check the executable for user-directory paths before packaging. Full builds write the portable executable and both installers to `app/target/privacy-artifacts/<version>/` by default. With `-NoBundle`, the portable executable goes into the sibling directory `<version>-portable/`. Each `SHA256SUMS.txt` lists only the files from that build.
 
 ## 声明 / Disclaimer
 

@@ -104,6 +104,10 @@ npm.cmd run tauri dev
 ```
 
 Windows CI 执行构建和自动测试，发布打包使用 `npm.cmd run release`。
+完整构建在两种安装包均生成并读取成功后才更新 `target/privacy-artifacts/<version>/`。
+`npm.cmd run release -- -NoBundle` 默认写入 `target/privacy-artifacts/<version>-portable/`。
+核对成品时，以对应目录下的 `SHA256SUMS.txt` 为准。
+
 需要验证安装器时，在 GitHub Actions 的 Windows build and test 中手动选择同一提交，分别运行一次 `msi` 和一次 `nsis`。默认选项 `skip`、普通推送和 PR 只执行基础检查。手动验收在 GitHub 托管的 Windows 临时运行器上本地打包，不上传产物。
 
 每次运行只测一种安装器。脚本检查默认安装位置和卸载登记，写入四份模拟玩家文件，移开启动程序后执行同版本重装，核对程序和样本哈希。静默卸载后再次检查样本，并确认启动程序和卸载登记均已移除。这项检查不覆盖跨版本升级、交互式向导或真实游戏启动。请勿在日常系统运行安装验收脚本。
