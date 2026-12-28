@@ -984,7 +984,6 @@ fn set_enabled_in(
         ));
     }
     if item.enabled != enabled {
-        safe_file_name(&item.file_name)?;
         let enabled_directory = content_directory(root, item.kind, item.world_name.as_deref())?;
         let disabled_directory = disabled_content_directory(root, item)?;
         let (from, to) = if enabled {
@@ -992,8 +991,9 @@ fn set_enabled_in(
         } else {
             (enabled_directory, disabled_directory)
         };
+        let source = managed_file(&from, item)?
+            .ok_or_else(|| ContentError::ItemNotFound(item.file_name.clone()))?;
         fs::create_dir_all(&to).map_err(|e| io_error("创建实例内容目录", &to, e))?;
-        let source = from.join(&item.file_name);
         let destination = to.join(&item.file_name);
         manifest.items[index].enabled = enabled;
         if let Err(error) = move_and_save(root, manifest, &source, &destination) {
@@ -1016,21 +1016,20 @@ fn remove_in(root: &Path, manifest: &mut ContentManifest, item_id: &str) -> Resu
         ));
     }
     let item = &manifest.items[index];
-    safe_file_name(&item.file_name)?;
-    let source = if item.enabled {
-        content_directory(root, item.kind, item.world_name.as_deref())?.join(&item.file_name)
+    let directory = if item.enabled {
+        content_directory(root, item.kind, item.world_name.as_deref())?
     } else {
-        disabled_content_directory(root, item)?.join(&item.file_name)
+        disabled_content_directory(root, item)?
     };
-    let present = source.try_exists().map_err(|e| io_error("检查内容文件", &source, e))?;
+    let source = managed_file(&directory, item)?;
     let trash_dir = root.join(".nacl").join("trash");
-    if present {
+    if source.is_some() {
         check_private_directory(root, &trash_dir)?;
         fs::create_dir_all(&trash_dir)
             .map_err(|error| io_error("创建内容回收目录", &trash_dir, error))?;
     }
     let item = manifest.items.remove(index);
-    let result = if present {
+    let result = if let Some(source) = source {
         let trash = trash_dir.join(format!("{}-{}", now_epoch_ms(), item.file_name));
         move_and_save(root, manifest, &source, &trash)
     } else {
@@ -1048,11 +1047,6 @@ fn move_and_save(
     source: &Path,
     destination: &Path,
 ) -> Result<(), ContentError> {
-    if !fs::symlink_metadata(source)
-        .map_err(|e| io_error("检查内容文件", source, e))?.is_file()
-    {
-        return Err(ContentError::UnsafePath(source.display().to_string()));
-    }
     move_to_vacant_path(source, destination)
         .map_err(|e| io_error("移动内容文件", source, e))?;
     if let Err(error) = save_manifest(root, manifest) {
@@ -1386,14 +1380,10 @@ fn install_resolved_version(
     fs::create_dir_all(&directory)
         .map_err(|e| io_error("创建实例内容目录", &directory, e))?;
     let destination = directory.join(&item.file_name);
-    let previous = existing_index
-        .map(|index| safe_file_name(&manifest.items[index].file_name))
-        .transpose()?
-        .map(|name| directory.join(name));
     manifest.items.push(item);
     let old = existing_index.map(|index| manifest.items.remove(index));
     // Commit dependencies individually so a later failed download leaves a usable manifest.
-    if let Err(error) = replace_content(root, manifest, &cache_file, &destination, previous.as_deref()) {
+    if let Err(error) = replace_content(root, manifest, &cache_file, &destination, old.as_ref()) {
         manifest.items.pop();
         if let (Some(index), Some(item)) = (existing_index, old) {
             manifest.items.insert(index, item);
@@ -1418,23 +1408,19 @@ fn replace_content(
     manifest: &ContentManifest,
     cache: &Path,
     destination: &Path,
-    previous: Option<&Path>,
+    previous: Option<&ManagedContent>,
 ) -> Result<(), ContentError> {
     let directory = destination.parent().ok_or_else(|| {
         ContentError::UnsafePath(destination.display().to_string())
     })?;
     let staged = stage_content(cache, directory)?;
-    let Some(old) = previous else {
+    let previous = match previous {
+        Some(item) => managed_file(directory, item)?,
+        None => None,
+    };
+    let Some(old) = previous.as_deref() else {
         return move_and_save(root, manifest, staged.as_ref(), destination);
     };
-    match fs::symlink_metadata(old) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(ContentError::UnsafePath(old.display().to_string())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return move_and_save(root, manifest, staged.as_ref(), destination);
-        }
-        Err(e) => return Err(io_error("检查旧内容", old, e)),
-    }
     if old != destination && destination.try_exists().map_err(|e| io_error("检查目标", destination, e))? {
         return Err(ContentError::Incompatible(format!("实例中已存在同名文件 {}", destination.display())));
     }
@@ -1540,20 +1526,44 @@ where
     Ok(outcome.downloaded_bytes)
 }
 
+// A player or another launcher may have replaced a managed file in place.
+// Missing files can still be removed from the manifest or downloaded again.
+fn managed_file(directory: &Path, item: &ManagedContent) -> Result<Option<PathBuf>, ContentError> {
+    let path = directory.join(safe_file_name(&item.file_name)?);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !crate::data::is_reparse(&meta) => {}
+        Ok(_) => return Err(ContentError::UnsafePath(path.display().to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error("检查内容文件", &path, e)),
+    }
+    if (item.sha512.is_some() || item.sha1.is_some())
+        && !matches_hash(&path, item.sha512.as_deref(), item.sha1.as_deref())?
+    {
+        return Err(ContentError::Incompatible(format!(
+            "文件 {} 已被修改，请先将它移到其他目录，再移除原条目或重新安装", item.file_name
+        )));
+    }
+    Ok(Some(path))
+}
+
 fn verify_file(path: &Path, file: &VersionFile) -> Result<bool, ContentError> {
     let metadata = fs::metadata(path).map_err(|source| io_error("读取内容文件", path, source))?;
     if file.size > 0 && metadata.len() != file.size {
         return Ok(false);
     }
-    if let Some(expected) = file.hashes.get("sha512") {
-        return Ok(file_hash::<Sha512>(path)? == expected.to_ascii_lowercase());
+    matches_hash(path, file.hashes.get("sha512").map(String::as_str), file.hashes.get("sha1").map(String::as_str))
+}
+
+fn matches_hash(path: &Path, sha512: Option<&str>, sha1: Option<&str>) -> Result<bool, ContentError> {
+    if let Some(expected) = sha512 {
+        return Ok(file_hash::<Sha512>(path)?.eq_ignore_ascii_case(expected));
     }
-    if let Some(expected) = file.hashes.get("sha1") {
-        return Ok(file_hash::<Sha1>(path)? == expected.to_ascii_lowercase());
+    if let Some(expected) = sha1 {
+        return Ok(file_hash::<Sha1>(path)?.eq_ignore_ascii_case(expected));
     }
     Err(ContentError::InvalidResponse(format!(
         "文件 {} 没有可用哈希",
-        file.filename
+        path.display()
     )))
 }
 
@@ -2813,7 +2823,7 @@ mod tests {
                 }
                 ".nacl/trash" => assert!(super::remove_in(&root, &mut manifest, "demo").is_err()),
                 ".nacl/backups" => assert!(super::replace_content(
-                    &root, &manifest, &cache, &original, Some(&original)
+                    &root, &manifest, &cache, &original, manifest.items.first()
                 ).is_err()),
                 _ => assert!(super::set_enabled_in(&root, &mut manifest, "demo", false).is_err()),
             }
@@ -3208,23 +3218,33 @@ mod tests {
         fs::write(&old, b"original").unwrap();
         fs::write(&new, b"unrelated").unwrap();
         let manifest = ContentManifest::default();
+        let item = serde_json::from_value(serde_json::json!({
+            "id":"demo", "kind":"mod", "source":"modrinth", "name":"demo",
+            "fileName":"old.jar", "size":8, "enabled":true, "managed":true,
+            "installedEpochMs":0, "sha512":super::file_hash::<super::Sha512>(&old).unwrap()
+        })).unwrap();
         let replace = |dest: &std::path::Path, prior| {
             super::replace_content(root, &manifest, &cache, dest, prior)
         };
-        assert!(replace(&new, Some(&old)).is_err());
+        assert!(replace(&new, Some(&item)).is_err());
         assert_eq!(fs::read(&new).unwrap(), b"unrelated");
         assert_eq!(fs::read(&old).unwrap(), b"original");
         assert!(!root.join(".nacl/backups").exists());
         fs::remove_file(&new).unwrap();
+        fs::write(&old, b"modified").unwrap();
+        assert!(replace(&new, Some(&item)).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"modified");
+        assert!(!new.exists());
+        fs::write(&old, b"original").unwrap();
         let path = super::manifest_path(root);
         fs::create_dir_all(&path).unwrap();
-        for (dest, prior) in [(&new, None), (&new, Some(&old)), (&old, Some(&old))] {
-            assert!(replace(dest, prior.map(|p| p.as_path())).is_err());
+        for (dest, prior) in [(&new, None), (&new, Some(&item)), (&old, Some(&item))] {
+            assert!(replace(dest, prior).is_err());
             assert_eq!(fs::read(&old).unwrap(), b"original");
             assert_eq!(fs::read_dir(&mods).unwrap().count(), 1);
         }
         fs::remove_dir(path).unwrap();
-        replace(&new, Some(&old)).unwrap();
+        replace(&new, Some(&item)).unwrap();
         assert_eq!(fs::read(new).unwrap(), b"update");
         assert!(!old.exists());
         let backup = fs::read_dir(root.join(".nacl/backups")).unwrap().next().unwrap().unwrap();

@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 启用、禁用、移除和更新托管内容前，按清单中的 SHA-512 或 SHA-1 核对现有文件。若玩家或其他启动器已替换文件，NaCL 会保留它并提示处理方式。
 - 单项和批量更新会重新核对已装版本和界面提示的目标版本。其他窗口已移除或更新内容时，旧窗口会刷新列表并提示重新检查，避免误装。
 - 修复旧清单中本地内容编号重复时可能移除错误文件的问题。本地导入会检查同类托管文件是否重名或内容相同，包括已停用的文件。不同存档仍可独立导入同一数据包。
 - 切换当前实例后，社区内容页会更新安装目标。仅刷新列表时保留手动选择。旧布局实例可从下载页前往迁移，整合包安装入口仍然可用。
@@ -42,6 +43,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Before enabling, disabling, removing or updating managed content, NaCL checks the existing file against its recorded SHA-512 or SHA-1 when available. Modified files stay in place.
 - Single and batch updates recheck the installed and offered versions. If another window removed or updated an item, the old window refreshes the list and asks you to check again.
 - Fix removal of the wrong file when older local imports share an ID. Local imports now detect matching managed filenames and identical files within the same content type and world, including disabled entries.
 - Community downloads now follow the active instance when it changes and keep a manually selected target during list refreshes. Legacy instances offer a migration shortcut while modpack installation stays available.
