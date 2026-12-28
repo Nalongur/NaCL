@@ -82,8 +82,21 @@ def entries(revision=None):
         oid=fields[2] if revision else fields[1]
         yield oid.decode(),path.decode('utf8','replace')
 
-def identity(commit):
-    raw=git('cat-file','commit',commit).stdout
+def read_object(batch,oid,kind):
+    key=oid.encode('ascii')
+    batch.stdin.write(key+b'\n')
+    batch.stdin.flush()
+    name,actual,size=batch.stdout.readline().split()
+    if name!=key or actual!=kind:
+        raise RuntimeError('Unexpected Git object')
+    # Object bodies are binary and may contain arbitrary newlines.
+    size=int(size)
+    data=batch.stdout.read(size)
+    if len(data)!=size or batch.stdout.read(1)!=b'\n':
+        raise RuntimeError('Incomplete Git object')
+    return data
+
+def identity(raw):
     for line in raw.split(b'\n\n',1)[0].splitlines():
         if line.startswith((b'author ',b'committer ')):
             match=re.search(rb'<([^>]+)>',line)
@@ -105,13 +118,18 @@ def main():
             revisions+=git(*args).stdout.decode().splitlines()
     elif opts.all_history:revisions=git('rev-list','HEAD').stdout.decode().splitlines()
     seen=set(); checked=0
-    for revision in list(dict.fromkeys(revisions)) if revisions else ([None] if not opts.pre_push else []):
-        if revision:identity(revision)
-        for oid,path in entries(revision):
-            check_path(path)
-            if (oid,path) in seen:continue
-            seen.add((oid,path));checked+=1
-            check_bytes(git('cat-file','blob',oid).stdout,path)
+    targets=dict.fromkeys(revisions) if opts.pre_push or revisions else [None]
+    with subprocess.Popen(['git','cat-file','--batch'],stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as batch:
+        for revision in targets:
+            if revision:identity(read_object(batch,revision,b'commit'))
+            for oid,path in entries(revision):
+                check_path(path)
+                if (oid,path) in seen:continue
+                seen.add((oid,path));checked+=1
+                check_bytes(read_object(batch,oid,b'blob'),path)
+        batch.stdin.close()
+    if batch.returncode:raise RuntimeError('Git object reader failed')
     if opts.staged:
         email=git('var','GIT_AUTHOR_IDENT').stdout.decode()
         match=re.search(r'<([^>]+)>',email)
