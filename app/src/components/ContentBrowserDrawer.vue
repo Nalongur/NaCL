@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DrawerTransition from "./DrawerTransition.vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { ManagedContent } from "../types";
 import { useContentBrowser, type BrowserProps } from "../modules/contentBrowser";
@@ -19,7 +20,7 @@ const {
 </script>
 
 <template>
-  <Transition name="drawer">
+  <DrawerTransition>
     <div v-if="open" class="drawer-layer" role="presentation" @mousedown.self="emit('close')">
       <aside class="create-drawer content-browser" aria-labelledby="content-browser-title">
         <header class="drawer-header">
@@ -121,7 +122,7 @@ const {
         </div>
       </aside>
     </div>
-  </Transition>
+  </DrawerTransition>
 </template>
 
 <style scoped>

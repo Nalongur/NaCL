@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DrawerTransition from "./DrawerTransition.vue";
 import type { LogContent } from "../types";
 import FlatIcon from "./FlatIcon.vue";
 
@@ -16,7 +17,7 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <Transition name="drawer">
+  <DrawerTransition>
     <div v-if="open" class="drawer-layer" role="presentation" @mousedown.self="emit('close')">
       <aside class="create-drawer log-drawer" aria-labelledby="log-detail-title">
         <header class="drawer-header">
@@ -41,5 +42,5 @@ const emit = defineEmits<{
         </div>
       </aside>
     </div>
-  </Transition>
+  </DrawerTransition>
 </template>

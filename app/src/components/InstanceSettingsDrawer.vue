@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DrawerTransition from "./DrawerTransition.vue";
 import { ref, watch } from "vue";
 import type { InstanceTab, LauncherInstance, LoaderKind } from "../types";
 import FlatIcon from "./FlatIcon.vue";
@@ -50,7 +51,7 @@ function save() {
 </script>
 
 <template>
-  <Transition name="drawer">
+  <DrawerTransition>
     <div
       v-if="open && draft"
       class="drawer-layer"
@@ -213,5 +214,5 @@ function save() {
         </form>
       </aside>
     </div>
-  </Transition>
+  </DrawerTransition>
 </template>

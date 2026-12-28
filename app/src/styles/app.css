@@ -2136,6 +2136,10 @@ button:focus-visible {
   font-size: 11px;
 }
 
+:root {
+  --drawer-duration: 220ms;
+}
+
 :root[data-motion="fast"] {
   --page-duration: 80ms;
   --drawer-duration: 120ms;
@@ -2210,21 +2214,21 @@ button:focus-visible {
 
 .drawer-enter-active,
 .drawer-leave-active {
-  transition: background-color var(--drawer-duration, 180ms) ease;
+  transition: background-color var(--drawer-duration) ease;
 }
 
 .drawer-enter-active .create-drawer,
 .drawer-leave-active .create-drawer {
-  transition: transform var(--drawer-duration, 220ms) cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform var(--drawer-duration) cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .drawer-enter-from,
-.drawer-leave-to {
+.drawer-leave-active {
   background: transparent;
 }
 
 .drawer-enter-from .create-drawer,
-.drawer-leave-to .create-drawer {
+.drawer-leave-active .create-drawer {
   transform: translateX(100%);
 }
 

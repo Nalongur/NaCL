@@ -8,7 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - 安装和补全 Forge、NeoForge 时，直接读取安装器声明的目标配置，避免误选版本号前缀相同的缓存。
 - Forge 按版本号排序，修复部分旧版游戏默认选择最早构建的问题。NeoForge 区分 Minecraft 26 系列的补丁版本，排除面向游戏快照和预发布版的构建，仅推荐稳定版。
-- 已启用的 Modrinth 模组要求特定前置版本时，内容页会标出与已启用前置的版本冲突。
+- 修复侧滑面板关闭时动画提前中断的问题，面板和遮罩统一跟随动画速度设置。
 - 已启用的 Modrinth 模组要求特定前置版本时，内容页会标出与已启用前置的版本冲突。
 - 更新或重装已禁用的模组时，新补装的依赖也保持禁用。重新启用时自动恢复缺失的内容目录。
 - 内容更新按发布时间推荐，避免将较旧的正式版推荐给测试版用户。批量更新跳过未关联文件，筛选无结果时显示对应提示。
@@ -37,7 +37,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
 - Read the exact profile declared by the Forge or NeoForge installer during installation and repair to avoid picking a cached version with the same prefix.
 - Sort Forge builds numerically and match NeoForge to the exact Minecraft 26.x patch. Exclude builds for game snapshots and pre-releases from release lists and recommend only stable builds.
-- Flag mismatched Modrinth version pins between enabled mods and their enabled dependencies in the content panel.
+- Let drawers finish sliding closed before removal and apply the selected animation speed to both the drawer and its backdrop.
 - Flag mismatched Modrinth version pins between enabled mods and their enabled dependencies in the content panel.
 - Keep newly installed dependencies disabled when updating or reinstalling a disabled mod. Recreate missing content directories when enabling files.
 - Compare publication dates to avoid recommending older releases to beta users. Skip unlinked files in batch updates and distinguish empty filter results from empty instances.

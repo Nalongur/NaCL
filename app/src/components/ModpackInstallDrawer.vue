@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DrawerTransition from "./DrawerTransition.vue";
 import { ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -84,7 +85,7 @@ watch(() => props.open, (isOpen) => {
 </script>
 
 <template>
-  <Transition name="drawer">
+  <DrawerTransition>
     <div v-if="open" class="drawer-layer" role="presentation" @mousedown.self="emit('close')">
       <aside class="create-drawer modpack-drawer" aria-labelledby="modpack-title">
         <header class="drawer-header">
@@ -137,7 +138,7 @@ watch(() => props.open, (isOpen) => {
         </div>
       </aside>
     </div>
-  </Transition>
+  </DrawerTransition>
 </template>
 
 <style scoped>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DrawerTransition from "./DrawerTransition.vue";
 import { computed, nextTick, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type {
@@ -76,7 +77,7 @@ watch(
 </script>
 
 <template>
-  <Transition name="drawer">
+  <DrawerTransition>
     <div v-if="open && version" class="drawer-layer" role="presentation" @mousedown.self="emit('close')">
       <aside class="create-drawer" aria-labelledby="install-instance-title">
         <header class="drawer-header">
@@ -161,5 +162,5 @@ watch(
         </form>
       </aside>
     </div>
-  </Transition>
+  </DrawerTransition>
 </template>

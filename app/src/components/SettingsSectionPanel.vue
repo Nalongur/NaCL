@@ -153,7 +153,7 @@ function useRecommendedMemory() {
         <input v-model="draft.animationsEnabled" type="checkbox" :disabled="saving" @change="update" />
       </label>
       <label v-if="draft.animationsEnabled" class="setting-control">
-        <span><strong>动画速度</strong><small>影响页面切换和内容淡入</small></span>
+        <span><strong>动画速度</strong><small>调整页面切换和抽屉开合的速度</small></span>
         <select v-model="draft.animationSpeed" :disabled="saving" @change="update">
           <option value="fast">快速</option>
           <option value="normal">标准</option>
