@@ -625,7 +625,7 @@ fn install_in(
     let selected: ContentVersion =
         get_json(&format!("{MODRINTH_API}/version/{}", request.version_id))?;
     ensure_compatible(&selected, instance, request.kind)?;
-    let mut resolved = DependencyPlan::build(
+    let (mut resolved, enabled) = DependencyPlan::build(
         &selected,
         &manifest,
         request.kind,
@@ -642,8 +642,8 @@ fn install_in(
             &downloads,
             &mut manifest,
             version,
-            request.kind,
-            request.world_name.as_deref(),
+            request,
+            enabled,
         )?;
     }
     Ok(())
@@ -948,19 +948,18 @@ fn set_enabled_in(
     }
     if item.enabled != enabled {
         safe_file_name(&item.file_name)?;
-        let enabled_path =
-            content_directory(root, item.kind, item.world_name.as_deref())?.join(&item.file_name);
+        let enabled_directory = content_directory(root, item.kind, item.world_name.as_deref())?;
         let disabled_directory = disabled_content_directory(root, item)?;
-        fs::create_dir_all(&disabled_directory)
-            .map_err(|source| io_error("创建禁用内容目录", &disabled_directory, source))?;
-        let disabled_path = disabled_directory.join(&item.file_name);
-        let (source, destination) = if enabled {
-            (&disabled_path, &enabled_path)
+        let (from, to) = if enabled {
+            (disabled_directory, enabled_directory)
         } else {
-            (&enabled_path, &disabled_path)
+            (enabled_directory, disabled_directory)
         };
+        fs::create_dir_all(&to).map_err(|e| io_error("创建实例内容目录", &to, e))?;
+        let source = from.join(&item.file_name);
+        let destination = to.join(&item.file_name);
         manifest.items[index].enabled = enabled;
-        if let Err(error) = move_and_save(root, manifest, source, destination) {
+        if let Err(error) = move_and_save(root, manifest, &source, &destination) {
             manifest.items[index].enabled = !enabled;
             return Err(error);
         }
@@ -1147,7 +1146,7 @@ impl<'a> DependencyPlan<'a> {
         kind: ContentKind,
         world: Option<&str>,
         mut fetch: impl FnMut(&VersionDependency) -> Result<ContentVersion, ContentError>,
-    ) -> Result<Vec<ContentVersion>, ContentError> {
+    ) -> Result<(Vec<ContentVersion>, bool), ContentError> {
         let installed: HashMap<_, _> = manifest
             .items
             .iter()
@@ -1181,7 +1180,8 @@ impl<'a> DependencyPlan<'a> {
                 }
             }
         }
-        Ok(plan.resolved)
+        // Only missing dependencies are installed. They inherit the selected project's state.
+        Ok((plan.resolved, active))
     }
 
     fn satisfied(&self, project: &str, pin: Option<&str>) -> Result<bool, ContentError> {
@@ -1260,9 +1260,11 @@ fn install_resolved_version(
     downloads: &ContentDownloads,
     manifest: &mut ContentManifest,
     version: ContentVersion,
-    kind: ContentKind,
-    world_name: Option<&str>,
+    request: &InstallContentRequest,
+    enabled: bool,
 ) -> Result<(), ContentError> {
+    let kind = request.kind;
+    let world_name = request.world_name.as_deref();
     let file = version
         .files
         .iter()
@@ -1282,8 +1284,6 @@ fn install_resolved_version(
         ));
     }
     let destination_directory = content_directory(root, kind, world_name)?;
-    fs::create_dir_all(&destination_directory)
-        .map_err(|source| io_error("创建实例内容目录", &destination_directory, source))?;
     let cache_file = paths
         .downloads_dir
         .join("content")
@@ -1301,32 +1301,13 @@ fn install_resolved_version(
             && item.kind == kind
             && item.world_name.as_deref() == world_name
     });
-    let mut destination = destination_directory.join(&file_name);
-    let mut enabled = true;
-    let previous = if let Some(index) = existing_index {
-        let existing = &manifest.items[index];
-        safe_file_name(&existing.file_name)?;
-        enabled = existing.enabled;
-        let directory = if enabled {
-            destination_directory
-        } else {
-            let disabled = disabled_content_directory(root, existing)?;
-            fs::create_dir_all(&disabled)
-                .map_err(|e| io_error("创建禁用目录", &disabled, e))?;
-            destination = disabled.join(&file_name);
-            disabled
-        };
-        Some(directory.join(&existing.file_name))
-    } else {
-        None
-    };
     let dependency_projects = version
         .dependencies
         .iter()
         .filter(|dependency| dependency.dependency_type == "required")
         .filter_map(|dependency| dependency.project_id.clone())
         .collect();
-    manifest.items.push(ManagedContent {
+    let item = ManagedContent {
         id: format!(
             "modrinth:{}:{}",
             world_name.unwrap_or_default(),
@@ -1355,7 +1336,20 @@ fn install_resolved_version(
         mod_metadata: None,
         diagnostics: Vec::new(),
         world_name: world_name.map(str::to_string),
-    });
+    };
+    let directory = if enabled {
+        destination_directory
+    } else {
+        disabled_content_directory(root, &item)?
+    };
+    fs::create_dir_all(&directory)
+        .map_err(|e| io_error("创建实例内容目录", &directory, e))?;
+    let destination = directory.join(&item.file_name);
+    let previous = existing_index
+        .map(|index| safe_file_name(&manifest.items[index].file_name))
+        .transpose()?
+        .map(|name| directory.join(name));
+    manifest.items.push(item);
     let old = existing_index.map(|index| manifest.items.remove(index));
     // Commit dependencies individually so a later failed download leaves a usable manifest.
     if let Err(error) = replace_content(root, manifest, &cache_file, &destination, previous.as_deref()) {
@@ -2919,13 +2913,22 @@ mod tests {
         assert!(disabled.is_file());
         super::set_enabled_in(&root, &mut manifest, &iris, false).unwrap();
         install("zsoi0dso").unwrap();
-        let saved = super::load_manifest(&root).unwrap();
+        let mut saved = super::load_manifest(&root).unwrap();
         assert_eq!(saved.items.len(), 2);
         assert!(saved.items.iter().all(|item| !item.enabled));
         assert!(saved
             .items
             .iter()
             .any(|item| item.version_id.as_deref() == Some("zsoi0dso")));
+        assert_eq!(std::fs::read_dir(root.join("mods")).unwrap().count(), 0);
+
+        // Reinstalling disabled Iris must not activate a newly fetched dependency.
+        super::remove_in(&root, &mut saved, &sodium).unwrap();
+        install("A99vfwJc").unwrap();
+        let restored = super::load_manifest(&root).unwrap();
+        assert_eq!(restored.items.len(), 2);
+        assert!(restored.items.iter().all(|item| !item.enabled));
+        assert!(disabled.is_file());
         assert_eq!(std::fs::read_dir(root.join("mods")).unwrap().count(), 0);
     }
 
@@ -3021,7 +3024,7 @@ mod tests {
             assert_eq!(calls, 3);
             result
         };
-        let plan = resolve("s1").unwrap();
+        let (plan, _) = resolve("s1").unwrap();
         assert_eq!(
             plan.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
             ["s1", "a1", "b1"]
@@ -3098,9 +3101,15 @@ mod tests {
                     "url":"https://fixture.invalid/example.jar",
                     "hashes":{"sha1":super::file_hash::<super::Sha1>(&cached).unwrap()}}]
             })).unwrap();
+            let (_, enabled) = super::DependencyPlan::build(
+                &version, &manifest, ContentKind::Mod, None, |_| unreachable!(),
+            ).unwrap();
             super::install_resolved_version(
                 &paths, root, &super::ContentDownloads::new(&paths).unwrap(), &mut manifest,
-                version, ContentKind::Mod, None,
+                version, &super::InstallContentRequest {
+                    instance_id: "demo".into(), version_id: id.into(),
+                    kind: ContentKind::Mod, world_name: None,
+                }, enabled,
             ).unwrap();
             let saved = super::load_manifest(root).unwrap();
             assert_eq!(saved.items.len(), 1);
@@ -3112,7 +3121,9 @@ mod tests {
                 let disabled = super::disabled_content_directory(root, &saved.items[0]).unwrap();
                 assert_eq!(fs::read(disabled.join(file)).unwrap(), id.as_bytes());
                 assert!(!disabled.join("old.jar").exists());
-                assert_eq!(fs::read_dir(root.join("mods")).unwrap().count(), 0);
+                fs::remove_dir(root.join("mods")).unwrap();
+                super::set_enabled_in(root, &mut manifest, &saved.items[0].id, true).unwrap();
+                assert_eq!(fs::read(root.join("mods").join(file)).unwrap(), id.as_bytes());
             }
         }
     }
