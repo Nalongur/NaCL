@@ -73,7 +73,6 @@ interface SettingRow {
   value: string;
   action: string;
   section: InstanceTab;
-  behavior?: "editor" | "directory";
 }
 
 interface AppBootstrap {
@@ -328,10 +327,7 @@ const settings: Record<InstanceTab, SettingRow[]> = {
     { name: "启动模式", description: "窗口、最大化或全屏", value: "窗口模式", action: "更改", section: "display" },
     { name: "窗口尺寸", description: "Minecraft 客户端初始尺寸", value: "1280 × 720", action: "调整", section: "display" },
   ],
-  files: [
-    { name: "实例目录", description: "存档、截图、资源包与配置", value: "instances\\survival", action: "打开目录", section: "files", behavior: "directory" },
-    { name: "文件占用", description: "不包含共享资源和依赖库", value: "386 MB", action: "查看", section: "files" },
-  ],
+  files: [],
   advanced: [
     { name: "游戏参数", description: "在默认参数之后追加", value: "未设置", action: "编辑", section: "advanced" },
     { name: "调试模式", description: "记录更详细的启动信息", value: "关闭", action: "启用", section: "advanced" },
@@ -351,6 +347,11 @@ const selectedInstance = computed(
     instances.value[0] ??
     null,
 );
+const needsMigration = computed(() => !!selectedInstance.value && !selectedInstance.value.versionDirectory);
+const installationLabel = computed(() => {
+  if (needsMigration.value) return "旧布局 · 待迁移";
+  return selectedInstance.value?.installation.state === "ready" ? "已安装" : "安装不完整";
+});
 const downloadContentInstance = computed(() =>
   instances.value.find((instance) => instance.id === downloadContentInstanceId.value)
     ?? selectedInstance.value
@@ -543,16 +544,6 @@ const visibleSettings = computed(() =>
     if (row.name === "内存" && instance) {
       return { ...row, value: `${instance.memory.maximumMb / 1024} GB` };
     }
-    if (row.name === "实例目录" && instance) {
-      return {
-        ...row,
-        value: instance.source === "external" && instance.gameDirectoryMode === "root"
-          ? appPaths.value?.minecraftRoot ?? ".minecraft"
-          : instance.versionDirectory
-          ? `${appPaths.value?.minecraftRoot ?? ".minecraft"}\\versions\\${instance.versionDirectory}`
-          : "待迁移",
-      };
-    }
     if (row.name === "启动模式" && instance) {
       const labels = {
         windowed: "窗口模式",
@@ -586,6 +577,7 @@ const visibleSettings = computed(() =>
       };
     }
     if (row.name === "文件状态") {
+      if (needsMigration.value) return { ...row, value: installationLabel.value };
       return {
         ...row,
         value: instance?.installation.state === "ready"
@@ -593,9 +585,6 @@ const visibleSettings = computed(() =>
           : "安装不完整",
         action: "查看",
       };
-    }
-    if (row.name === "文件占用") {
-      return { ...row, value: "尚未计算", action: "打开目录" };
     }
     return row;
   }),
@@ -722,9 +711,13 @@ function openInstallPanel(version: MinecraftVersion) {
   installPanelOpen.value = true;
 }
 
-function openInstanceEditor(tab: InstanceTab = currentTab.value) {
+function openInstanceEditor(tab: InstanceTab = "overview") {
   if (!selectedInstance.value || instanceSaveState.value === "saving" || storageBusy.value) return;
   instanceSaveError.value = "";
+  if (tab === "files") {
+    currentTab.value = tab;
+    return;
+  }
   instanceEditorTab.value = tab;
   instanceEditorOpen.value = true;
 }
@@ -751,14 +744,6 @@ async function saveInstance(instance: LauncherInstance) {
   } finally {
     instanceSaveState.value = "idle";
   }
-}
-
-function handleSettingAction(row: SettingRow) {
-  if (row.behavior === "directory") {
-    void openDirectory("instance");
-    return;
-  }
-  openInstanceEditor(row.section);
 }
 
 function activeContextSection() {
@@ -1628,7 +1613,7 @@ watch(
             <div class="home-subtitle">
               <template v-if="selectedInstance">
                 Minecraft {{ instanceVersionLabel(selectedInstance) }} · {{ javaSummary }} ·
-                {{ selectedInstance.installation.state === "ready" ? "已安装" : "安装不完整" }}
+                {{ installationLabel }}
               </template>
               <template v-else>选择版本并建立独立的游戏目录</template>
             </div>
@@ -1656,8 +1641,12 @@ watch(
               </div>
             </div>
             <div class="quick-actions">
+              <button v-if="needsMigration" class="launch-button" @click="setPage('instances')">
+                <FlatIcon name="instances" />
+                <span>前往迁移</span>
+              </button>
               <button
-                v-if="selectedInstance"
+                v-else-if="selectedInstance"
                 class="launch-button"
                 :disabled="accountBusy || selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
                 :title="launchButtonTitle"
@@ -1671,7 +1660,7 @@ watch(
                 <span>添加实例</span>
               </button>
               <button
-                v-if="selectedInstance"
+                v-if="selectedInstance && !needsMigration"
                 class="text-action"
                 @click="setPage('instances')"
               >
@@ -1831,7 +1820,7 @@ watch(
             <button class="setting-action" :disabled="maintenanceState === 'working'" @click="clearOldLogs">
               清理旧日志
             </button>
-            <button v-if="!selectedInstance.versionDirectory" class="setting-action" :disabled="instanceSaveState === 'saving'" @click="changeInstanceLayout(false)">迁移布局</button>
+            <button v-if="needsMigration" class="setting-action" :disabled="instanceSaveState === 'saving'" @click="changeInstanceLayout(false)">迁移布局</button>
             <button v-if="selectedInstance.canRollback" class="setting-action" :disabled="instanceSaveState === 'saving'" @click="changeInstanceLayout(true)">回退布局</button>
             <button class="setting-action" :disabled="!selectedInstance.versionDirectory || selectedInstance.source === 'external' || instanceSaveState === 'saving'"
               :title="selectedInstance.source === 'external' ? '请在原启动器复制后，再添加该版本' : undefined" @click="duplicateSelectedInstance">
@@ -1839,6 +1828,7 @@ watch(
             </button>
             <button class="setting-action danger-action" :disabled="instanceSaveState === 'saving'" @click="deleteSelectedInstance">删除</button>
             <button
+              v-if="!needsMigration"
               class="launch-button"
               :disabled="accountBusy || selectedInstance.installation.state !== 'ready' || launchState !== 'idle'"
               :title="launchButtonTitle"
@@ -1875,8 +1865,11 @@ watch(
           </button>
         </nav>
 
+        <div v-if="needsMigration && (currentTab === 'files' || currentTab === 'content')" class="muted-note">
+          请先点击上方的“迁移布局”，再管理文件、模组与资源。原游戏目录会保留为备份。
+        </div>
         <InstanceContentPanel
-          v-if="currentTab === 'content'"
+          v-else-if="currentTab === 'content'"
           :key="selectedInstance.id"
           :location="instanceLocation"
           :instance="selectedInstance"
@@ -1894,7 +1887,7 @@ watch(
               <div class="setting-description">{{ row.description }}</div>
             </div>
             <div class="setting-value">{{ row.value }}</div>
-            <button class="setting-action" @click="handleSettingAction(row)">{{ row.action }}</button>
+            <button class="setting-action" @click="openInstanceEditor(row.section)">{{ row.action }}</button>
           </div>
         </div>
       </section>
@@ -2307,7 +2300,7 @@ watch(
       <div v-if="currentPage === 'instances' && selectedInstance" class="resource-status">
         <FlatIcon name="file" />
         <span>实例配置</span>
-        <strong>{{ selectedInstance.installation.state === "ready" ? "文件完整" : "安装不完整" }}</strong>
+        <strong>{{ installationLabel }}</strong>
       </div>
     </main>
 
@@ -2351,7 +2344,6 @@ watch(
       :error="instanceSaveError"
       @close="closeInstanceEditor"
       @save="saveInstance"
-      @open-directory="openDirectory('instance')"
       @browse-versions="instanceEditorOpen = false; beginAddInstance()"
     />
     <LogDetailDrawer

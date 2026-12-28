@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 首页为旧布局实例提供迁移入口，避免误提示启动或重装。实例概览中的“文件状态”可直接进入文件维护页。
 - 修复旧实例迁移时反复提示“请先迁移旧实例”的问题。迁移和回退期间阻止其他 NaCL 进程同时安装或修复。
 - 导出前检查存档占用，跳过大小写不同的日志目录、世界会话锁和启动器任务锁。复制和切换布局时也不再带入临时运行库及任务锁。
 - 共用同一游戏目录的实例在运行游戏或修改内容时会互相排斥，避免另一个启动器窗口同时启动游戏或改写资源包、模组等文件。
@@ -38,6 +39,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Guide legacy instances to migration from the home screen instead of prompting a launch or reinstall. File status in the instance overview now opens the maintenance tab directly.
 - Fix a migration prompt that prevented legacy instances from migrating. Other NaCL processes cannot install or repair files in the same game or cache directory during migration or rollback.
 - Check for busy worlds before exporting. Exclude logs regardless of directory name casing, world session locks and launcher task locks from archives. Skip extracted native libraries and task locks when copying instances or changing layouts.
 - Instances that share a game directory now prevent other NaCL windows from launching a second game or modifying content in that directory while a game or content task is active.

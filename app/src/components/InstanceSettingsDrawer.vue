@@ -15,7 +15,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: [];
   save: [instance: LauncherInstance];
-  openDirectory: [];
   browseVersions: [];
 }>();
 
@@ -171,13 +170,6 @@ function save() {
               </div>
             </template>
 
-            <template v-else-if="tab === 'files'">
-              <div class="form-intro">实例目录只包含该实例的存档、截图、资源包和配置。</div>
-              <button type="button" class="secondary-button wide-button" @click="emit('openDirectory')">
-                打开实例目录
-              </button>
-            </template>
-
             <template v-else>
               <label class="field">
                 <span class="field-label">附加游戏参数</span>
@@ -203,7 +195,7 @@ function save() {
             <div v-if="error" class="form-error">{{ error }}</div>
           </div>
 
-          <div v-if="tab !== 'files' && tab !== 'version'" class="drawer-actions">
+          <div v-if="tab !== 'version'" class="drawer-actions">
             <button type="button" class="secondary-button" :disabled="saving" @click="emit('close')">
               取消
             </button>
