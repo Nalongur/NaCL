@@ -66,7 +66,14 @@ pub struct LaunchResult {
 
 pub struct LaunchedGame {
     pub result: LaunchResult,
-    pub child: Child,
+    child: Child,
+    _directory_lock: fs::File,
+}
+
+impl LaunchedGame {
+    pub fn wait(mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait()
+    }
 }
 
 #[derive(Debug)]
@@ -293,10 +300,7 @@ pub fn launch_game(request: LaunchGameRequest) -> Result<LaunchedGame, LaunchErr
             }
         }
     };
-    let instance = instance::list_instances_in(&paths)?
-        .into_iter()
-        .find(|candidate| candidate.id == request.instance_id)
-        .ok_or_else(|| InstanceError::InstanceNotFound(request.instance_id.clone()))?;
+    let instance = instance::find_instance_in(&paths, &request.instance_id)?;
     launch_game_in(&paths, instance, identity)
 }
 
@@ -314,10 +318,7 @@ pub fn launch_preflight_in(
     if !load_or_create_settings(paths)?.compatibility_warnings {
         return Ok(Vec::new());
     }
-    let instance = instance::list_instances_in(paths)?
-        .into_iter()
-        .find(|candidate| candidate.id == instance_id)
-        .ok_or_else(|| InstanceError::InstanceNotFound(instance_id.to_owned()))?;
+    let instance = instance::find_instance_in(paths, instance_id)?;
     let metadata = inspect_launch_plan(paths, &instance)?.metadata;
     let required = metadata
         .java_version
@@ -558,6 +559,7 @@ fn launch_game_in(
     }
     let plan = inspect_launch_plan(paths, &instance)?;
     let game_directory = plan.game_directory;
+    let directory_lock = crate::data::lock_game_directory(&game_directory)?;
     let metadata_id = instance.version_name()?;
     let metadata = plan.metadata;
     let required_java = metadata
@@ -741,7 +743,7 @@ fn launch_game_in(
         started_epoch_ms,
         log_file,
     };
-    Ok(LaunchedGame { result, child })
+    Ok(LaunchedGame { result, child, _directory_lock: directory_lock })
 }
 
 #[cfg(windows)]

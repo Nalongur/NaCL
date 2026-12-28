@@ -23,6 +23,7 @@ pub enum DataError {
     },
     InstallDirectoryBusy,
     InstanceBusy,
+    GameDirectoryBusy,
     InvalidSettingsValue(&'static str),
     SerializeSettings(serde_json::Error),
 }
@@ -57,6 +58,7 @@ impl fmt::Display for DataError {
             ),
             Self::InstallDirectoryBusy => formatter.write_str("游戏目录或缓存已有安装、修复或清理任务，请稍后重试"),
             Self::InstanceBusy => formatter.write_str("该实例正在运行或被其他任务使用，请退出游戏或等待任务结束后重试"),
+            Self::GameDirectoryBusy => formatter.write_str("该游戏目录正在被游戏或内容任务使用，请退出游戏或等待任务结束后重试"),
             Self::InvalidSettingsValue(message) => {
                 write!(formatter, "settings value is invalid: {message}")
             }
@@ -540,6 +542,29 @@ pub fn lock_instance_record(paths: &AppPaths, id: &str) -> DataResult<fs::File> 
     Ok(lock)
 }
 
+/// Different instance records can share a game directory. Use the existing
+/// content lock so older content writers also respect a running game.
+pub fn lock_game_directory(root: &Path) -> DataResult<fs::File> {
+    let directory = root.join(".nacl");
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => return Err(io_error("创建游戏锁目录", &directory, source)),
+    }
+    let metadata = fs::symlink_metadata(&directory)
+        .map_err(|source| io_error("检查游戏锁目录", &directory, source))?;
+    if !metadata.is_dir() || is_reparse(&metadata) {
+        return Err(DataError::InvalidSettingsValue("游戏锁目录必须是普通目录"));
+    }
+    let path = directory.join(".content-task.lock");
+    let lock = open_lock_file(&path)?;
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => DataError::GameDirectoryBusy,
+        fs::TryLockError::Error(source) => io_error("锁定游戏目录", &path, source),
+    })?;
+    Ok(lock)
+}
+
 /// Exclusively reserve both download destinations until installation or cleanup finishes.
 pub fn lock_install_directories(paths: &AppPaths) -> DataResult<Vec<fs::File>> {
     let mut guards = Vec::new();
@@ -582,7 +607,7 @@ fn open_storage_lock(defaults: &AppPaths) -> DataResult<fs::File> {
 fn open_lock_file(path: &Path) -> DataResult<fs::File> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => {
-            return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
+            return Err(DataError::InvalidSettingsValue("锁文件必须是普通文件"));
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -598,7 +623,7 @@ fn open_lock_file(path: &Path) -> DataResult<fs::File> {
     let lock = options.open(path).map_err(|source| io_error("open storage lock", path, source))?;
     let metadata = lock.metadata().map_err(|source| io_error("inspect storage lock", path, source))?;
     if !metadata.is_file() || is_reparse(&metadata) {
-        return Err(DataError::InvalidSettingsValue("存储配置锁必须是普通文件"));
+        return Err(DataError::InvalidSettingsValue("锁文件必须是普通文件"));
     }
     Ok(lock)
 }

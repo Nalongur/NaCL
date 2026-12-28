@@ -155,8 +155,7 @@ async fn launch_game(
             &format!("实例 {instance_id} 已启动，进程 {}", result.process_id),
         );
         std::thread::spawn(move || {
-            let mut child = launched.child;
-            let exit_code = child.wait().ok().and_then(|status| status.code());
+            let exit_code = launched.wait().ok().and_then(|status| status.code());
             let exit = GameExited { instance_id, process_id, started_epoch_ms, exit_code };
             if let Ok(mut running) = processes.lock() {
                 running.finish(&exit);
@@ -1141,44 +1140,12 @@ fn reserve_content_task(state: &ContentTaskState, instance_id: &str, root: &std:
     Ok(tasks)
 }
 
-fn is_reparse(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    { metadata.file_type().is_symlink() }
-}
-
 fn reserve_content_task_locked(active: &mut HashMap<String, ContentTask>, instance_id: &str, root: &std::path::Path) -> Result<(), String> {
     let root = root.canonicalize().map_err(|error| format!("无法读取游戏目录：{error}"))?;
     if active.contains_key(instance_id) || active.values().any(|task| task.root == root) {
         return Err("该游戏目录已有内容任务正在运行".into());
     }
-    let directory = root.join(".nacl");
-    match std::fs::create_dir(&directory) {
-        Ok(()) => {},
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
-        Err(error) => return Err(format!("无法创建内容任务目录：{error}")),
-    }
-    let metadata = std::fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
-    if !metadata.is_dir() || is_reparse(&metadata) { return Err("内容任务目录不是普通目录".into()); }
-    let lock_path = directory.join(".content-task.lock");
-    if let Ok(metadata) = std::fs::symlink_metadata(&lock_path) {
-        if !metadata.is_file() || is_reparse(&metadata) { return Err("内容任务锁不是普通文件".into()); }
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000).share_mode(0x0000_0001 | 0x0000_0002);
-    }
-    let lock = options.open(&lock_path).map_err(|error| format!("无法打开内容任务锁：{error}"))?;
-    let metadata = lock.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() || is_reparse(&metadata) { return Err("内容任务锁不是普通文件".into()); }
-    lock.try_lock().map_err(|error| format!("游戏目录正在被其他内容任务使用：{error}"))?;
+    let lock = launcher_core::data::lock_game_directory(&root).map_err(|error| error.to_string())?;
     active.insert(instance_id.to_string(), ContentTask { root, _lock: lock });
     Ok(())
 }
