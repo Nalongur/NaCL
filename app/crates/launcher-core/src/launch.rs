@@ -120,7 +120,7 @@ impl fmt::Display for LaunchError {
             Self::Data(error) => error.fmt(formatter),
             Self::Instance(error) => error.fmt(formatter),
             Self::MissingProfile => write!(formatter, "请先创建离线档案"),
-            Self::AccountChanged => write!(formatter, "启动账号已变更，请重新打开启动器并确认账号"),
+            Self::AccountChanged => write!(formatter, "账号已变更，请重新打开启动器并确认账号"),
             Self::InvalidUsername => write!(
                 formatter,
                 "离线用户名须为 3–16 位，只能包含英文字母、数字和下划线"
@@ -266,9 +266,13 @@ pub fn load_offline_profile() -> Result<Option<OfflineProfile>, LaunchError> {
     load_offline_profile_in(&paths)
 }
 
-pub fn save_offline_profile(username: String) -> Result<OfflineProfile, LaunchError> {
+pub fn save_offline_profile(username: String, expected_id: Option<&str>) -> Result<OfflineProfile, LaunchError> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
+    let _lock = crate::data::config_lock(&paths, ".offline-profile.lock", "离线档案正在保存，请稍后重试")?;
+    if load_offline_profile_in(&paths)?.as_ref().map(|p| p.uuid.as_str()) != expected_id {
+        return Err(LaunchError::AccountChanged);
+    }
     save_offline_profile_in(&paths, username)
 }
 
@@ -277,12 +281,7 @@ pub fn launch_game(request: LaunchGameRequest) -> Result<LaunchedGame, LaunchErr
     paths.initialize()?;
     let identity = match request.account {
         LaunchAccountKind::Microsoft => {
-            // A different launcher process can switch or sign out while this one has a cached session.
-            let current = auth::load_microsoft_account()?.ok_or(LaunchError::AccountChanged)?;
-            if current.minecraft_id != request.player_id {
-                return Err(LaunchError::AccountChanged);
-            }
-            let online = auth::online_launch_identity()?;
+            let online = auth::online_launch_identity(&request.player_id)?;
             LaunchIdentity {
                 username: online.username,
                 uuid: online.uuid,

@@ -47,8 +47,8 @@ fn get_offline_profile() -> Result<Option<launcher_core::launch::OfflineProfile>
 }
 
 #[tauri::command]
-fn save_offline_profile(username: String) -> Result<launcher_core::launch::OfflineProfile, String> {
-    launcher_core::launch::save_offline_profile(username).map_err(|error| error.to_string())
+fn save_offline_profile(username: String, expected_id: Option<String>) -> Result<launcher_core::launch::OfflineProfile, String> {
+    launcher_core::launch::save_offline_profile(username, expected_id.as_deref()).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -102,8 +102,8 @@ async fn login_microsoft(
 }
 
 #[tauri::command]
-fn logout_microsoft() -> Result<(), String> {
-    launcher_core::auth::logout_microsoft().map_err(|error| error.to_string())?;
+fn logout_microsoft(player_id: String) -> Result<(), String> {
+    launcher_core::auth::logout_microsoft(&player_id).map_err(|error| error.to_string())?;
     let _ = launcher_core::logs::append_launcher_log("info", "已退出 Microsoft 正版账号");
     Ok(())
 }

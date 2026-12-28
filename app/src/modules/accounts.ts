@@ -64,12 +64,14 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
   }
   async function logoutMicrosoft() {
     if (disposed || microsoftLoginState.value !== 'idle' || !microsoftAccount.value) return;
-    if (!await confirm('退出 Microsoft 正版账号并删除本机保存的登录凭据？') || disposed) return;
+    const account = microsoftAccount.value;
+    if (!await confirm(`退出 Microsoft 正版账号 ${account.minecraftName} 并删除本机保存的登录凭据？`)) return;
+    if (disposed || microsoftAccount.value !== account || microsoftLoginState.value !== 'idle') return;
     const generation = ++microsoftGeneration;
     microsoftLoginState.value = 'signing-out';
     microsoftLoginError.value = '';
     try {
-      await invoke('logout_microsoft');
+      await invoke('logout_microsoft', { playerId: account.minecraftId });
       if (disposed || generation !== microsoftGeneration) return;
       microsoftAccount.value = null;
       accountMode.value = 'offline';
@@ -101,7 +103,9 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
     offlineProfileState.value = 'saving';
     offlineProfileError.value = '';
     try {
-      const profile = await invoke<OfflineProfile>('save_offline_profile', { username: offlineUsername.value });
+      const profile = await invoke<OfflineProfile>('save_offline_profile', {
+        username: offlineUsername.value, expectedId: offlineProfile.value?.uuid ?? null,
+      });
       if (disposed || generation !== offlineGeneration) return;
       offlineProfile.value = profile;
       accountMode.value = 'offline';

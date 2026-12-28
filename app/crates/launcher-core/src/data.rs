@@ -1047,15 +1047,17 @@ pub fn update_download_settings(changes: SettingsPatch) -> DataResult<DownloadSe
 }
 
 fn settings_lock(paths: &AppPaths) -> DataResult<fs::File> {
+    config_lock(paths, ".launcher-settings.lock", "启动器设置正在保存，请稍后重试")
+}
+
+pub(crate) fn config_lock(paths: &AppPaths, name: &str, busy: &'static str) -> DataResult<fs::File> {
     fs::create_dir_all(&paths.config_dir)
         .map_err(|source| io_error("create config directory", &paths.config_dir, source))?;
-    let path = paths.config_dir.join(".launcher-settings.lock");
+    let path = paths.config_dir.join(name);
     let lock = open_lock_file(&path)?;
     lock.try_lock().map_err(|error| match error {
-        fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue(
-            "启动器设置正在保存，请稍后重试",
-        ),
-        fs::TryLockError::Error(source) => io_error("lock launcher settings", &path, source),
+        fs::TryLockError::WouldBlock => DataError::InvalidSettingsValue(busy),
+        fs::TryLockError::Error(source) => io_error("lock configuration", &path, source),
     })?;
     Ok(lock)
 }

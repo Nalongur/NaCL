@@ -121,6 +121,7 @@ pub enum AuthError {
     MissingEntitlement,
     MissingMinecraftProfile,
     InvalidStoredAccount,
+    AccountChanged,
     UnsupportedPlatform,
 }
 
@@ -150,6 +151,7 @@ impl fmt::Display for AuthError {
             Self::MissingMinecraftProfile => {
                 write!(formatter, "该账号尚未创建 Minecraft Java Edition 档案")
             }
+            Self::AccountChanged => write!(formatter, "Microsoft 账号已变更，请重新打开启动器并确认账号"),
             Self::InvalidStoredAccount => {
                 write!(formatter, "本地 Microsoft 账号数据无效，请重新登录")
             }
@@ -310,6 +312,7 @@ pub fn complete_microsoft_login(
     let (account, cached) = authenticate_minecraft(&client, &token.access_token)?;
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
+    let _lock = microsoft_lock(&paths)?;
     save_refresh_token(&paths, refresh_token.as_bytes())?;
     save_account(&paths, &account)?;
     *session_cache()
@@ -321,8 +324,12 @@ pub fn complete_microsoft_login(
 pub fn load_microsoft_account() -> Result<Option<MicrosoftAccount>, AuthError> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
-    let path = account_path(&paths);
-    if !path.is_file() || !refresh_token_path(&paths).is_file() {
+    read_account(&paths)
+}
+
+fn read_account(paths: &AppPaths) -> Result<Option<MicrosoftAccount>, AuthError> {
+    let path = account_path(paths);
+    if !path.is_file() || !refresh_token_path(paths).is_file() {
         return Ok(None);
     }
     let contents = fs::read_to_string(&path).map_err(|source| AuthError::Io {
@@ -340,8 +347,21 @@ pub fn load_microsoft_account() -> Result<Option<MicrosoftAccount>, AuthError> {
     Ok(Some(account))
 }
 
-pub fn logout_microsoft() -> Result<(), AuthError> {
+fn microsoft_lock(paths: &AppPaths) -> Result<fs::File, DataError> {
+    crate::data::config_lock(paths, ".microsoft-account.lock", "Microsoft 账号正在更新，请稍后重试")
+}
+
+fn lock_selected_account(paths: &AppPaths, player_id: &str) -> Result<fs::File, AuthError> {
+    let lock = microsoft_lock(paths)?;
+    if !read_account(paths)?.is_some_and(|account| account.minecraft_id == player_id) {
+        return Err(AuthError::AccountChanged);
+    }
+    Ok(lock)
+}
+
+pub fn logout_microsoft(player_id: &str) -> Result<(), AuthError> {
     let paths = AppPaths::resolve()?;
+    let _lock = lock_selected_account(&paths, player_id)?;
     for path in [account_path(&paths), refresh_token_path(&paths)] {
         if path.is_file() {
             fs::remove_file(&path).map_err(|source| AuthError::Io {
@@ -356,7 +376,9 @@ pub fn logout_microsoft() -> Result<(), AuthError> {
     Ok(())
 }
 
-pub fn online_launch_identity() -> Result<OnlineLaunchIdentity, AuthError> {
+pub fn online_launch_identity(player_id: &str) -> Result<OnlineLaunchIdentity, AuthError> {
+    let paths = AppPaths::resolve()?;
+    let _lock = lock_selected_account(&paths, player_id)?;
     let now = now_epoch_seconds();
     if let Some(cached) = session_cache()
         .lock()
@@ -368,8 +390,6 @@ pub fn online_launch_identity() -> Result<OnlineLaunchIdentity, AuthError> {
         return Ok(cached.identity);
     }
 
-    let paths = AppPaths::resolve()?;
-    paths.initialize()?;
     let encrypted = fs::read(refresh_token_path(&paths)).map_err(|source| AuthError::Io {
         action: "读取 Microsoft 登录凭据",
         source,

@@ -69,31 +69,40 @@ test('a login that completes after disposal cannot change the selected identity'
 });
 
 test('an offline profile write failure preserves the last saved identity', async () => {
-  const accounts = createAccounts(async command => {
-    if (command === 'get_offline_profile') return { username: 'Previous' };
+  let request;
+  const accounts = createAccounts(async (command, args) => {
+    if (command === 'get_offline_profile') return { username: 'Previous', uuid: 'previous-id' };
+    request = args;
     throw 'cannot write';
   }, () => true);
   await accounts.loadOfflineProfile();
   accounts.openOfflineEditor();
-  accounts.offlineUsername.value = 'New name';
+  accounts.offlineUsername.value = 'NewName';
   await accounts.saveOfflineProfile();
+  assert.deepEqual(request, { username: 'NewName', expectedId: 'previous-id' });
   assert.equal(accounts.offlineProfile.value.username, 'Previous');
   assert.equal(accounts.offlineEditorOpen.value, true);
   assert.equal(accounts.offlineProfileError.value, 'cannot write');
 });
 
-test('logout waits for confirmation and keeps the account on cancellation', async () => {
+test('logout only removes the player named in the confirmed prompt', async () => {
   const calls = [];
-  let answer;
-  const accounts = createAccounts(async command => {
-    calls.push(command);
-    return { minecraftName: 'Test player', skins: [], capes: [] };
-  }, () => new Promise(resolve => { answer = resolve; }));
+  let answer, prompt;
+  const accounts = createAccounts(async (command, args) => {
+    if (command === 'logout_microsoft') calls.push(args.playerId);
+    return { minecraftName: 'TestPlayer', minecraftId: 'player-id', skins: [], capes: [] };
+  }, message => new Promise(resolve => { prompt = message; answer = resolve; }));
   await accounts.loadMicrosoftAccount();
   const pending = accounts.logoutMicrosoft();
-  assert.deepEqual(calls, ['get_microsoft_account']);
+  assert.match(prompt, /TestPlayer/);
+  assert.deepEqual(calls, []);
   answer(false);
   await pending;
-  assert.deepEqual(calls, ['get_microsoft_account']);
-  assert.equal(accounts.microsoftAccount.value.minecraftName, 'Test player');
+  assert.deepEqual(calls, []);
+  assert.equal(accounts.microsoftAccount.value.minecraftName, 'TestPlayer');
+  const confirmed = accounts.logoutMicrosoft();
+  answer(true);
+  await confirmed;
+  assert.deepEqual(calls, ['player-id']);
+  assert.equal(accounts.microsoftAccount.value, null);
 });
