@@ -6,6 +6,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 批量操作仅选择当前可见的托管文件，部分操作失败后刷新各项的实际状态。
+- 整合包内的模组显示自身名称和版本，资源包不再误用整合包版本。兼容 Fabric 模组描述中的直接换行，已安装实例无需重装。
 - 切换整合包时清除上一项目的版本，避免网络中断后装错包。版本选项显示适用的 Minecraft 版本，缺少可安装文件时给出提示。
 - 整合包下载显示实时速度、连接数和缓存命中，同一阶段累计各文件的下载量。分片写入后先更新进度再等待限速。
 - 整合包下载、校验和解压完成后再创建实例。中途取消或失败后重试可复用已校验文件，安装成功后自动清理临时副本。
@@ -27,6 +29,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Limit batch selection to visible managed files and refresh their status after partial failures.
+- Show individual mod names and versions in existing and new modpacks. Read Fabric descriptions with literal line breaks and stop labeling resource packs with the modpack release.
 - Clear the previous modpack selection if loading another project fails. Show supported Minecraft versions and explain when no installable archive is available.
 - Show live modpack download progress, speed and cache hits. Count bytes across files in the current stage and report segment writes before rate limiting.
 - Prepare modpack downloads and overrides before creating the instance. Reuse verified temporary files on retry and remove them after a successful installation.
