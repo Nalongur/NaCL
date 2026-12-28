@@ -735,7 +735,11 @@ async function saveInstance(instance: LauncherInstance) {
   instanceSaveState.value = "saving";
   instanceSaveError.value = "";
   try {
-    const updated = await invoke<LauncherInstance>("update_instance", { location: instanceLocation.value, instance });
+    const updated = await invoke<LauncherInstance>("update_instance", {
+      location: instanceLocation.value,
+      original: selectedInstance.value,
+      instance,
+    });
     instances.value = instances.value
       .map((candidate) => (candidate.id === updated.id ? updated : candidate))
       .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));

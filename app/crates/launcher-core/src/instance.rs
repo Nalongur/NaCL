@@ -205,6 +205,7 @@ pub enum InstanceError {
     Data(DataError),
     InvalidName,
     InvalidGameVersion,
+    InvertedMemoryRange(MemorySettings),
     Io {
         action: &'static str,
         path: PathBuf,
@@ -229,6 +230,11 @@ impl fmt::Display for InstanceError {
             Self::InvalidGameVersion => {
                 write!(formatter, "游戏版本标识为空或包含不支持的字符")
             }
+            Self::InvertedMemoryRange(memory) => write!(
+                formatter,
+                "最小内存（{} MB）不能超过最大内存（{} MB），请调整后再保存",
+                memory.minimum_mb, memory.maximum_mb
+            ),
             Self::Io {
                 action,
                 path,
@@ -1019,19 +1025,59 @@ pub fn update_instance_in(
     paths: &AppPaths,
     instance: InstanceConfig,
 ) -> InstanceResult<InstanceConfig> {
-    validate_instance(&instance)?;
-    let instance_dir = paths.instances_dir.join(&instance.id);
-    let config_path = instance_dir.join("instance.json");
-    if !instance_dir.is_dir() || !config_path.is_file() {
-        return Err(InstanceError::InstanceNotFound(instance.id));
-    }
+    let current = current_for_update(paths, &instance)?;
+    write_update(paths, instance, current)
+}
 
+fn current_for_update(paths: &AppPaths, instance: &InstanceConfig) -> InstanceResult<InstanceConfig> {
     let current = find_instance_in(paths, &instance.id)?;
-    if instance.version_directory != current.version_directory || instance.can_rollback != current.can_rollback
-        || instance.source != current.source || instance.game_directory_mode != current.game_directory_mode {
+    if instance.version_directory != current.version_directory
+        || instance.can_rollback != current.can_rollback
+        || instance.source != current.source
+        || instance.game_directory_mode != current.game_directory_mode
+    {
         return Err(InstanceError::InvalidInstanceValue("实例路径已变化，请重新加载实例"));
     }
-    persist_instance_config(&instance_dir, &config_path, &instance)?;
+    Ok(current)
+}
+
+/// The desktop caller holds the instance lease until the merged record is persisted.
+pub fn save_instance_settings_in(
+    paths: &AppPaths,
+    original: &InstanceConfig,
+    draft: InstanceConfig,
+) -> InstanceResult<InstanceConfig> {
+    if original.id != draft.id {
+        return Err(InstanceError::InvalidInstanceValue("当前实例已变化，请重新打开设置"));
+    }
+    let current = current_for_update(paths, original)?;
+    let mut merged = current.clone();
+    // Only fields owned by the editor may be replayed. Java mode and path form one choice.
+    macro_rules! apply_edits {
+        ($($field:ident $(.$part:ident)?),+) => {
+            $(if draft.$field$(.$part)? != original.$field$(.$part)? {
+                merged.$field$(.$part)? = draft.$field$(.$part)?;
+            })+
+        };
+    }
+    apply_edits!(
+        name, java, memory.minimum_mb, memory.maximum_mb,
+        display.mode, display.width, display.height,
+        advanced.jvm_arguments, advanced.game_arguments, advanced.debug_logging
+    );
+    write_update(paths, merged, current)
+}
+
+fn write_update(
+    paths: &AppPaths,
+    instance: InstanceConfig,
+    current: InstanceConfig,
+) -> InstanceResult<InstanceConfig> {
+    validate_instance(&instance)?;
+    if instance != current {
+        let dir = paths.instances_dir.join(&instance.id);
+        persist_instance_config(&dir, &dir.join("instance.json"), &instance)?;
+    }
     Ok(instance)
 }
 
@@ -1312,10 +1358,10 @@ fn validate_instance(instance: &InstanceConfig) -> InstanceResult<()> {
     {
         return Err(InstanceError::InvalidGameVersion);
     }
-    if instance.memory.minimum_mb < 512
-        || instance.memory.maximum_mb > 32768
-        || instance.memory.minimum_mb > instance.memory.maximum_mb
-    {
+    if instance.memory.minimum_mb > instance.memory.maximum_mb {
+        return Err(InstanceError::InvertedMemoryRange(instance.memory));
+    }
+    if instance.memory.minimum_mb < 512 || instance.memory.maximum_mb > 32768 {
         return Err(InstanceError::InvalidInstanceValue(
             "内存范围必须在 512–32768 MB 之间",
         ));
@@ -1943,12 +1989,30 @@ mod tests {
             },
         )
         .expect("instance should be created");
+        let original = instance.clone();
         instance.memory.maximum_mb = 6144;
         instance.display.width = 1600;
         instance.advanced.debug_logging = true;
 
         let updated = update_instance_in(&paths, instance.clone()).expect("instance should update");
         assert_eq!(updated, instance);
+        let mut draft = original.clone();
+        draft.display.height = 900;
+        draft.advanced.jvm_arguments = "-Dexample=true".into();
+        let merged = super::save_instance_settings_in(&paths, &original, draft).unwrap();
+        instance.display.height = 900;
+        instance.advanced.jvm_arguments = "-Dexample=true".into();
+        assert_eq!(merged, instance);
+
+        // Both edits are valid alone, but the new minimum exceeds the newer maximum.
+        let mut stale = merged.clone();
+        stale.memory.minimum_mb = 4096;
+        instance.memory.maximum_mb = 3072;
+        super::save_instance_settings_in(&paths, &merged, instance.clone()).unwrap();
+        assert!(matches!(
+            super::save_instance_settings_in(&paths, &merged, stale),
+            Err(super::InstanceError::InvertedMemoryRange(_))
+        ));
         assert_eq!(
             list_instances_in(&paths)
                 .expect("instance should reload")

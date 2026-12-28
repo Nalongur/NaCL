@@ -301,10 +301,12 @@ fn select_instance(
 #[tauri::command]
 fn update_instance(
     location: InstanceLocation,
+    original: launcher_core::instance::InstanceConfig,
     instance: launcher_core::instance::InstanceConfig,
 ) -> Result<launcher_core::instance::InstanceConfig, String> {
     let (_storage, paths) = location.reserve(&instance.id)?;
-    launcher_core::instance::update_instance_in(&paths, instance).map_err(|error| error.to_string())
+    launcher_core::instance::save_instance_settings_in(&paths, &original, instance)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
