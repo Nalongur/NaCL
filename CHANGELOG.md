@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 实例恢复后再次移入回收区，先前的彻底删除确认会失效。旧窗口会刷新回收区，需重新核对并确认才能删除。
 - 新建、复制和迁移实例时会避开回收区保留的版本目录，避免同名实例占用原实例的恢复位置。版本目录与实例名称不同时，侧栏、回收区和删除确认框会显示目录名。
 - 旧窗口保存离线档案或退出 Microsoft 账号前会核对当前玩家，避免覆盖或删除另一窗口刚切换到的档案。退出确认框会显示对应的玩家名。
 - 游戏启动前会核对所选玩家 ID。其他窗口切换账号或修改离线档案后，旧窗口会提示重新打开启动器确认账号，避免用另一名玩家的身份启动。
@@ -60,6 +61,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Restoring and recycling an instance invalidates earlier permanent deletion confirmations. The launcher refreshes the recycle list and requires a new confirmation.
 - Creating, copying or migrating an instance now leaves recycled instances' version directories available for restoration. When a directory differs from the instance name, the sidebar, recycle area and deletion prompts show it.
 - Saving an offline profile and signing out of Microsoft now check the selected player to avoid overwriting or removing a different profile from another window. The sign-out prompt includes the player name.
 - Launch now checks the selected player ID. If another window changes the account or offline profile, reopen the launcher to confirm the player before starting the game.

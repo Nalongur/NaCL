@@ -354,9 +354,9 @@ fn delete_instance(
 #[tauri::command]
 fn list_deleted_instances(
     location: InstanceLocation,
-) -> Result<Vec<launcher_core::instance::InstanceConfig>, String> {
+) -> Result<Vec<launcher_core::instance::RecycledInstance>, String> {
     let (_storage, paths) = location.resolve()?;
-    launcher_core::instance::list_deleted_instances_in(&paths).map_err(|error| error.to_string())
+    launcher_core::instance::recycle_entries_in(&paths).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -372,9 +372,10 @@ fn restore_instance(
 fn permanently_delete_instance(
     location: InstanceLocation,
     instance_id: String,
+    recycle_id: String,
 ) -> Result<(), String> {
     let (_storage, paths) = location.reserve(&instance_id)?;
-    launcher_core::instance::permanently_delete_instance_in(&paths, &instance_id)
+    launcher_core::instance::permanently_delete_instance_in(&paths, &instance_id, &recycle_id)
         .map_err(|error| error.to_string())
 }
 

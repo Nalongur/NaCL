@@ -364,10 +364,10 @@ pub fn delete_instance(instance_id: String) -> InstanceResult<LauncherSettings> 
     delete_instance_in(&paths, &instance_id)
 }
 
-pub fn list_deleted_instances() -> InstanceResult<Vec<InstanceConfig>> {
+pub fn list_deleted_instances() -> InstanceResult<Vec<RecycledInstance>> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
-    list_deleted_instances_in(&paths)
+    recycle_entries_in(&paths)
 }
 
 pub fn restore_instance(instance_id: String) -> InstanceResult<InstanceConfig> {
@@ -376,14 +376,45 @@ pub fn restore_instance(instance_id: String) -> InstanceResult<InstanceConfig> {
     restore_instance_in(&paths, &instance_id)
 }
 
-pub fn permanently_delete_instance(instance_id: String) -> InstanceResult<()> {
+pub fn permanently_delete_instance(instance_id: String, recycle_id: String) -> InstanceResult<()> {
     let paths = AppPaths::resolve()?;
     paths.initialize()?;
-    permanently_delete_instance_in(&paths, &instance_id)
+    let _record = crate::data::lock_instance_record(&paths, &instance_id)?;
+    permanently_delete_instance_in(&paths, &instance_id, &recycle_id)
 }
 
 fn deleted_instances_dir(paths: &AppPaths) -> PathBuf {
     paths.instances_dir.join(".deleted")
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycledInstance {
+    #[serde(flatten)]
+    pub instance: InstanceConfig,
+    pub recycle_id: String,
+}
+
+const RECYCLE_MARKER: &str = ".recycle-id";
+
+fn recycle_id(directory: &Path) -> InstanceResult<String> {
+    let path = directory.join(RECYCLE_MARKER);
+    match fs::symlink_metadata(&path) {
+        // Records parked by older versions have no marker until recycled again.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok("legacy".into()),
+        Err(e) => Err(io_error("读取回收标识", &path, e)),
+        Ok(m) if m.is_file() && !is_link(&m) && m.len() == 32 =>
+            fs::read_to_string(&path).map_err(|e| io_error("读取回收标识", &path, e)),
+        _ => Err(InstanceError::InvalidInstanceValue("回收标识无效")),
+    }
+}
+
+pub fn recycle_entries_in(paths: &AppPaths) -> InstanceResult<Vec<RecycledInstance>> {
+    let deleted = deleted_instances_dir(paths);
+    list_deleted_instances_in(paths)?.into_iter().map(|instance| {
+        let recycle_id = recycle_id(&deleted.join(&instance.id))?;
+        Ok(RecycledInstance { instance, recycle_id })
+    }).collect()
 }
 
 fn verify_deleted_instances_dir(paths: &AppPaths, deleted_dir: &Path) -> InstanceResult<()> {
@@ -1203,6 +1234,8 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     // The launcher's separate record lock remains held across the entire move.
     #[cfg(windows)]
     drop(_sessions);
+    // The instance ID survives a restore. A previous confirmation must not erase a later save.
+    write_atomically(&instance_dir.join(RECYCLE_MARKER), Uuid::new_v4().simple().to_string().as_bytes())?;
     let parked = instance_dir.join(".shared-game");
     if let Some(game) = &shared_game {
         move_directory(game, &parked, "移出共享游戏目录")?;
@@ -1255,7 +1288,7 @@ pub fn restore_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResul
     Ok(instance)
 }
 
-pub fn permanently_delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult<()> {
+pub fn permanently_delete_instance_in(paths: &AppPaths, instance_id: &str, expected_recycle_id: &str) -> InstanceResult<()> {
     if !list_deleted_instances_in(paths)?
         .iter()
         .any(|instance| instance.id == instance_id)
@@ -1263,6 +1296,9 @@ pub fn permanently_delete_instance_in(paths: &AppPaths, instance_id: &str) -> In
         return Err(InstanceError::InstanceNotFound(instance_id.to_owned()));
     }
     let source = deleted_instances_dir(paths).join(instance_id);
+    if recycle_id(&source)? != expected_recycle_id {
+        return Err(InstanceError::InvalidInstanceValue("该实例已重新移入回收区，请核对后重新确认删除"));
+    }
     fs::remove_dir_all(&source)
         .map_err(|source_error| io_error("彻底删除实例", &source, source_error))
 }
@@ -2069,6 +2105,7 @@ mod tests {
 
         let deleted = list_deleted_instances_in(&paths).expect("deleted instances should list");
         assert_eq!(deleted, vec![duplicate.clone()]);
+        let previous = super::recycle_entries_in(&paths).unwrap().remove(0);
         assert_eq!(
             fs::read_to_string(
                 paths
@@ -2098,7 +2135,9 @@ mod tests {
             .is_file());
 
         delete_instance_in(&paths, &duplicate.id).expect("restored instance should be deleted");
-        permanently_delete_instance_in(&paths, &duplicate.id)
+        assert!(permanently_delete_instance_in(&paths, &duplicate.id, &previous.recycle_id).is_err());
+        let current = super::recycle_entries_in(&paths).unwrap().remove(0);
+        permanently_delete_instance_in(&paths, &duplicate.id, &current.recycle_id)
             .expect("deleted instance should be permanently removed");
         assert_eq!(fs::read_to_string(new_options).unwrap(), "lang:fr_fr\n");
         assert!(!paths

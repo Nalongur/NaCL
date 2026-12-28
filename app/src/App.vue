@@ -189,7 +189,8 @@ const storageRecovery = createStorageRecovery({
 });
 const { configuration: recoveryConfiguration, busy: recoveryBusy, error: recoveryError, saved: recoverySaved } = storageRecovery;
 const instances = ref<LauncherInstance[]>([]);
-const deletedInstances = ref<LauncherInstance[]>([]);
+type RecycledInstance = LauncherInstance & { recycleId: string };
+const deletedInstances = ref<RecycledInstance[]>([]);
 const deletedInstancesError = ref("");
 const deletedInstancesBusy = ref(false);
 const showDeletedInstances = ref(false);
@@ -1077,9 +1078,7 @@ async function deleteSelectedInstance() {
     instances.value = instances.value.filter((candidate) => candidate.id !== instance.id);
     launcherSettings.value = settings;
     selectedInstanceId.value = settings.rememberLastInstance ? settings.selectedInstanceId : instances.value[0]?.id ?? null;
-    deletedInstances.value = [...deletedInstances.value, instance].sort((left, right) =>
-      left.name.localeCompare(right.name, "zh-CN"),
-    );
+    await loadDeletedInstances();
     showDeletedInstances.value = true;
   } catch (error) {
     instanceSaveError.value = typeof error === "string" ? error : "删除实例失败";
@@ -1126,9 +1125,10 @@ async function permanentlyDeleteInstance(instanceId: string) {
       ? `彻底删除${instanceTarget(instance)}的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
       : `彻底删除${instanceTarget(instance)}及其存档？此操作无法撤销。`)) return;
     if (disposed || location !== instanceLocation.value || !deletedInstances.value.includes(instance)) return;
-    await invoke("permanently_delete_instance", { location, instanceId });
+    await invoke("permanently_delete_instance", { location, instanceId, recycleId: instance.recycleId });
     deletedInstances.value = deletedInstances.value.filter((item) => item.id !== instanceId);
   } catch (error) {
+    await loadDeletedInstances();
     deletedInstancesError.value = typeof error === "string" ? error : "彻底删除实例失败";
   } finally {
     deletedInstancesBusy.value = false;
@@ -1364,7 +1364,7 @@ async function loadInstances() {
 async function loadDeletedInstances() {
   const location = instanceLocation.value;
   try {
-    const list = await invoke<LauncherInstance[]>("list_deleted_instances", { location });
+    const list = await invoke<RecycledInstance[]>("list_deleted_instances", { location });
     if (disposed || location !== instanceLocation.value) return;
     deletedInstances.value = list;
     deletedInstancesError.value = "";
