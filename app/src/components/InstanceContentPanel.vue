@@ -17,10 +17,15 @@ const browserOpen = ref(false);
 const activeKind = ref<ManagedContent["kind"]>("mod");
 const actionItemId = ref<string | null>(null);
 const updates = ref<Record<string, ContentUpdate>>({});
-const updateState = ref<"idle" | "checking">("idle");
+const updateState = ref<"idle" | "checking" | "checked">("idle");
+const linkedIds = computed(() => new Set(items.value
+  .filter(item => item.managed && item.projectId && item.versionId)
+  .map(item => item.id)));
 const query = ref("");
 const issuesOnly = ref(false);
 const selectedIds = ref<string[]>([]);
+const selectedForUpdate = computed(() => selectedIds.value.filter(id =>
+  updateState.value === "checked" ? updates.value[id] : linkedIds.value.has(id)));
 const batchState = ref<"idle" | "enable" | "disable" | "update" | "remove">("idle");
 const worlds = ref<WorldInfo[]>([]);
 const selectedWorld = ref("");
@@ -131,14 +136,18 @@ async function importLocal() {
 }
 
 async function checkUpdates() {
+  const checkedItems = items.value;
   updateState.value = "checking";
+  updates.value = {};
   error.value = "";
   try {
     const result = await invoke<ContentUpdate[]>("check_content_updates", { location, instanceId: props.instance.id });
+    if (items.value !== checkedItems) return;
     updates.value = Object.fromEntries(result.map((update) => [update.itemId, update]));
+    updateState.value = "checked";
   } catch (reason) {
+    if (items.value !== checkedItems) return;
     error.value = typeof reason === "string" ? reason : "无法检查内容更新";
-  } finally {
     updateState.value = "idle";
   }
 }
@@ -158,7 +167,6 @@ async function installUpdate(item: ManagedContent) {
         worldName: item.worldName,
       },
     });
-    delete updates.value[item.id];
   } catch (reason) {
     error.value = typeof reason === "string" ? reason : "内容更新失败";
   } finally {
@@ -167,7 +175,8 @@ async function installUpdate(item: ManagedContent) {
 }
 
 async function runBatch(action: "enable" | "disable" | "update" | "remove") {
-  const request = { instanceId: props.instance.id, itemIds: [...selectedIds.value] };
+  const itemIds = action === "update" ? selectedForUpdate.value : selectedIds.value;
+  const request = { instanceId: props.instance.id, itemIds: [...itemIds] };
   if (request.itemIds.length === 0) return;
   if (action === "remove" && !await confirm(`移除选中的 ${request.itemIds.length} 项？文件会先移入 NaCL 回收目录。`)) return;
   batchState.value = action;
@@ -175,7 +184,6 @@ async function runBatch(action: "enable" | "disable" | "update" | "remove") {
   try {
     if (action === "update") {
       items.value = await invoke<ManagedContent[]>("update_content_batch", { location, request });
-      await checkUpdates();
     } else if (action === "remove") {
       items.value = await invoke<ManagedContent[]>("remove_content_batch", { location, request });
     } else {
@@ -195,6 +203,7 @@ async function runBatch(action: "enable" | "disable" | "update" | "remove") {
   }
 }
 
+watch(items, () => { updates.value = {}; updateState.value = "idle"; });
 watch(() => props.instance.id, () => { selectedIds.value = []; void load(); }, { immediate: true });
 watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
 </script>
@@ -214,7 +223,7 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
         </button>
       </div>
       <div class="managed-content-actions">
-        <button class="setting-action" type="button" :disabled="updateState === 'checking'" @click="checkUpdates">
+        <button class="setting-action" type="button" :disabled="!linkedIds.size || updateState === 'checking'" @click="checkUpdates">
           {{ updateState === "checking" ? "检查中…" : "检查更新" }}
         </button>
         <button class="setting-action" type="button" :disabled="actionItemId === 'import' || (activeKind === 'datapack' && !selectedWorld)" @click="importLocal">导入本地</button>
@@ -222,6 +231,10 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
       </div>
     </div>
 
+    <div v-if="state === 'ready' && items.length && !linkedIds.size" class="setting-description">没有关联 Modrinth 项目和版本的文件，无法检查更新。</div>
+    <div v-else-if="updateState === 'checked'" class="setting-description" role="status">
+      已检查 {{ linkedIds.size }} 项，发现 {{ Object.keys(updates).length }} 项可更新。
+    </div>
     <div class="filter-toolbar">
       <select v-if="activeKind === 'datapack'" v-model="selectedWorld" class="world-select">
         <option v-for="world in worlds" :key="world.name" :value="world.name">{{ world.name }} · {{ world.datapackCount }} 个数据包</option>
@@ -237,7 +250,9 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
       <span>已选择 {{ selectedIds.length }} 项</span>
       <button class="setting-action" type="button" :disabled="batchState !== 'idle'" @click="runBatch('enable')">批量启用</button>
       <button class="setting-action" type="button" :disabled="batchState !== 'idle'" @click="runBatch('disable')">批量禁用</button>
-      <button class="setting-action" type="button" :disabled="batchState !== 'idle'" @click="runBatch('update')">批量更新</button>
+      <button class="setting-action" type="button" :disabled="batchState !== 'idle' || !selectedForUpdate.length" @click="runBatch('update')">
+        批量更新{{ selectedForUpdate.length && selectedForUpdate.length !== selectedIds.length ? '（' + selectedForUpdate.length + ' 项）' : '' }}
+      </button>
       <button class="setting-action danger-action" type="button" :disabled="batchState !== 'idle'" @click="runBatch('remove')">批量移除</button>
     </div>
 

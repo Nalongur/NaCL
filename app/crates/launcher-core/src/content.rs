@@ -755,11 +755,7 @@ fn updates_for(
             continue;
         };
         let versions = lookup(project_id, item.kind)?;
-        let latest = versions
-            .iter()
-            .find(|version| version.version_type == "release")
-            .or_else(|| versions.first());
-        if let Some(latest) = latest.filter(|latest| &latest.id != current_version_id) {
+        if let Some(latest) = newer_version(&versions, current_version_id) {
             updates.push(ContentUpdate {
                 item_id: item.id.clone(),
                 version_id: latest.id.clone(),
@@ -768,6 +764,21 @@ fn updates_for(
         }
     }
     Ok(updates)
+}
+
+fn newer_version<'a>(versions: &'a [ContentVersion], installed: &str) -> Option<&'a ContentVersion> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+    let published = |v: &ContentVersion| OffsetDateTime::parse(&v.date_published, &Rfc3339).ok();
+    let current = versions.iter().find(|v| v.id == installed)?;
+    let since = published(current)?;
+    versions
+        .iter()
+        .filter(|v| v.version_type == "release" || v.version_type == current.version_type)
+        .filter_map(|v| Some((v, published(v)?)))
+        .filter(|(_, date)| *date > since)
+        .max_by_key(|(v, date)| (v.version_type == "release", *date))
+        .map(|(v, _)| v)
 }
 
 pub fn install_modpack_controlled<F, C>(
@@ -3032,7 +3043,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_queries_only_selected_managed_projects() {
+    fn batch_updates_only_selected_projects_with_newer_releases() {
         let mut manifest = ContentManifest::default();
         for index in 0..200 {
             manifest.items.push(serde_json::from_value(serde_json::json!({
@@ -3045,9 +3056,23 @@ mod tests {
         let mut calls = Vec::new();
         let mut lookup = |project: &str, _| {
             calls.push(project.to_owned());
-            Ok(Vec::new())
+            let mut installed = fixture_version(project, "old", &[]);
+            installed.version_type = "beta".into();
+            installed.date_published = "2026-01-02T00:00:00Z".into();
+            let mut release = fixture_version(project, "stable", &[]);
+            release.date_published = "2026-01-01T12:00:00Z".into();
+            let mut newer = fixture_version(project, "new", &[]);
+            newer.date_published = "2026-01-02T00:00:01Z".into();
+            Ok(match project {
+                "p3" => vec![release, installed],
+                "p91" => vec![release, installed, newer],
+                _ => vec![],
+            })
         };
-        super::updates_for(&manifest, Some(&selected), &mut lookup).unwrap();
+        let updates = super::updates_for(&manifest, Some(&selected), &mut lookup).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].item_id, "91");
+        assert_eq!(updates[0].version_id, "new");
         super::updates_for(&manifest, None, &mut lookup).unwrap();
         assert_eq!(&calls[..2], ["p3", "p91"]);
         assert_eq!(calls.len(), 2 + 199);
