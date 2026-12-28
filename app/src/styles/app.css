@@ -539,7 +539,7 @@ button:focus-visible {
   transform: translate3d(0, 7px, 0);
 }
 
-.page-leave-to {
+.page-leave-active {
   opacity: 0;
   transform: translate3d(0, -4px, 0);
 }

@@ -596,6 +596,12 @@ function formatArchitecture(architecture?: string) {
   return architecture;
 }
 
+// Wait for the outgoing page itself, never for progress indicators inside it.
+async function leavePage(page: Element, done: () => void) {
+  await Promise.allSettled(page.getAnimations().map(animation => animation.finished));
+  done();
+}
+
 function setPage(page: Page) {
   currentPage.value = page;
   if (page !== "instances") showDeletedInstances.value = false;
@@ -1598,7 +1604,7 @@ watch(
       <div v-if="storagePathError && currentPage !== 'settings'" class="inline-error" role="alert">{{ storagePathError }}</div>
       <div v-if="launchWarning && (currentPage === 'home' || currentPage === 'instances')" class="muted-note" role="status">{{ launchWarning }}</div>
       <div v-if="updateCheckError && currentPage === 'settings' && settingsSection === 'general'" class="muted-note">{{ updateCheckError }}</div>
-      <Transition name="page" mode="out-in">
+      <Transition name="page" mode="out-in" @leave="leavePage">
       <section v-if="currentPage === 'home'" key="home" class="content home-page">
         <div class="content-head">
           <div>
