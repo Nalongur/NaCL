@@ -604,7 +604,7 @@ fn open_storage_lock(defaults: &AppPaths) -> DataResult<fs::File> {
     open_lock_file(&defaults.config_dir.join(".storage-paths.lock"))
 }
 
-fn open_lock_file(path: &Path) -> DataResult<fs::File> {
+pub(crate) fn open_lock_file(path: &Path) -> DataResult<fs::File> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => {
             return Err(DataError::InvalidSettingsValue("锁文件必须是普通文件"));

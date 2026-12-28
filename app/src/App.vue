@@ -364,6 +364,11 @@ function openDownloadContentBrowser(kind: Exclude<ContentKind, "modpack">) {
   downloadContentBrowserOpen.value = true;
 }
 
+function instanceTarget(instance: LauncherInstance) {
+  const folder = instance.versionDirectory;
+  return folder && folder !== instance.name ? `“${instance.name}”（版本目录：${folder}）` : `“${instance.name}”`;
+}
+
 function instanceVersionLabel(instance: LauncherInstance) {
   if (instance.loader.kind === "vanilla") return instance.gameVersion;
   const loaderNames: Record<LoaderKind, string> = {
@@ -1059,8 +1064,8 @@ async function deleteSelectedInstance() {
   instanceSaveState.value = "saving";
   try {
     if (!await confirm(instance.source === "external"
-      ? `移除“${instance.name}”的 NaCL 记录？原版本文件、存档和 PCL 配置会保留。`
-      : `将实例“${instance.name}”及其存档移到回收区？共享目录中的 PCL 版本也会移出。`)) return;
+      ? `移除${instanceTarget(instance)}的 NaCL 记录？原版本文件、存档和 PCL 配置会保留。`
+      : `将实例${instanceTarget(instance)}及其存档移到回收区？恢复前，游戏目录中将无法使用该实例。`)) return;
     if (disposed || location !== instanceLocation.value || selectedInstance.value !== instance) return;
     if (launchState.value !== "idle" && launchedInstanceId.value === instance.id) {
       instanceSaveError.value = "游戏正在运行，无法移动此实例到回收区";
@@ -1118,8 +1123,8 @@ async function permanentlyDeleteInstance(instanceId: string) {
   deletedInstancesError.value = "";
   try {
     if (!await confirm(instance.source === "external"
-      ? `彻底删除“${instance.name}”的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
-      : `彻底删除“${instance.name}”及其存档？此操作无法撤销。`)) return;
+      ? `彻底删除${instanceTarget(instance)}的 NaCL 记录？原游戏文件和存档不会删除。此记录操作无法撤销。`
+      : `彻底删除${instanceTarget(instance)}及其存档？此操作无法撤销。`)) return;
     if (disposed || location !== instanceLocation.value || !deletedInstances.value.includes(instance)) return;
     await invoke("permanently_delete_instance", { location, instanceId });
     deletedInstances.value = deletedInstances.value.filter((item) => item.id !== instanceId);
@@ -1528,6 +1533,7 @@ watch(
             v-for="instance in instances"
             :key="instance.id"
             class="instance-item"
+            :title="instanceTarget(instance)"
             :class="{ active: !showDeletedInstances && instance.id === selectedInstance?.id }"
             @click="selectInstance(instance)"
             @contextmenu.prevent="showInstanceMenu($event, instance)"
@@ -1537,7 +1543,7 @@ watch(
             <span class="instance-mark"><FlatIcon name="instances" /></span>
             <span class="instance-copy">
               <span class="instance-name">{{ instance.name }}</span>
-              <span class="instance-version">Java Edition · {{ instanceVersionLabel(instance) }}</span>
+              <span class="instance-version">{{ instance.versionDirectory && instance.versionDirectory !== instance.name ? instance.versionDirectory : "Java Edition" }} · {{ instanceVersionLabel(instance) }}</span>
             </span>
           </button>
           <div v-if="instancesState === 'loading'" class="instance-empty">正在读取实例…</div>

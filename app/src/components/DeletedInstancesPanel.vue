@@ -28,6 +28,9 @@ const emit = defineEmits<{
       <div>
         <div class="setting-name">{{ instance.name }}</div>
         <div class="setting-description">Minecraft {{ instance.gameVersion }}</div>
+        <div v-if="instance.versionDirectory && instance.versionDirectory !== instance.name" class="setting-description">
+          版本目录：{{ instance.versionDirectory }}
+        </div>
         <div v-if="instance.source === 'external'" class="setting-description">仅 NaCL 记录，原游戏文件未移动</div>
       </div>
       <div class="deleted-instance-actions">

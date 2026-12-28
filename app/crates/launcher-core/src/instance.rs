@@ -296,26 +296,7 @@ pub fn import_game_version_in(paths: &AppPaths, version_directory: String, choic
     if !metadata.is_dir() || is_link(&metadata) {
         return Err(InstanceError::InvalidInstanceValue("实例记录目录必须为普通目录"));
     }
-    let lock_path = paths.instances_dir.join(".import.lock");
-    if let Ok(metadata) = fs::symlink_metadata(&lock_path) {
-        if !metadata.is_file() || is_link(&metadata) {
-            return Err(InstanceError::InvalidInstanceValue("导入锁必须为普通文件"));
-        }
-    }
-    let mut lock_options = fs::OpenOptions::new();
-    lock_options.read(true).write(true).create(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        lock_options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let lock = lock_options.open(&lock_path)
-        .map_err(|source| io_error("打开导入锁", &lock_path, source))?;
-    let lock_metadata = lock.metadata().map_err(|source| io_error("读取导入锁", &lock_path, source))?;
-    if !lock_metadata.is_file() || is_link(&lock_metadata) {
-        return Err(InstanceError::InvalidInstanceValue("导入锁必须为普通文件"));
-    }
+    let lock = crate::data::open_lock_file(&paths.instances_dir.join(".import.lock"))?;
     lock.try_lock().map_err(|error| InstanceError::External(format!("导入正在进行或无法锁定记录目录：{error}")))?;
     let report = crate::game_directory::discover(&paths.minecraft_root).map_err(InstanceError::External)?;
     let found = report.versions.into_iter().find(|item| item.version_directory == version_directory)
@@ -541,8 +522,18 @@ fn version_directory_name(paths: &AppPaths, name: &str) -> InstanceResult<String
     }).collect();
     let cleaned = cleaned.trim_matches(['.', ' ']);
     let base = if safe_version_component(cleaned) { cleaned.to_owned() } else { format!("实例 {cleaned}").trim_end().to_owned() };
+    // A recycled game is parked outside versions/ but still needs its original path on restore.
+    let reserved: HashSet<_> = list_instances_in(paths)?
+        .into_iter()
+        .chain(list_deleted_instances_in(paths)?)
+        .filter_map(|instance| instance.version_directory)
+        .map(|name| name.to_lowercase())
+        .collect();
     for suffix in 1..=999 {
         let candidate = if suffix == 1 { base.clone() } else { format!("{base} ({suffix})") };
+        if reserved.contains(&candidate.to_lowercase()) {
+            continue;
+        }
         let path = paths.minecraft_root.join("versions").join(&candidate);
         if matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
             return Ok(candidate);
@@ -1554,7 +1545,7 @@ mod tests {
         paths.initialize().unwrap();
         fs::create_dir(paths.instances_dir.join(".import.lock")).unwrap();
         let error = super::import_game_version_in(&paths, "1.20.1".into(), crate::game_directory::GameDirectoryChoice::Version).unwrap_err();
-        assert!(error.to_string().contains("导入锁必须为普通文件"));
+        assert!(error.to_string().contains("锁文件必须是普通文件"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2090,8 +2081,15 @@ mod tests {
             .expect("world files should remain recoverable"),
             "guiScale:3\nlang:zh_cn\n"
         );
+        let replacement = create_instance_in(&paths, CreateInstanceRequest {
+            name: duplicate.name.clone(),
+            game_version: duplicate.game_version.clone(),
+        }).unwrap();
+        let new_options = replacement.game_path(&paths).unwrap().join("options.txt");
+        fs::write(&new_options, "lang:fr_fr\n").unwrap();
         let restored = restore_instance_in(&paths, &duplicate.id).expect("instance should restore");
         assert_eq!(restored, duplicate);
+        assert_eq!(fs::read_to_string(&new_options).unwrap(), "lang:fr_fr\n");
         assert!(list_deleted_instances_in(&paths)
             .expect("deleted instances should list")
             .is_empty());
@@ -2102,6 +2100,7 @@ mod tests {
         delete_instance_in(&paths, &duplicate.id).expect("restored instance should be deleted");
         permanently_delete_instance_in(&paths, &duplicate.id)
             .expect("deleted instance should be permanently removed");
+        assert_eq!(fs::read_to_string(new_options).unwrap(), "lang:fr_fr\n");
         assert!(!paths
             .instances_dir
             .join(".deleted")
