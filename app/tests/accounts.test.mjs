@@ -7,7 +7,7 @@ test('offline launch waits for both saved accounts and never requests Microsoft 
   const pending = Promise.withResolvers();
   const accounts = createAccounts(async command => {
     calls.push(command);
-    if (command === 'get_offline_profile') return { username: 'Fixture' };
+    if (command === 'get_offline_profile') return { username: 'Fixture', uuid: 'offline-id' };
     if (command === 'get_microsoft_account') return pending.promise;
     throw new Error('unexpected command');
   }, () => false);
@@ -25,14 +25,13 @@ test('offline launch waits for both saved accounts and never requests Microsoft 
 
 test('a mode switch invalidates an existing launch selection during preflight', async () => {
   const accounts = createAccounts(async command => command === 'get_offline_profile'
-    ? { username: 'Fixture' }
-    : { minecraftName: 'Online', skins: [], capes: [] }, () => false);
+    ? { username: 'Fixture', uuid: 'offline-id' }
+    : { minecraftName: 'Online', minecraftId: 'online-id', skins: [], capes: [] }, () => false);
   await accounts.loadAccounts();
   const identity = accounts.launchIdentity.value;
-  assert.equal(identity.mode, 'microsoft');
+  assert.deepEqual(identity, { mode: 'microsoft', playerId: 'online-id' });
   accounts.useOfflineAccount();
-  assert.notEqual(accounts.launchIdentity.value, identity);
-  assert.equal(accounts.launchIdentity.value.mode, 'offline');
+  assert.deepEqual(accounts.launchIdentity.value, { mode: 'offline', playerId: 'offline-id' });
   assert.equal(accounts.offlineEditorOpen.value, false);
   accounts.useOfflineAccount();
   assert.equal(accounts.offlineEditorOpen.value, true);
@@ -44,8 +43,8 @@ test('a mode switch invalidates an existing launch selection during preflight', 
 test('creating an offline profile switches the active identity only after saving', async () => {
   const accounts = createAccounts(async command => {
     if (command === 'get_offline_profile') return null;
-    if (command === 'get_microsoft_account') return { minecraftName: 'Online', skins: [], capes: [] };
-    if (command === 'save_offline_profile') return { username: 'Local' };
+    if (command === 'get_microsoft_account') return { minecraftName: 'Online', minecraftId: 'online-id', skins: [], capes: [] };
+    if (command === 'save_offline_profile') return { username: 'Local', uuid: 'local-id' };
     throw new Error(command);
   }, () => false);
   await accounts.loadAccounts();

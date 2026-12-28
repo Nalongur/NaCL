@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 游戏启动前会核对所选玩家 ID。其他窗口切换账号或修改离线档案后，旧窗口会提示重新打开启动器确认账号，避免用另一名玩家的身份启动。
 - 修复“修改离线档案”无法打开编辑框的问题。从实例页创建离线档案时会转到首页表单。取消创建会保留当前登录身份，保存成功后才切换到新档案。
 - 启动时不再等待全目录容量统计和已有游戏版本扫描。进入“存储与维护”时再识别版本，容量统计在后台运行。
 - 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
@@ -57,6 +58,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Launch now checks the selected player ID. If another window changes the account or offline profile, reopen the launcher to confirm the player before starting the game.
 - Editing an existing offline profile now opens the form. Creating one from the instance page takes you to the form on the home page. Your current account stays selected until you save the new profile.
 - Startup no longer waits for directory sizes or game profile discovery. Storage usage is calculated in the background, and opening storage settings triggers profile discovery.
 - Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.

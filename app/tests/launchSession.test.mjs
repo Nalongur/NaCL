@@ -9,7 +9,7 @@ const location = { minecraftRoot: 'game-a', instancesDir: 'records-a' };
 
 function setup(overrides = {}) {
   const calls = [];
-  const data = { selected: instance('a'), account: { mode: 'offline' }, location, logs: 0 };
+  const data = { selected: instance('a'), account: { mode: 'offline', playerId: 'player-a' }, location, logs: 0 };
   const methods = {
     launch_preflight: () => [],
     launch_game: () => processA,
@@ -83,7 +83,7 @@ test('recover an exit before launch returns, ignore duplicate events, and retain
   });
   await session.start();
   await Promise.resolve();
-  assert.deepEqual(calls[1], ['launch_game', { location, request: { instanceId: 'a', account: 'offline' } }]);
+  assert.deepEqual(calls[1], ['launch_game', { location, request: { instanceId: 'a', account: 'offline', playerId: 'player-a' } }]);
   assert.deepEqual(calls[2], ['game_exit_result', { instanceId: 'a' }]);
   assert.equal(session.lastLaunch.value.instanceName, 'Game a');
   assert.equal(session.launchState.value, 'idle');

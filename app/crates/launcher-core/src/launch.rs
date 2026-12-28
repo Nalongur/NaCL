@@ -32,15 +32,14 @@ pub struct OfflineProfile {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchGameRequest {
     pub instance_id: String,
-    #[serde(default)]
     pub account: LaunchAccountKind,
+    pub player_id: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaunchAccountKind {
     Microsoft,
-    #[default]
     Offline,
 }
 
@@ -82,6 +81,7 @@ pub enum LaunchError {
     Data(DataError),
     Instance(InstanceError),
     MissingProfile,
+    AccountChanged,
     InvalidUsername,
     InstanceNotReady,
     MissingVersionMetadata(PathBuf),
@@ -120,6 +120,7 @@ impl fmt::Display for LaunchError {
             Self::Data(error) => error.fmt(formatter),
             Self::Instance(error) => error.fmt(formatter),
             Self::MissingProfile => write!(formatter, "请先创建离线档案"),
+            Self::AccountChanged => write!(formatter, "启动账号已变更，请重新打开启动器并确认账号"),
             Self::InvalidUsername => write!(
                 formatter,
                 "离线用户名须为 3–16 位，只能包含英文字母、数字和下划线"
@@ -276,6 +277,11 @@ pub fn launch_game(request: LaunchGameRequest) -> Result<LaunchedGame, LaunchErr
     paths.initialize()?;
     let identity = match request.account {
         LaunchAccountKind::Microsoft => {
+            // A different launcher process can switch or sign out while this one has a cached session.
+            let current = auth::load_microsoft_account()?.ok_or(LaunchError::AccountChanged)?;
+            if current.minecraft_id != request.player_id {
+                return Err(LaunchError::AccountChanged);
+            }
             let online = auth::online_launch_identity()?;
             LaunchIdentity {
                 username: online.username,
@@ -300,6 +306,9 @@ pub fn launch_game(request: LaunchGameRequest) -> Result<LaunchedGame, LaunchErr
             }
         }
     };
+    if identity.uuid != request.player_id {
+        return Err(LaunchError::AccountChanged);
+    }
     let instance = instance::find_instance_in(&paths, &request.instance_id)?;
     launch_game_in(&paths, instance, identity)
 }

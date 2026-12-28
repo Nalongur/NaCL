@@ -6,7 +6,7 @@ interface LaunchContext {
   confirm(message: string): Promise<boolean>;
   selection(): LauncherInstance | null;
   location(): Pick<AppPaths, 'minecraftRoot' | 'instancesDir'> | null;
-  identity(): { mode: 'offline' | 'microsoft' } | null;
+  identity(): { mode: 'offline' | 'microsoft'; playerId: string } | null;
   showWarnings(): boolean;
   refreshLogs(): Promise<void>;
 }
@@ -64,7 +64,7 @@ export function createLaunchSession(context: LaunchContext) {
       if (identity !== context.identity()) throw '启动账号已变更，请确认后重新启动';
       const result = await context.invoke<LaunchResult>('launch_game', {
         location,
-        request: { instanceId: instance.id, account: identity.mode },
+        request: { instanceId: instance.id, account: identity.mode, playerId: identity.playerId },
       });
       if (disposed) return;
       lastLaunch.value = { ...result, instanceName: instance.name };

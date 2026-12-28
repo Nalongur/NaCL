@@ -27,8 +27,8 @@ export function createAccounts(invoke: Invoke, confirm: (message: string) => boo
   const usingMicrosoftAccount = computed(() => accountMode.value === 'microsoft' && microsoftAccount.value !== null);
   const launchIdentity = computed(() => {
     if (!accountsReady.value || microsoftLoginState.value !== 'idle' || offlineProfileState.value !== 'idle') return null;
-    if (usingMicrosoftAccount.value) return { mode: 'microsoft' as const, profile: microsoftAccount.value };
-    return offlineProfile.value ? { mode: 'offline' as const, profile: offlineProfile.value } : null;
+    const playerId = usingMicrosoftAccount.value ? microsoftAccount.value?.minecraftId : offlineProfile.value?.uuid;
+    return playerId ? { mode: accountMode.value, playerId } : null;
   });
   const currentAccountName = computed(() => usingMicrosoftAccount.value
     ? microsoftAccount.value?.minecraftName ?? 'Microsoft' : offlineProfile.value?.username ?? '未登录');
