@@ -683,13 +683,7 @@ where
 }
 
 fn build_client(settings: &DownloadSettings) -> Result<reqwest::blocking::Client, InstallError> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(u64::from(
-            settings.connection_timeout_seconds,
-        )))
-        .user_agent(crate::USER_AGENT)
-        .build()
-        .map_err(InstallError::Network)
+    downloader::build_client(settings).map_err(InstallError::Network)
 }
 
 // Some Fabric and Quilt profiles omit hashes even though Maven publishes them.
@@ -1331,6 +1325,19 @@ fn download_single(
     Ok(())
 }
 
+impl DownloadSpec {
+    fn matches_file(&self, path: &Path) -> Result<bool, InstallError> {
+        let info = match fs::metadata(path) {
+            Ok(info) => info,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(io_error("读取下载文件", path, error)),
+        };
+        Ok(info.is_file()
+            && (self.size == 0 || info.len() == self.size)
+            && (self.sha1.is_empty() || file_sha1(path)?.eq_ignore_ascii_case(&self.sha1)))
+    }
+}
+
 fn download_one<P>(
     client: &reqwest::blocking::Client,
     download: &DownloadSpec,
@@ -1342,11 +1349,7 @@ where
     P: Fn(TransferUpdate) + Sync,
 {
     wait_for_control(control)?;
-    if fs::metadata(&download.destination).is_ok_and(|info| {
-        info.is_file() && (download.size == 0 || info.len() == download.size)
-    }) && (download.sha1.is_empty()
-        || file_sha1(&download.destination)?.eq_ignore_ascii_case(&download.sha1))
-    {
+    if download.matches_file(&download.destination)? {
         progress(EMPTY_TRANSFER);
         return Ok(downloader::DownloadOutcome {
             downloaded_bytes: 0,
@@ -1359,7 +1362,6 @@ where
     let mut temporary_name = download.destination.as_os_str().to_os_string();
     temporary_name.push(".part");
     let temporary = PathBuf::from(temporary_name);
-    let mut last_error = None;
     for _ in 0..=settings.retry_count {
         let attempt = downloader::download(
             client,
@@ -1370,14 +1372,7 @@ where
                 identity: &download.sha1,
                 temporary_path: &temporary,
             },
-            DownloadOptions {
-                segment_connections: settings.connections_per_download,
-                segment_threshold_bytes: u64::from(settings.segmented_download_threshold_mib)
-                    * 1024
-                    * 1024,
-                retry_count: settings.retry_count,
-                speed_limit_kib_per_second: settings.speed_limit_kib_per_second,
-            },
+            DownloadOptions::from(settings),
             control,
             progress,
         )
@@ -1388,22 +1383,8 @@ where
         match attempt {
             Ok(outcome) => {
                 let bytes = outcome.downloaded_bytes;
-                if !download.sha1.is_empty()
-                    && file_sha1(&temporary)? != download.sha1.to_ascii_lowercase()
-                {
-                    last_error = Some(InstallError::ChecksumMismatch(download.label.clone()));
-                    cleanup_partial_download(&temporary);
-                    progress(EMPTY_TRANSFER);
-                    continue;
-                }
-                if download.size > 0
-                    && fs::metadata(&temporary)
-                        .map_err(|source| io_error("读取临时下载文件", &temporary, source))?
-                        .len()
-                        != download.size
-                {
-                    last_error = Some(InstallError::ChecksumMismatch(download.label.clone()));
-                    cleanup_partial_download(&temporary);
+                if !download.matches_file(&temporary)? {
+                    downloader::cleanup_partial_state(&temporary);
                     progress(EMPTY_TRANSFER);
                     continue;
                 }
@@ -1429,11 +1410,7 @@ where
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| InstallError::ChecksumMismatch(download.label.clone())))
-}
-
-fn cleanup_partial_download(temporary: &Path) {
-    downloader::cleanup_partial_state(temporary);
+    Err(InstallError::ChecksumMismatch(download.label.clone()))
 }
 
 pub(crate) fn wait_for_control(control: &(impl Fn() -> InstallControl + Sync)) -> Result<(), InstallError> {

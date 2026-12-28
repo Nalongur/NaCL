@@ -45,7 +45,7 @@ function update() {
       <input v-model.number="draft.retryCount" type="number" min="0" max="10" :disabled="saving" @change="update" />
     </label>
     <label class="setting-control">
-      <span><strong>连接超时</strong><small>等待 Mojang 文件服务器响应的最长秒数</small></span>
+      <span><strong>连接超时</strong><small>下载游戏、Java 和社区文件时，单次等待服务器响应的秒数</small></span>
       <input v-model.number="draft.connectionTimeoutSeconds" type="number" min="5" max="300" :disabled="saving" @change="update" />
     </label>
     <label class="setting-control">

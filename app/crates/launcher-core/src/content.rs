@@ -1448,19 +1448,9 @@ struct ContentDownloads {
 impl ContentDownloads {
     fn new(paths: &AppPaths) -> Result<Self, ContentError> {
         let settings = load_or_create_download_settings(paths)?;
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(u64::from(settings.connection_timeout_seconds)))
-            .user_agent(crate::USER_AGENT)
-            .build()
+        let client = downloader::build_client(&settings)
             .map_err(|error| ContentError::Network(error.to_string()))?;
-        let options = DownloadOptions {
-            segment_connections: settings.connections_per_download,
-            segment_threshold_bytes: u64::from(settings.segmented_download_threshold_mib)
-                * 1024
-                * 1024,
-            retry_count: settings.retry_count,
-            speed_limit_kib_per_second: settings.speed_limit_kib_per_second,
-        };
+        let options = DownloadOptions::from(&settings);
         Ok(Self { client, options })
     }
 }

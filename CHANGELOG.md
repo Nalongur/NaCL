@@ -6,6 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 游戏、Java 运行时和社区文件下载现在共用设置中的超时时间。修复社区文件连接成功后仍按固定时长等待响应、Java 下载忽略超时设置的问题。
 - 修复多个窗口分别修改全局设置或下载策略时，后保存的窗口把其他选项恢复为旧值的问题。
 - 启用、禁用、移除和更新托管内容前，按清单中的 SHA-512 或 SHA-1 核对现有文件。若玩家或其他启动器已替换文件，NaCL 会保留它并提示处理方式。
 - 单项和批量更新会重新核对已装版本和界面提示的目标版本。其他窗口已移除或更新内容时，旧窗口会刷新列表并提示重新检查，避免误装。
@@ -44,6 +45,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 分片下载中途切换单连接时保留旧进度。回退传输被强制中断后，重新发起同一安装仍可复用匹配的分片。
 - 安装队列按任务处理进度和控制操作，避免重复提交和旧取消请求影响下一次安装。整合包安装可从队列暂停和继续。
 - 版本清单缓存损坏时自动重取。刷新响应无效时保留可用的本地清单。
+- Game, Java runtime and community file downloads now use the configured timeout, including when waiting for a response after connecting.
 - Saving preferences or download settings in one window now preserves unrelated edits made in another window.
 - Before enabling, disabling, removing or updating managed content, NaCL checks the existing file against its recorded SHA-512 or SHA-1 when available. Modified files stay in place.
 - Single and batch updates recheck the installed and offered versions. If another window removed or updated an item, the old window refreshes the list and asks you to check again.

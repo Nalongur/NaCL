@@ -1,3 +1,4 @@
+use crate::data::DownloadSettings;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{
     HeaderValue, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED,
@@ -58,6 +59,28 @@ pub struct DownloadOptions {
     pub segment_threshold_bytes: u64,
     pub retry_count: u8,
     pub speed_limit_kib_per_second: u32,
+}
+
+impl From<&DownloadSettings> for DownloadOptions {
+    fn from(settings: &DownloadSettings) -> Self {
+        Self {
+            segment_connections: settings.connections_per_download,
+            segment_threshold_bytes: u64::from(settings.segmented_download_threshold_mib)
+                * 1024
+                * 1024,
+            retry_count: settings.retry_count,
+            speed_limit_kib_per_second: settings.speed_limit_kib_per_second,
+        }
+    }
+}
+
+pub(crate) fn build_client(settings: &DownloadSettings) -> reqwest::Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(u64::from(
+            settings.connection_timeout_seconds,
+        )))
+        .user_agent(crate::USER_AGENT)
+        .build()
 }
 
 #[derive(Debug, Clone, Copy)]

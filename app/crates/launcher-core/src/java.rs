@@ -276,10 +276,7 @@ where
     }
 
     let download_settings = load_or_create_download_settings(&paths)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .user_agent(crate::USER_AGENT)
-        .build()
+    let client = downloader::build_client(&download_settings)
         .map_err(|source| JavaError::Http {
             action: "创建 Java 下载连接",
             source,
@@ -332,14 +329,7 @@ where
             identity: &package.checksum,
             temporary_path: &archive_path,
         },
-        DownloadOptions {
-            segment_connections: download_settings.connections_per_download,
-            segment_threshold_bytes: u64::from(download_settings.segmented_download_threshold_mib)
-                * 1024
-                * 1024,
-            retry_count: download_settings.retry_count,
-            speed_limit_kib_per_second: download_settings.speed_limit_kib_per_second,
-        },
+        DownloadOptions::from(&download_settings),
         control,
         progress,
     )
