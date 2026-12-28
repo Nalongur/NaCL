@@ -39,7 +39,11 @@ const visibleItems = computed(() => {
       .some((value) => String(value).toLocaleLowerCase().includes(keyword));
   });
 });
-const selectedVisibleCount = computed(() => visibleItems.value.filter((item) => selectedIds.value.includes(item.id)).length);
+const selectableIds = computed(() => visibleItems.value.filter(item => item.managed).map(item => item.id));
+const allSelected = computed(() => selectedIds.value.length > 0 && selectedIds.value.length === selectableIds.value.length);
+watch(selectableIds, ids => {
+  if (selectedIds.value.length) selectedIds.value = selectedIds.value.filter(id => ids.includes(id));
+});
 const kindLabels: Record<ManagedContent["kind"], string> = {
   mod: "Mod",
   resourcepack: "资源包",
@@ -162,21 +166,6 @@ async function installUpdate(item: ManagedContent) {
   }
 }
 
-function toggleSelected(itemId: string) {
-  selectedIds.value = selectedIds.value.includes(itemId)
-    ? selectedIds.value.filter((id) => id !== itemId)
-    : [...selectedIds.value, itemId];
-}
-
-function toggleAllVisible() {
-  const visibleIds = visibleItems.value.map((item) => item.id);
-  if (visibleIds.every((id) => selectedIds.value.includes(id))) {
-    selectedIds.value = selectedIds.value.filter((id) => !visibleIds.includes(id));
-  } else {
-    selectedIds.value = [...new Set([...selectedIds.value, ...visibleIds])];
-  }
-}
-
 async function runBatch(action: "enable" | "disable" | "update" | "remove") {
   const request = { instanceId: props.instance.id, itemIds: [...selectedIds.value] };
   if (request.itemIds.length === 0) return;
@@ -198,7 +187,9 @@ async function runBatch(action: "enable" | "disable" | "update" | "remove") {
     }
     selectedIds.value = [];
   } catch (reason) {
-    error.value = typeof reason === "string" ? reason : "批量操作失败";
+    // Each completed file move is persisted even if a later item fails.
+    await load();
+    if (!error.value) error.value = typeof reason === "string" ? reason : "批量操作失败";
   } finally {
     batchState.value = "idle";
   }
@@ -237,8 +228,8 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
       </select>
       <input v-model="query" class="content-search" type="search" placeholder="搜索名称、文件名或 Mod ID" />
       <label v-if="activeKind === 'mod'" class="issue-filter"><input v-model="issuesOnly" type="checkbox" /> 仅看问题</label>
-      <button class="setting-action" type="button" :disabled="visibleItems.length === 0" @click="toggleAllVisible">
-        {{ selectedVisibleCount === visibleItems.length && visibleItems.length ? "取消全选" : "全选当前" }}
+      <button class="setting-action" type="button" :disabled="!selectableIds.length" @click="selectedIds = allSelected ? [] : selectableIds">
+        {{ allSelected ? "取消全选" : "全选当前" }}
       </button>
     </div>
 
@@ -259,9 +250,11 @@ watch(activeKind, () => { selectedIds.value = []; issuesOnly.value = false; });
       <article v-for="item in visibleItems" :key="item.id" class="managed-content-row">
         <input
           type="checkbox"
-          :checked="selectedIds.includes(item.id)"
+          v-model="selectedIds"
+          :value="item.id"
+          :disabled="!item.managed"
+          :title="item.managed ? undefined : '本地文件不参与批量操作'"
           :aria-label="`选择 ${item.name}`"
-          @change="toggleSelected(item.id)"
         />
         <div class="content-detail">
           <div class="setting-name">{{ item.name }}</div>
