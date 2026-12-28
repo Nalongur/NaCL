@@ -878,8 +878,8 @@ where
         )));
     }
 
-    let installed_profile =
-        find_installed_loader_profile(paths, loader, game_version, loader_version)?;
+    let metadata = read_processor_profile(&installer_path)?;
+    let installed_profile = find_installed_loader_profile(paths, &metadata)?;
     let mut plan = loaders::merge_installed_loader_profile(
         loader,
         game_version,
@@ -890,7 +890,6 @@ where
     .map_err(InstallError::from)?;
     sync_processor_libraries(paths, &installed_profile, control)?;
     if loader == GameLoader::NeoForge {
-        let metadata = read_processor_profile(&installer_path)?;
         let runtime = sync_neoforge_runtime(paths, &metadata, control)?;
         plan.effective_profile["naclRuntimeLibraries"] = serde_json::json!(runtime);
     }
@@ -1049,68 +1048,32 @@ fn sync_processor_file(
 
 fn find_installed_loader_profile(
     paths: &AppPaths,
-    loader: GameLoader,
-    game_version: &str,
-    loader_version: &str,
+    metadata: &serde_json::Value,
 ) -> Result<serde_json::Value, InstallError> {
-    let needle = loader_version
-        .strip_prefix(&format!("{game_version}-"))
-        .unwrap_or(loader_version)
-        .to_ascii_lowercase();
-    let mut matches = Vec::new();
-    let entries = walkdir::WalkDir::new(&paths.versions_dir)
-        .min_depth(1)
-        .max_depth(2)
-        .into_iter()
-        .filter_map(Result::ok);
-    for entry in entries {
-        let path = entry.path();
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let contents = match fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(_) => continue,
-        };
-        let value: serde_json::Value = match serde_json::from_str(&contents) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let id = value
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let main_class = value
-            .get("mainClass")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let inherits = value
-            .get("inheritsFrom")
-            .and_then(serde_json::Value::as_str);
-        let loader_marker = match loader {
-            GameLoader::Forge => id.contains("forge") || main_class.contains("forge"),
-            GameLoader::NeoForge => id.contains("neoforge") || main_class.contains("neoforge"),
-            _ => false,
-        };
-        if inherits == Some(game_version) && loader_marker && id.contains(&needle) {
-            let modified = fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .unwrap_or(UNIX_EPOCH);
-            matches.push((modified, value));
+    // The installer writes a nested profile. Flat files are NaCL's merged launch cache.
+    let id = metadata["version"]
+        .as_str()
+        .or_else(|| metadata["install"]["target"].as_str())
+        .ok_or_else(|| LoaderError::InvalidProfile("安装器未声明目标版本".into()))?;
+    if !valid_profile_id(id) || id.ends_with('.') {
+        return Err(InstallError::InvalidDownloadPath(id.to_owned()));
+    }
+    let directory = paths.versions_dir.join(id);
+    let path = directory.join(format!("{id}.json"));
+    for entry in [&directory, &path] {
+        let info = fs::symlink_metadata(entry)
+            .map_err(|e| io_error("检查安装器输出", entry, e))?;
+        if crate::data::is_reparse(&info) {
+            return Err(InstallError::InvalidDownloadPath(entry.display().to_string()));
         }
     }
-    matches
-        .into_iter()
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, value)| value)
-        .ok_or_else(|| {
-            LoaderError::InvalidProfile("安装器没有生成可识别的客户端 profile".to_string()).into()
-        })
+    let file = fs::File::open(&path).map_err(|e| io_error("读取安装器配置", &path, e))?;
+    let profile: serde_json::Value = serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|source| InstallError::InvalidJson { path, source })?;
+    if profile["id"].as_str() != Some(id) {
+        return Err(LoaderError::InvalidProfile(format!("安装器输出版本与目标 {id} 不符")).into());
+    }
+    Ok(profile)
 }
 
 // Forge and NeoForge read a nested client, separate from our verified flat cache.
@@ -1514,7 +1477,6 @@ mod tests {
         safe_relative_path, valid_profile_id, Library, LibraryDownloads,
     };
     use crate::data::AppPaths;
-    use crate::instance::GameLoader;
     use std::collections::HashMap;
     use std::fs;
 
@@ -1688,10 +1650,15 @@ mod tests {
         )
         .expect("profile");
 
-        let profile =
-            find_installed_loader_profile(&paths, GameLoader::Forge, "1.21.1", "1.21.1-52.1.16")
-                .expect("nested profile");
-        assert_eq!(profile["id"], profile_id);
+        let other = serde_json::json!({"version":"1.21.1-forge-52.1.1"});
+        assert!(find_installed_loader_profile(&paths, &other).is_err());
+        for metadata in [
+            serde_json::json!({"version": profile_id}),
+            serde_json::json!({"install": {"target": profile_id}}),
+        ] {
+            let profile = find_installed_loader_profile(&paths, &metadata).expect("nested profile");
+            assert_eq!(profile["id"], profile_id);
+        }
     }
 
     #[test]
