@@ -353,15 +353,11 @@ const installationLabel = computed(() => {
   return selectedInstance.value?.installation.state === "ready" ? "已安装" : "安装不完整";
 });
 const downloadContentInstance = computed(() =>
-  instances.value.find((instance) => instance.id === downloadContentInstanceId.value)
-    ?? selectedInstance.value
-    ?? instances.value[0]
-    ?? null,
+  instances.value.find((instance) => instance.id === downloadContentInstanceId.value),
 );
 
 function openDownloadContentBrowser(kind: Exclude<ContentKind, "modpack">) {
-  if (!downloadContentInstance.value) return;
-  downloadContentInstanceId.value = downloadContentInstance.value.id;
+  if (!downloadContentInstance.value?.versionDirectory) return;
   downloadContentKind.value = kind;
   downloadContentBrowserOpen.value = true;
 }
@@ -1410,14 +1406,12 @@ watch(theme, (nextTheme) => {
   }
 });
 
-watch(
-  [instances, selectedInstanceId],
-  () => {
-    if (instances.value.some((instance) => instance.id === downloadContentInstanceId.value)) return;
-    downloadContentInstanceId.value = selectedInstance.value?.id ?? instances.value[0]?.id ?? "";
-  },
-  { immediate: true, deep: true },
-);
+watch([instances, selectedInstanceId], ([, id], [, previousId]) => {
+  // Keep an explicit target through list refreshes and an open download.
+  if (downloadContentInstance.value && (id === previousId || downloadContentBrowserOpen.value)) return;
+  downloadContentBrowserOpen.value = false;
+  downloadContentInstanceId.value = selectedInstance.value?.id ?? "";
+});
 
 watch(
   () => launcherSettings.value,
@@ -1995,7 +1989,8 @@ watch(
               <div>
                 <div class="feature-kicker">目标实例</div>
                 <h2>添加社区内容</h2>
-                <p>安装前会按实例的 Minecraft 与加载器版本筛选，并校验文件哈希。</p>
+                <p v-if="downloadContentInstance.versionDirectory">安装前会按实例的 Minecraft 与加载器版本筛选，并校验文件哈希。</p>
+                <p v-else>该实例仍使用旧布局。请先迁移，或在“安装到”中选择其他实例。</p>
               </div>
               <label class="community-instance-picker">
                 <span>安装到</span>
@@ -2006,7 +2001,7 @@ watch(
                 </select>
               </label>
             </div>
-            <div class="community-kind-grid">
+            <div v-if="downloadContentInstance.versionDirectory" class="community-kind-grid">
               <button type="button" @click="openDownloadContentBrowser('mod')">
                 <strong>Mod</strong><span>按当前加载器筛选</span>
               </button>
@@ -2022,7 +2017,8 @@ watch(
             </div>
             <div class="community-download-actions">
               <button class="setting-action" type="button" @click="openModpackPanel">安装 Modrinth 整合包</button>
-              <button class="primary-button" type="button" @click="openDownloadContentBrowser('mod')">浏览社区内容</button>
+              <button v-if="downloadContentInstance.versionDirectory" class="primary-button" type="button" @click="openDownloadContentBrowser('mod')">浏览社区内容</button>
+              <button v-else class="primary-button" type="button" @click="selectInstance(downloadContentInstance, true)">前往迁移</button>
             </div>
           </article>
           <div v-else class="content-empty-block">
@@ -2328,7 +2324,7 @@ watch(
       @install="installModpack"
     />
     <ContentBrowserDrawer
-      v-if="downloadContentInstance"
+      v-if="downloadContentInstance?.versionDirectory"
       :open="downloadContentBrowserOpen"
       :location="instanceLocation"
       :instance="downloadContentInstance"
