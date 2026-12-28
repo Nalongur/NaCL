@@ -2,7 +2,9 @@ use crate::data::{
     load_or_create_download_settings, load_or_create_settings, AppPaths, DataError,
     DownloadSettings,
 };
-use crate::downloader::{self, DownloadEngine, DownloadOptions, DownloadRequest, TransferUpdate};
+use crate::downloader::{
+    self, DownloadBatch, DownloadEngine, DownloadOptions, DownloadRequest, TransferUpdate,
+};
 use crate::instance::{
     self, CreateInstanceRequest, GameLoader, InstallationState, InstanceConfig, InstanceError,
     LoaderConfig,
@@ -1224,16 +1226,14 @@ where
             .unwrap_or_else(Instant::now),
     );
     let client = build_client(settings)?;
-    let mut task_settings = settings.clone();
-    let mut concurrency = usize::from(settings.concurrent_downloads.max(1));
-    if task_settings.speed_limit_kib_per_second > 0 {
-        concurrency = concurrency.min(task_settings.speed_limit_kib_per_second as usize);
-        task_settings.speed_limit_kib_per_second /= concurrency as u32;
+    let mut concurrency = usize::from(settings.concurrent_downloads).min(total).max(1);
+    if settings.speed_limit_kib_per_second > 0 {
+        concurrency = concurrency.min(settings.speed_limit_kib_per_second as usize);
     }
-    let global_connection_budget = 16_u8;
-    let per_file_budget = (global_connection_budget / concurrency as u8).max(1);
-    task_settings.connections_per_download =
-        task_settings.connections_per_download.min(per_file_budget);
+    let mut options = DownloadOptions::from(settings);
+    options.segment_connections = options.segment_connections.min(16 / concurrency as u8);
+    // Cache hits and completed transfers leave the full rate available to remaining files.
+    let batch = DownloadBatch::new(options);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(concurrency)
         .build()
@@ -1280,7 +1280,7 @@ where
                 }
             };
             let outcome =
-                download_one(&client, download, &task_settings, control, &report_download)?;
+                download_one(&client, download, &batch, control, &report_download)?;
             let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
             progress(InstallProgress {
                 stage,
@@ -1318,7 +1318,7 @@ fn download_single(
     download_one(
         &build_client(settings)?,
         download,
-        settings,
+        &DownloadBatch::new(settings.into()),
         control,
         &report,
     )?;
@@ -1341,7 +1341,7 @@ impl DownloadSpec {
 fn download_one<P>(
     client: &reqwest::blocking::Client,
     download: &DownloadSpec,
-    settings: &DownloadSettings,
+    batch: &DownloadBatch,
     control: &(impl Fn() -> InstallControl + Sync),
     progress: &P,
 ) -> Result<downloader::DownloadOutcome, InstallError>
@@ -1362,8 +1362,8 @@ where
     let mut temporary_name = download.destination.as_os_str().to_os_string();
     temporary_name.push(".part");
     let temporary = PathBuf::from(temporary_name);
-    for _ in 0..=settings.retry_count {
-        let attempt = downloader::download(
+    for _ in 0..=batch.options.retry_count {
+        let attempt = downloader::download_in_batch(
             client,
             DownloadRequest {
                 label: &download.label,
@@ -1372,7 +1372,7 @@ where
                 identity: &download.sha1,
                 temporary_path: &temporary,
             },
-            DownloadOptions::from(settings),
+            batch,
             control,
             progress,
         )
@@ -1562,11 +1562,12 @@ mod tests {
             ..Default::default()
         };
         let client = super::build_client(&settings).unwrap();
+        let batch = super::DownloadBatch::new((&settings).into());
         let run = |spec: &super::DownloadSpec| {
             super::download_one(
                 &client,
                 spec,
-                &settings,
+                &batch,
                 &|| super::InstallControl::Running,
                 &|_| {},
             )

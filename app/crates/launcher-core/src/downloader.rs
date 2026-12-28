@@ -190,6 +190,20 @@ impl Piece {
     }
 }
 
+pub(crate) struct DownloadBatch {
+    pub(crate) options: DownloadOptions,
+    limiter: RateLimiter,
+}
+
+impl DownloadBatch {
+    pub(crate) fn new(options: DownloadOptions) -> Self {
+        Self {
+            options,
+            limiter: RateLimiter::new(options.speed_limit_kib_per_second),
+        }
+    }
+}
+
 pub fn download<F, C>(
     client: &Client,
     request: DownloadRequest<'_>,
@@ -201,11 +215,32 @@ where
     F: Fn(TransferUpdate) + Sync,
     C: Fn() -> DownloadControl + Sync,
 {
+    download_in_batch(
+        client,
+        request,
+        &DownloadBatch::new(options),
+        control,
+        progress,
+    )
+}
+
+pub(crate) fn download_in_batch<F, C>(
+    client: &Client,
+    request: DownloadRequest<'_>,
+    batch: &DownloadBatch,
+    control: &C,
+    progress: &F,
+) -> Result<DownloadOutcome, DownloadError>
+where
+    F: Fn(TransferUpdate) + Sync,
+    C: Fn() -> DownloadControl + Sync,
+{
+    let options = batch.options;
     wait_for_control(control)?;
     let use_segments =
         request.expected_size >= options.segment_threshold_bytes && options.segment_connections > 1;
     if use_segments {
-        match segmented_download(client, &request, options, control, progress) {
+        match segmented_download(client, &request, batch, control, progress) {
             Ok(bytes) => {
                 return Ok(DownloadOutcome {
                     downloaded_bytes: bytes,
@@ -229,7 +264,7 @@ where
         .try_exists()
         .map_err(|e| io_error("检查断点", &state_path, e))?
     {
-        return stream_with_retries(client, &request, options, control, progress, None);
+        return stream_with_retries(client, &request, batch, control, progress, None);
     }
 
     // A previous segmented attempt owns both files. Never truncate its data
@@ -244,7 +279,7 @@ where
     let result = stream_with_retries(
         client,
         &request,
-        options,
+        batch,
         control,
         progress,
         Some(&mut staged),
@@ -279,7 +314,7 @@ where
 fn stream_with_retries<F, C>(
     client: &Client,
     request: &DownloadRequest<'_>,
-    options: DownloadOptions,
+    batch: &DownloadBatch,
     control: &C,
     progress: &F,
     mut staged: Option<&mut File>,
@@ -288,11 +323,11 @@ where
     F: Fn(TransferUpdate) + Sync,
     C: Fn() -> DownloadControl + Sync,
 {
-    for attempt in 0..=options.retry_count {
+    for attempt in 0..=batch.options.retry_count {
         match streaming_download(
             client,
             request,
-            options,
+            &batch.limiter,
             control,
             progress,
             staged.as_deref_mut(),
@@ -307,7 +342,7 @@ where
                 DownloadError::Network(_)
                 | DownloadError::HttpStatus { .. }
                 | DownloadError::SizeMismatch { .. },
-            ) if attempt < options.retry_count => {
+            ) if attempt < batch.options.retry_count => {
                 progress(TransferUpdate {
                     downloaded_bytes: 0,
                     speed_bytes_per_second: 0,
@@ -335,7 +370,7 @@ pub(crate) fn cleanup_unresumable(temporary: &Path) {
 fn segmented_download<F, C>(
     client: &Client,
     request: &DownloadRequest<'_>,
-    options: DownloadOptions,
+    batch: &DownloadBatch,
     control: &C,
     progress: &F,
 ) -> Result<u64, DownloadError>
@@ -350,7 +385,7 @@ where
             actual: probe.total_size,
         });
     }
-    let connection_count = options.segment_connections.clamp(2, 16);
+    let connection_count = batch.options.segment_connections.clamp(2, 16);
     let piece_size = choose_piece_size(probe.total_size, connection_count);
     let pieces = build_pieces(probe.total_size, piece_size);
     let state_path = resume_path(request.temporary_path);
@@ -427,7 +462,6 @@ where
     let downloaded = Arc::new(AtomicU64::new(completed_bytes));
     let active = Arc::new(AtomicU64::new(0));
     let transfer_rate = Arc::new(Mutex::new(TransferRate::new()));
-    let limiter = Arc::new(RateLimiter::new(options.speed_limit_kib_per_second));
     let probe = &probe;
 
     progress(TransferUpdate {
@@ -448,7 +482,6 @@ where
             let downloaded = Arc::clone(&downloaded);
             let active = Arc::clone(&active);
             let transfer_rate = Arc::clone(&transfer_rate);
-            let limiter = Arc::clone(&limiter);
             scope.spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let piece = {
@@ -464,13 +497,13 @@ where
                         request,
                         piece,
                         probe,
-                        options.retry_count,
+                        batch.options.retry_count,
                         control,
                         &file,
                         &downloaded,
                         &active,
                         &transfer_rate,
-                        &limiter,
+                        &batch.limiter,
                         progress,
                     );
                     active.fetch_sub(1, Ordering::Relaxed);
@@ -634,7 +667,7 @@ where
 fn streaming_download<F, C>(
     client: &Client,
     request: &DownloadRequest<'_>,
-    options: DownloadOptions,
+    limiter: &RateLimiter,
     control: &C,
     progress: &F,
     staged: Option<&mut File>,
@@ -668,7 +701,6 @@ where
     };
     let mut total = 0_u64;
     let mut transfer_rate = TransferRate::new();
-    let limiter = RateLimiter::new(options.speed_limit_kib_per_second);
     let mut buffer = [0_u8; IO_BUFFER_SIZE];
     loop {
         wait_for_control(control)?;
@@ -1317,7 +1349,7 @@ mod tests {
                 identity: "test-v1",
                 temporary_path: &temporary,
             },
-            test_options(),
+            &super::DownloadBatch::new(test_options()),
             &|| DownloadControl::Running,
             &|_| {},
         )
@@ -1533,7 +1565,7 @@ mod tests {
                 identity: "resume-v1",
                 temporary_path: &temporary,
             },
-            test_options(),
+            &super::DownloadBatch::new(test_options()),
             &|| DownloadControl::Running,
             &|update| {
                 if update.downloaded_bytes == piece_size {
@@ -1637,7 +1669,7 @@ mod tests {
                 identity: "disconnect-v1",
                 temporary_path: &temporary,
             },
-            test_options(),
+            &super::DownloadBatch::new(test_options()),
             &|| DownloadControl::Running,
             &|_| {},
         )
@@ -1723,7 +1755,7 @@ mod tests {
                 identity: "client",
                 temporary_path: &path,
             },
-            test_options(),
+            &super::DownloadBatch::new(test_options()),
             &|| DownloadControl::Running,
             &|_| {},
         );
@@ -1775,7 +1807,7 @@ mod tests {
                 identity: "client",
                 temporary_path: &path,
             },
-            test_options(),
+            &super::DownloadBatch::new(test_options()),
             &|| DownloadControl::Running,
             &|update| {
                 if update.downloaded_bytes == 0 {
@@ -1827,7 +1859,7 @@ mod tests {
                 identity: "etag-v1",
                 temporary_path: &temporary,
             },
-            test_options(),
+            &super::DownloadBatch::new(test_options()),
             &|| DownloadControl::Running,
             &|update| {
                 if update.downloaded_bytes == 0 {

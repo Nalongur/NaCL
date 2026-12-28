@@ -49,7 +49,7 @@ function update() {
       <input v-model.number="draft.connectionTimeoutSeconds" type="number" min="5" max="300" :disabled="saving" @change="update" />
     </label>
     <label class="setting-control">
-      <span><strong>速度上限</strong><small>KiB/s；0 表示不限速</small></span>
+      <span><strong>速度上限</strong><small>同批文件共享限速，单位 KiB/s，0 表示不限速</small></span>
       <input v-model.number="draft.speedLimitKibPerSecond" type="number" min="0" :disabled="saving" @change="update" />
     </label>
     <div class="setting-control">
