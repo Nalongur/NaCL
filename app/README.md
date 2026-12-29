@@ -1,7 +1,7 @@
 # Na Craft Launcher
 
 NaCL 是面向 Windows 的 Minecraft Java Edition 启动器。当前阶段使用
-Tauri 2、Vue 3、TypeScript 与 Rust。当前版本为 0.5.0；1.0.0 仍在开发和验收中。
+Tauri 2、Vue 3、TypeScript 与 Rust。当前源码版本为 1.0.0，正在验收，尚未发布。
 支持原版及 Fabric、Quilt、Forge、NeoForge 实例，具体版本组合仍需实际验证。
 
 ## 中断后继续下载

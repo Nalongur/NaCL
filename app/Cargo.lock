@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "nacl"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "nacl-launcher-core",
  "serde",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "nacl-launcher-core"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "md5",

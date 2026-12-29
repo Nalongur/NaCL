@@ -4,7 +4,10 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.0] - 未发布 / Unreleased
+
+- 普通版本安装在创建实例前再次检查暂停和取消请求。即使最后一个资源已校验完毕，此时收到的取消也会保留原来的实例选择。
+- Version installs check for pause and cancellation again before creating an instance. A cancellation received at this point leaves the previous selection intact.
 
 - 版本或整合包安装完成时，如果当前选中的实例或启动器记住的实例与安装开始时不同，会保留当前选择和页面，并关闭对应的安装详情。
 - 启动器后台进程仍在运行时，重新加载界面后，安装队列会补上漏掉的进度更新。连续任务交接时会刷新实例列表，前一项的迟到进度不会覆盖新任务。
@@ -147,10 +150,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 接通正式版本更新提示、系统通知、失败后的本地诊断和启动器日志维护；遵循对应的设置开关。
 - 修复自动 Java 检测门控、首选路径反馈、窗口尺寸与 Windows 最大化处理；下载重试、连接超时与并发限速采用实际下载策略。
 - 拆分账号、设置保存与事件生命周期逻辑；设置保存失败保留原生效值并反馈错误。
-- 增加 Windows 构建测试 CI，保留公开内容检查。本地便携版、NSIS、MSI 构建及可执行文件路径隐私扫描通过；远程 CI、真实账号、通知显示和安装行为仍待验收，应用版本保持 0.5.0。
+- Windows 持续集成覆盖前端、核心和桌面测试。手动安装验收先核对三份成品的 SHA-256，再检查重装、卸载登记和玩家数据保留。
 - Connected stable-release notices, system notifications, local failure diagnostics and launcher-log maintenance to their settings.
 - Fixed Java discovery gating, preferred-path errors, display parameters and download-policy consumers; extracted account, persistence and event lifecycle modules and added Windows CI.
-- Development remains under review; the application version is still 0.5.0. Local portable, NSIS and MSI builds and executable path-privacy checks passed; real-account, notification-display, remote CI and installation acceptance remain pending.
+- Manual Windows installer checks verify all three artifact hashes, reinstallation, uninstall registration and retention of sample player data.
 - 增加启动失败时独立的存储恢复入口，可同时改选游戏根和缓存，保留旧登记；坏配置禁止覆盖。隔离权限拒绝的核心恢复通过，完整桌面闭环仍待验收。详见[开发状态](docs/DEVELOPMENT-STATUS.md)。
 - Added storage recovery after startup failure, changing the game root and cache together while retaining registrations and protecting malformed configuration. Core recovery passed an isolated write-permission denial test; the full desktop flow remains to be verified. See the [development status](docs/DEVELOPMENT-STATUS.md).
 

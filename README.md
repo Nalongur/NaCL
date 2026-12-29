@@ -41,7 +41,7 @@ Download the latest Windows x64 portable build, EXE installer, or MSI installer 
 
 ## 当前边界 / Current boundaries
 
-- 当前应用版本为 0.5.0；1.0.0 开发与验收正在进行，尚未发布。进度见[开发状态](docs/DEVELOPMENT-STATUS.md)。
+- 当前源码版本为 1.0.0，正在进行发布前验收，尚未发布。进度见[开发状态](docs/DEVELOPMENT-STATUS.md)。
 - NaCL 仍处于早期阶段；已完成定向真实启动验证，但尚未覆盖所有 Minecraft、Java、加载器和第三方整合包组合。
 - 开发版默认使用程序所在目录的 `.minecraft` 和 `cache`；也可选择已有游戏根目录并在已登记目录间切换，不会自动移动旧数据。
 - 可发现并添加已有 PCL 版本，选择游戏目录为根目录或版本目录；外部版本的删除和恢复只影响 NaCL 记录，复制、自动修复和共享根目录导出受限。发现过程为只读，内容管理等用户操作仍可能修改所选游戏目录。
