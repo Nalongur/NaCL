@@ -991,7 +991,7 @@ async function copyDiagnostics() {
     `Java: ${diagnostic.value.javaRuntimeCount}`,
     `实例: ${diagnostic.value.instanceCount}`,
     `配置: ${diagnostic.value.roamingDataPath}`,
-    `缓存: ${diagnostic.value.localDataPath}`,
+    `缓存: ${appPaths.value?.cacheDir ?? "路径暂不可用"}`,
   ].join("\n");
   try {
     await navigator.clipboard.writeText(report);
@@ -2323,7 +2323,7 @@ watch(
             <button class="setting-action" @click="openDirectory('data')">打开</button>
           </div>
           <div class="setting-control">
-            <span><strong>共享缓存</strong><small>{{ diagnostic?.localDataPath ?? appPaths?.localRoot ?? "桌面端读取" }}</small></span>
+            <span><strong>共享缓存</strong><small>{{ appPaths?.cacheDir ?? "路径暂不可用" }}</small></span>
             <button class="setting-action" @click="openDirectory('cache')">打开</button>
           </div>
           <div class="setting-control">
