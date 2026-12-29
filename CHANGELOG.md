@@ -4,7 +4,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - 未发布 / Unreleased
+## [1.0.0](https://github.com/Nalongur/NaCL/releases/tag/v1.0.0) - 2026-12-29
+
+从 0.5.0 升级前，请备份存档并关闭游戏与启动器。手动下载与原安装方式相同的版本，便携版请保留原程序目录。详见[升级说明](README.md#从-050-升级)。
+
+To upgrade from 0.5.0, back up your saves, close the game and launcher, then download the same installer format manually. Keep portable builds in their original folder.
 
 - 升级旧版存储配置时沿用托管实例原有的游戏根，避免回收同名的外层版本。无法确认归属的旧登记会提示切换目录。
 - 帮助页和复制的诊断信息显示当前共享缓存目录。诊断尚未就绪时，“关于”页使用应用包版本。
@@ -24,7 +28,6 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 游戏启动前会核对所选玩家 ID。其他窗口切换账号或修改离线档案后，旧窗口会提示重新打开启动器确认账号，避免用另一名玩家的身份启动。
 - 修复“修改离线档案”无法打开编辑框的问题。从实例页创建离线档案时会转到首页表单。取消创建会保留当前登录身份，保存成功后才切换到新档案。
 - 启动时不再等待全目录容量统计和已有游戏版本扫描。进入“存储与维护”时再识别版本，容量统计在后台运行。
-- 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
 - 修复部分外部实例把带空格的自定义名称当作游戏版本、导致添加失败的问题。客户端提供版本信息时可从 JAR 中读取。
 - 添加外部版本时，名称里的加载器字样不再干扰识别。修复带有 `:universal` 等分类标记的 Forge 版本无法添加的问题，并读取 NeoForge 启动参数中声明的版本号。
 - 修复版本清单和附加游戏参数重复指定窗口尺寸时，游戏可能退回默认尺寸的问题。宽度和高度分别采用最后指定的值。带引号的 Windows 路径也会保留普通反斜杠。
@@ -79,7 +82,6 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Launch now checks the selected player ID. If another window changes the account or offline profile, reopen the launcher to confirm the player before starting the game.
 - Editing an existing offline profile now opens the form. Creating one from the instance page takes you to the form on the home page. Your current account stays selected until you save the new profile.
 - Startup no longer waits for directory sizes or game profile discovery. Storage usage is calculated in the background, and opening storage settings triggers profile discovery.
-- Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.
 - Fixed imports of renamed profiles with spaces in their IDs by reading the Minecraft version from the client JAR when available.
 - External profiles now use loader metadata instead of matching loader names in profile IDs. Forge profiles with Maven classifiers such as `:universal` can be imported, and NeoForge versions are read from game arguments when declared.
 - Custom game arguments can override width and height independently without duplicating the version's resolution options. Quoted Windows paths retain literal backslashes.
@@ -145,20 +147,20 @@ This project follows [Semantic Versioning](https://semver.org/).
 - 快速切换加载器、社区项目或实例时忽略旧请求结果。优化大日志读取和批量启停、移除内容时的重复扫描。
 - Fixed interrupted client recovery and missing runtime libraries for Forge and NeoForge. Installation, launch and file checks now agree on Windows native libraries.
 - Prevented late responses from overwriting newer loader and content selections. Bounded log reads and reduced repeated scans during batch enable, disable and removal.
-- 开发版默认游戏根目录和缓存改为可执行文件同目录的 `.minecraft` 与 `cache`，支持登记和切换多个游戏根目录，保留旧目录记录与自定义缓存，不自动迁移数据。
+- 新安装默认在可执行文件旁使用 `.minecraft` 与 `cache`，支持登记和切换多个游戏根目录，保留旧目录记录与自定义缓存，不自动迁移数据。
 - 增加只读发现和添加已有 PCL 版本；外部记录的删除与恢复不移动游戏文件，复制、自动修复及共享根目录导出受限。
 - 新实例默认语言为简体中文，可选择其他语言；已有语言保留，按资源索引或已知版本处理语言代码大小写。已在原版 1.10.2、原版及 Fabric 1.21.1 的真实标题界面验证中文。修复同一层的不同平台依赖相互覆盖导致 1.10.2 无法启动的问题。
-- Development builds default to `.minecraft` and `cache` beside the executable, support multiple registered game roots, and retain legacy paths without moving data. Existing PCL versions can be discovered and registered with explicit game-directory choice; external-instance operations are restricted to protect game files.
+- New installations default to `.minecraft` and `cache` beside the executable. You can switch between registered game roots and keep previous paths without moving data. Existing PCL versions can be registered with a choice of game directory. Some operations on external instances are restricted to protect game files.
 - New instances default to Simplified Chinese and preserve existing language preferences. Language-code casing follows the asset index or known release version. Chinese title screens were verified on vanilla 1.10.2 and on vanilla and Fabric 1.21.1. Platform-specific libraries declared in the same profile now coexist, fixing a startup failure on 1.10.2.
 - 修复 Windows 扩展路径传入 Java classpath 和 JNA 路径参数造成的类加载与本地库加载失败；文件系统路径校验保持原有边界。
 - Fixed Java class and JNA native-library loading when Windows extended paths reach Java arguments, while retaining filesystem path validation.
 - 接通正式版本更新提示、系统通知、失败后的本地诊断和启动器日志维护；遵循对应的设置开关。
 - 修复自动 Java 检测门控、首选路径反馈、窗口尺寸与 Windows 最大化处理；下载重试、连接超时与并发限速采用实际下载策略。
 - 拆分账号、设置保存与事件生命周期逻辑；设置保存失败保留原生效值并反馈错误。
-- Windows 持续集成覆盖前端、核心和桌面测试。手动安装验收先核对三份成品的 SHA-256，再检查重装、卸载登记和玩家数据保留。
+- Windows 持续集成覆盖前端、核心和桌面测试。MSI 和 EXE 均通过新装、重装、从 0.5.0 原地升级及卸载验收，四份模拟玩家文件的摘要保持不变。
 - Connected stable-release notices, system notifications, local failure diagnostics and launcher-log maintenance to their settings.
 - Fixed Java discovery gating, preferred-path errors, display parameters and download-policy consumers; extracted account, persistence and event lifecycle modules and added Windows CI.
-- Manual Windows installer checks verify all three artifact hashes, reinstallation, uninstall registration and retention of sample player data.
+- Both Windows installers passed clean installation, reinstallation, in-place upgrade from 0.5.0 and removal checks. All four sample player files retained their original hashes.
 - 默认目录无法写入时，可在启动恢复页同时改选游戏根和缓存。已有登记会保留，损坏的配置不会被覆盖。详见[开发状态](docs/DEVELOPMENT-STATUS.md)。
 - If the default directories are unwritable, the recovery screen lets you choose a game root and cache together. It preserves registered directories and protects malformed configuration. See the [development status](docs/DEVELOPMENT-STATUS.md).
 

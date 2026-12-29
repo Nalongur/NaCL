@@ -1,6 +1,6 @@
 # NaCL 隐私说明 / Privacy Notice
 
-生效日期 / Effective date: 2026-11-13
+生效日期 / Effective date 2026-12-29
 
 适用版本 / Applies to: NaCL 0.3.0, 0.4.0, 0.4.1, 0.5.0, 1.0.0 and local source builds
 
