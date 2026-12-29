@@ -33,6 +33,21 @@ $version = (Get-Content -Raw -LiteralPath "$app/package.json" | ConvertFrom-Json
 $prefix = "$app\target\privacy-artifacts\$version\NaCL_${version}_windows-x64"
 $msi = "$prefix.msi"
 $setup = "$prefix-setup.exe"
+
+$manifest = Join-Path (Split-Path $prefix -Parent) 'SHA256SUMS.txt'
+$checksums = @(Get-Content -LiteralPath $manifest)
+$artifacts = @("$prefix-portable.exe", $setup, $msi)
+if ($checksums.Count -ne $artifacts.Count) {
+    throw "Expected exactly three release artifacts in $manifest"
+}
+foreach ($artifact in $artifacts) {
+    $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
+    $name = Split-Path $artifact -Leaf
+    if ($checksums -notcontains "$hash  $name") {
+        throw "Missing or mismatched SHA256 for $name in $manifest"
+    }
+}
+
 $root = if ($Kind -eq 'msi') { "$env:ProgramFiles\NaCL" } else { "$env:LOCALAPPDATA\NaCL" }
 $exe = "$root\nacl.exe"
 $config = "$env:APPDATA\NaCL\config"
