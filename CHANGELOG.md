@@ -6,6 +6,11 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [1.0.0] - 未发布 / Unreleased
 
+- 升级旧版存储配置时沿用托管实例原有的游戏根，避免回收同名的外层版本。无法确认归属的旧登记会提示切换目录。
+- 帮助页和复制的诊断信息显示当前共享缓存目录。诊断尚未就绪时，“关于”页使用应用包版本。
+- Upgrades preserve the original game root for managed instances and protect same-named versions in an outer directory. Ambiguous legacy registrations require choosing another directory.
+- Help and copied diagnostics show the active cache directory. About uses the package version while diagnostics are unavailable.
+
 - 普通版本安装在创建实例前再次检查暂停和取消请求。即使最后一个资源已校验完毕，此时收到的取消也会保留原来的实例选择。
 - Version installs check for pause and cancellation again before creating an instance. A cancellation received at this point leaves the previous selection intact.
 
