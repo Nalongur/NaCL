@@ -623,7 +623,7 @@ function setPage(page: Page) {
 }
 
 function selectInstance(instance: LauncherInstance, navigateToDetails = currentPage.value !== "home") {
-  if (storageBusy.value || !instances.value.some(item => item.id === instance.id)) return;
+  if (storageBusy.value || !instances.value.some(item => item.id === instance.id)) return false;
   const location = instanceLocation.value;
   showDeletedInstances.value = false;
   selectedInstanceId.value = instance.id;
@@ -635,6 +635,7 @@ function selectInstance(instance: LauncherInstance, navigateToDetails = currentP
     if (disposed || location !== instanceLocation.value || selectedInstanceId.value !== instance.id) return;
     settingsSaveError.value = typeof error === "string" ? error : "无法保存当前实例选择";
   });
+  return true;
 }
 
 async function showInstanceMenu(event: MouseEvent | KeyboardEvent, instance: LauncherInstance) {
@@ -672,7 +673,7 @@ function runInstanceMenuAction(action: "launch" | "settings" | "directory" | "du
     void openDirectory("instance", instance.id);
     return;
   }
-  selectInstance(instance, action !== "launch");
+  if (!selectInstance(instance, action !== "launch")) return;
   if (action === "launch") void startSelectedGame();
   if (action === "settings") openInstanceEditor();
   if (action === "duplicate") void duplicateSelectedInstance();
