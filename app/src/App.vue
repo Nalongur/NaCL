@@ -215,9 +215,11 @@ const downloadContentInstanceId = ref("");
 const selectedVersion = ref<MinecraftVersion | null>(null);
 const installTask = createInstallTask({
   invoke, confirm, gameRoot: () => appPaths.value?.minecraftRoot, reload: loadInstances,
-  created(created, kind) {
+  selectedInstanceId: () => selectedInstanceId.value,
+  created(created, kind, selectionUnchanged) {
     instances.value = [...instances.value.filter(item => item.id !== created.id), created]
       .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
+    if (!selectionUnchanged) return;
     selectedInstanceId.value = created.id;
     launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
     const showCreated = kind === "version" ? installPanelOpen.value

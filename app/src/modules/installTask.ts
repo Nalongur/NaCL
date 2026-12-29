@@ -13,7 +13,8 @@ interface Context {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   confirm(message: string): Promise<boolean>;
   gameRoot(): string | undefined;
-  created(instance: LauncherInstance, kind: Kind): void;
+  selectedInstanceId?(): string | null;
+  created(instance: LauncherInstance, kind: Kind, selectionUnchanged: boolean): void;
   reload(): Promise<void>;
 }
 
@@ -37,6 +38,7 @@ export function createInstallTask(context: Context) {
     kind.value = null;
     controlling.value = false;
     installState.value = 'idle';
+    installError.value = '';
     installProgress.value = null;
     installTaskName.value = '';
   }
@@ -76,6 +78,7 @@ export function createInstallTask(context: Context) {
       return;
     }
     const type = 'loader' in request ? 'version' : 'modpack';
+    const selection = context.selectedInstanceId?.();
     const id = crypto.randomUUID();
     generation++;
     taskId.value = id;
@@ -91,7 +94,7 @@ export function createInstallTask(context: Context) {
       );
       if (disposed || taskId.value !== id) return;
       finish();
-      context.created(created, type);
+      context.created(created, type, selection === context.selectedInstanceId?.());
     } catch (error) {
       if (disposed || taskId.value !== id) return;
       finish();
