@@ -107,7 +107,13 @@ try {
         $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release'
         $exe = Join-Path $releaseDir 'nacl.exe'
         $bytes = [IO.File]::ReadAllBytes($exe)
-        $texts = @([Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))
+        $texts = @(
+            [Text.Encoding]::UTF8.GetString($bytes)
+            # Embedded UTF-16LE strings can start at either byte alignment.
+            for ($offset = 0; $offset -lt 2 -and $offset -lt $bytes.Length; $offset++) {
+                [Text.Encoding]::Unicode.GetString($bytes, $offset, $bytes.Length - $offset)
+            }
+        )
         foreach ($text in $texts) {
             foreach ($mapping in $mappings) {
                 if (-not $mapping.Path) { continue }
