@@ -216,16 +216,17 @@ const selectedVersion = ref<MinecraftVersion | null>(null);
 const installTask = createInstallTask({
   invoke, confirm, gameRoot: () => appPaths.value?.minecraftRoot, reload: loadInstances,
   selectedInstanceId: () => selectedInstanceId.value,
+  rememberedInstanceId: () => launcherSettings.value.selectedInstanceId,
   created(created, kind, selectionUnchanged) {
     instances.value = [...instances.value.filter(item => item.id !== created.id), created]
       .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
+    const showCreated = kind === "version" ? installPanelOpen.value
+      : currentPage.value === "downloads" && downloadSection.value === "queue";
+    if (kind === "version") installPanelOpen.value = false;
+    else modpackPanelOpen.value = false;
     if (!selectionUnchanged) return;
     selectedInstanceId.value = created.id;
     launcherSettings.value = { ...launcherSettings.value, selectedInstanceId: launcherSettings.value.rememberLastInstance ? created.id : null };
-    const showCreated = kind === "version" ? installPanelOpen.value
-      : currentPage.value === "downloads" && downloadSection.value === "queue";
-    installPanelOpen.value = false;
-    modpackPanelOpen.value = false;
     if (showCreated) {
       currentPage.value = "instances";
       if (kind === "modpack") currentTab.value = "content";

@@ -14,6 +14,7 @@ interface Context {
   confirm(message: string): Promise<boolean>;
   gameRoot(): string | undefined;
   selectedInstanceId?(): string | null;
+  rememberedInstanceId?(): string | null;
   created(instance: LauncherInstance, kind: Kind, selectionUnchanged: boolean): void;
   reload(): Promise<void>;
 }
@@ -86,6 +87,8 @@ export function createInstallTask(context: Context) {
     }
     const type = 'loader' in request ? 'version' : 'modpack';
     const selection = context.selectedInstanceId?.();
+    // The first visible instance can be a fallback with no saved selection.
+    const remembered = context.rememberedInstanceId?.();
     const id = crypto.randomUUID();
     generation++;
     taskId.value = id;
@@ -101,7 +104,8 @@ export function createInstallTask(context: Context) {
       );
       if (disposed || taskId.value !== id) return;
       finish();
-      context.created(created, type, selection === context.selectedInstanceId?.());
+      context.created(created, type, selection === context.selectedInstanceId?.()
+        && remembered === context.rememberedInstanceId?.());
     } catch (error) {
       if (disposed || taskId.value !== id) return;
       finish();
