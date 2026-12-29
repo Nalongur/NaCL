@@ -296,11 +296,20 @@ where
     F: Fn(InstallProgress) + Sync + Send,
     C: Fn() -> InstallControl + Sync + Send,
 {
-    let paths = AppPaths::resolve()?;
-    let previous = load_or_create_settings(&paths)?.selected_instance_id;
-    let prepared = prepare_install(&paths, &request, &progress, control)?;
+    install_instance_controlled_in(&AppPaths::resolve()?, request, progress, control)
+}
+
+fn install_instance_controlled_in(
+    paths: &AppPaths,
+    request: InstallInstanceRequest,
+    progress: impl Fn(InstallProgress) + Sync + Send,
+    control: impl Fn() -> InstallControl + Sync + Send,
+) -> Result<InstanceConfig, InstallError> {
+    let previous = load_or_create_settings(paths)?.selected_instance_id;
+    let prepared = prepare_install(paths, &request, &progress, &control)?;
     let total = prepared.total_files;
-    let (instance, _record) = publish_install(&paths, request, prepared, true, previous)?;
+    wait_for_control(&control)?;
+    let (instance, _record) = publish_install(paths, request, prepared, true, previous)?;
     report_complete(&progress, &instance.name, total);
     Ok(instance)
 }
@@ -1757,6 +1766,21 @@ mod tests {
         crate::instance::select_instance_in(&paths, &selected.id).unwrap();
         let game = target.version_path(&paths).unwrap();
         fs::write(game.join("options.txt"), b"lang:fr_fr").unwrap();
+        cache_test_version(&paths);
+        super::repair_files(&paths, &target, |_| {}, || super::InstallControl::Running).unwrap();
+        assert_eq!(fs::read(game.join("Target.jar")).unwrap(), b"client");
+        assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"lang:fr_fr");
+        assert_eq!(list_instances_in(&paths).unwrap().len(), 2);
+        assert!(list_deleted_instances_in(&paths).unwrap().is_empty());
+        assert_eq!(
+            super::load_or_create_settings(&paths)
+                .unwrap()
+                .selected_instance_id,
+            Some(selected.id)
+        );
+    }
+
+    fn cache_test_version(paths: &AppPaths) {
         let catalog = serde_json::json!({
             "latest":{"release":"1.21.1","snapshot":"1.21.1"},
             "versions":[{"id":"1.21.1","type":"release","url":"unused","releaseTime":"fixture"}]
@@ -1775,17 +1799,53 @@ mod tests {
         let indexes = paths.assets_dir.join("indexes");
         fs::create_dir_all(&indexes).unwrap();
         fs::write(indexes.join("test.json"), r#"{"objects":{}}"#).unwrap();
-        super::repair_files(&paths, &target, |_| {}, || super::InstallControl::Running).unwrap();
-        assert_eq!(fs::read(game.join("Target.jar")).unwrap(), b"client");
-        assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"lang:fr_fr");
-        assert_eq!(list_instances_in(&paths).unwrap().len(), 2);
-        assert!(list_deleted_instances_in(&paths).unwrap().is_empty());
-        assert_eq!(
-            super::load_or_create_settings(&paths)
-                .unwrap()
-                .selected_instance_id,
-            Some(selected.id)
+    }
+
+    #[test]
+    fn cancellation_at_last_asset_prevents_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_roots(root.path().join("data"), root.path().join("local"));
+        paths.initialize().unwrap();
+        cache_test_version(&paths);
+        let client = paths.versions_dir.join("1.21.1.jar");
+        let hash = super::file_sha1(&client).unwrap();
+        let objects = paths.assets_dir.join("objects").join(&hash[..2]);
+        fs::create_dir_all(&objects).unwrap();
+        fs::copy(client, objects.join(&hash)).unwrap();
+        let index = serde_json::json!({"objects":{"fixture":{"hash":hash,"size":6}}});
+        fs::write(paths.assets_dir.join("indexes/test.json"), index.to_string()).unwrap();
+
+        let last_asset = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let result = super::install_instance_controlled_in(
+            &paths,
+            super::InstallInstanceRequest {
+                name: "Cancelled".into(),
+                version_id: "1.21.1".into(),
+                loader: None,
+                loader_version: None,
+            },
+            |p| {
+                assert!(!matches!(p.stage, super::InstallStage::Complete));
+                if matches!(p.stage, super::InstallStage::Assets) && p.completed_files == p.total_files {
+                    last_asset.store(true, Ordering::SeqCst);
+                }
+            },
+            || {
+                if !last_asset.load(Ordering::SeqCst) {
+                    super::InstallControl::Running
+                } else if !paused.swap(true, Ordering::SeqCst) {
+                    super::InstallControl::Paused
+                } else {
+                    super::InstallControl::Cancelled
+                }
+            },
         );
+        assert!(matches!(result, Err(super::InstallError::Cancelled)));
+        assert!(crate::instance::list_instances_in(&paths).unwrap().is_empty());
+        assert!(!paths.minecraft_root.join("versions/Cancelled").exists());
+        assert!(super::load_or_create_settings(&paths).unwrap().selected_instance_id.is_none());
     }
 
     #[test]
