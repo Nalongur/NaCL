@@ -903,7 +903,7 @@ where
         &control,
     )?;
     installer::wait_for_control(&control)?;
-    let instance = installer::publish_install(&paths, request, prepared, false)?;
+    let (instance, _record) = installer::publish_install(&paths, request, prepared, false)?;
     if let Err(error) = apply_modpack_archive(&paths, &instance, staging.path()) {
         let _ = instance::delete_instance_in(&paths, &instance.id);
         return Err(error);
