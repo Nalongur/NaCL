@@ -119,7 +119,7 @@ impl AppPaths {
 
     pub fn resolve_in(defaults: &AppPaths) -> DataResult<Self> {
         let storage_paths = load_storage_paths(defaults)?;
-        Ok(defaults.clone().with_storage_paths(&storage_paths))
+        defaults.clone().active_storage_paths(&storage_paths)
     }
 
     pub fn from_roots(roaming: PathBuf, local: PathBuf) -> Self {
@@ -171,14 +171,29 @@ impl AppPaths {
         paths
     }
 
+    // Recovery may display a previously saved ambiguous registration and switch
+    // away from it. Never use it to bind legacy records to either set of games.
+    fn active_storage_paths(self, settings: &StoragePathSettings) -> DataResult<Self> {
+        let paths = self.with_storage_paths(settings);
+        if settings.active_legacy_records().is_some()
+            && paths_equal(
+                &resolved_storage_path(&paths.instances_dir)?,
+                &resolved_storage_path(&paths.minecraft_root)?,
+            )
+        {
+            return Err(DataError::InvalidSettingsValue(
+                "旧实例记录目录与游戏根相同，无法确认版本归属，请切换到其他游戏目录",
+            ));
+        }
+        Ok(paths)
+    }
+
     fn with_storage_paths(mut self, settings: &StoragePathSettings) -> Self {
         if let Some(active) = &settings.active_game_directory {
             self.minecraft_root = active.clone();
             self.instances_dir = settings
-                .game_directories
-                .iter()
-                .find(|entry| paths_equal(&entry.path, active))
-                .and_then(|entry| entry.legacy_instances_directory.clone())
+                .active_legacy_records()
+                .cloned()
                 .unwrap_or_else(|| active.join(".nacl").join("instances"));
         } else if let Some(path) = &settings.instances_directory {
             self.instances_dir = path.clone();
@@ -372,7 +387,7 @@ pub struct AppBootstrap {
 pub fn bootstrap_app() -> DataResult<AppBootstrap> {
     let defaults = AppPaths::installation_defaults()?;
     let storage_paths = load_storage_paths(&defaults)?;
-    let paths = defaults.with_storage_paths(&storage_paths);
+    let paths = defaults.active_storage_paths(&storage_paths)?;
     paths.initialize()?;
     verify_storage_writable(&paths)?;
     let settings = load_or_create_settings(&paths)?;
@@ -397,6 +412,16 @@ pub struct StoragePathSettings {
     pub cache_directory: Option<PathBuf>,
     pub game_directories: Vec<GameDirectory>,
     pub active_game_directory: Option<PathBuf>,
+}
+
+impl StoragePathSettings {
+    fn active_legacy_records(&self) -> Option<&PathBuf> {
+        let active = self.active_game_directory.as_ref()?;
+        self.game_directories
+            .iter()
+            .find(|entry| paths_equal(&entry.path, active))?
+            .legacy_instances_directory.as_ref()
+    }
 }
 
 fn legacy_storage_schema() -> u32 {
@@ -490,7 +515,7 @@ pub fn update_storage_paths_if_unchanged_in(
     }
     validate_storage_paths(&settings)?;
     validate_storage_paths_against_defaults(&settings, defaults)?;
-    let paths = defaults.clone().with_storage_paths(&settings);
+    let paths = defaults.clone().active_storage_paths(&settings)?;
     paths.initialize()?;
     verify_storage_writable(&paths)?;
     let resolved_cache = fs::canonicalize(&paths.cache_dir)
@@ -728,14 +753,8 @@ fn load_storage_paths(defaults: &AppPaths) -> DataResult<StoragePathSettings> {
             .instances_directory
             .take()
             .unwrap_or_else(|| defaults.roaming_root.join("instances"));
-        let legacy_root = if legacy_records
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(".minecraft"))
-        {
-            legacy_records.clone()
-        } else {
-            legacy_records.join(".minecraft")
-        };
+        // v1 always appended this component, even to a directory named .minecraft.
+        let legacy_root = legacy_records.join(".minecraft");
         settings.schema_version = STORAGE_PATHS_SCHEMA_VERSION;
         settings.game_directories = vec![GameDirectory {
             path: defaults.minecraft_root.clone(),
@@ -1525,7 +1544,7 @@ mod tests {
         );
     }
     #[test]
-    fn legacy_storage_is_registered_without_nesting_or_moving_data() {
+    fn v1_registration_preserves_the_nested_root_without_creating_it() {
         let root = tempfile::tempdir().unwrap();
         let defaults = super::AppPaths::from_installation_roots(
             root.path().join("roaming"),
@@ -1547,7 +1566,7 @@ mod tests {
         assert!(settings
             .game_directories
             .iter()
-            .any(|entry| entry.path == legacy
+            .any(|entry| entry.path == legacy.join(".minecraft")
                 && entry.legacy_instances_directory.as_ref() == Some(&legacy)));
         assert!(!legacy.join(".minecraft").exists());
         assert_eq!(
@@ -1562,6 +1581,73 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn v1_recycle_and_restore_leave_the_same_named_outer_version_untouched() {
+        use crate::instance::{
+            create_instance_in, delete_instance_in, restore_instance_in, CreateInstanceRequest,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let defaults = AppPaths::from_installation_roots(
+            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+        );
+        let records = root.path().join("old/.minecraft");
+        let old = StoragePathSettings {
+            schema_version: 1,
+            instances_directory: Some(records.clone()),
+            ..Default::default()
+        };
+        let original = defaults.clone().with_storage_paths(&old);
+        let item = create_instance_in(&original, CreateInstanceRequest {
+            name: "A".into(), game_version: "1.21.1".into(),
+        }).unwrap();
+        let outer = records.join("versions/A");
+        let inner = records.join(".minecraft/versions/A");
+        fs::create_dir_all(&outer).unwrap();
+        fs::write(outer.join("marker"), b"PCL").unwrap();
+        fs::write(inner.join("marker"), b"NaCL").unwrap();
+        fs::write(&defaults.storage_paths_file, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let mut settings = super::load_storage_paths(&defaults).unwrap();
+        settings.active_game_directory = settings.game_directories.iter()
+            .find(|entry| entry.legacy_instances_directory.as_ref() == Some(&records))
+            .map(|entry| entry.path.clone());
+        super::update_storage_paths_in(&defaults, settings).unwrap();
+        let paths = AppPaths::resolve_in(&defaults).unwrap();
+        assert_eq!(paths.instances_dir, records);
+        delete_instance_in(&paths, &item.id).unwrap();
+        assert!(!inner.exists());
+        assert_eq!(fs::read(outer.join("marker")).unwrap(), b"PCL");
+        restore_instance_in(&paths, &item.id).unwrap();
+        assert_eq!(fs::read(inner.join("marker")).unwrap(), b"NaCL");
+        assert_eq!(fs::read(outer.join("marker")).unwrap(), b"PCL");
+    }
+
+    #[test]
+    fn ambiguous_v2_legacy_root_allows_recovery_but_not_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = AppPaths::from_installation_roots(
+            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+        );
+        fs::create_dir_all(&defaults.config_dir).unwrap();
+        let records = root.path().join("old/.minecraft");
+        let mut settings = super::load_storage_paths(&defaults).unwrap();
+        settings.game_directories.push(super::GameDirectory {
+            path: records.clone(), legacy_instances_directory: Some(records.clone()),
+        });
+        settings.active_game_directory = Some(records.clone());
+        let saved = serde_json::to_vec(&settings).unwrap();
+        fs::write(&defaults.storage_paths_file, &saved).unwrap();
+        assert!(AppPaths::resolve_in(&defaults).is_err());
+        let mut recovery = super::read_storage_path_configuration_in(&defaults).unwrap().storage_paths;
+        assert_eq!(recovery, settings);
+        assert_eq!(fs::read(&defaults.storage_paths_file).unwrap(), saved);
+        recovery.active_game_directory = Some(defaults.minecraft_root.clone());
+        super::update_storage_paths_in(&defaults, recovery).unwrap();
+        assert!(super::update_storage_paths_in(&defaults, settings).is_err());
+        assert_eq!(AppPaths::resolve_in(&defaults).unwrap().minecraft_root, defaults.minecraft_root);
+        assert!(!records.exists());
+    }
+
     #[test]
     fn stale_storage_snapshot_cannot_discard_a_concurrent_registration() {
         let root = tempfile::tempdir().unwrap();
