@@ -756,17 +756,34 @@ fn load_storage_paths(defaults: &AppPaths) -> DataResult<StoragePathSettings> {
         // v1 always appended this component, even to a directory named .minecraft.
         let legacy_root = legacy_records.join(".minecraft");
         settings.schema_version = STORAGE_PATHS_SCHEMA_VERSION;
-        settings.game_directories = vec![GameDirectory {
-            path: defaults.minecraft_root.clone(),
-            legacy_instances_directory: None,
-        }];
-        if !paths_equal(&legacy_root, &defaults.minecraft_root) {
-            settings.game_directories.push(GameDirectory {
-                path: legacy_root,
-                legacy_instances_directory: Some(legacy_records),
-            });
+        // When installed in the record directory, the new default cache would
+        // overlap it. Retain the actual v1 default unless a cache was specified.
+        let same_root = paths_equal(&legacy_root, &defaults.minecraft_root);
+        if same_root
+            && settings.cache_directory.is_none()
+            && defaults.cache_dir.parent().is_some_and(|dir| paths_equal(dir, &legacy_records))
+        {
+            settings.cache_directory = Some(defaults.local_root.join("cache"));
         }
-        settings.active_game_directory = Some(defaults.minecraft_root.clone());
+        let default_conflicts = same_root || paths_equal(&legacy_records, &defaults.minecraft_root);
+        let legacy = GameDirectory {
+            path: legacy_root,
+            legacy_instances_directory: Some(legacy_records),
+        };
+        if default_conflicts {
+            // The default would either hide the v1 records or contain their game root.
+            settings.active_game_directory = Some(legacy.path.clone());
+            settings.game_directories = vec![legacy];
+        } else {
+            settings.active_game_directory = Some(defaults.minecraft_root.clone());
+            settings.game_directories = vec![
+                GameDirectory {
+                    path: defaults.minecraft_root.clone(),
+                    legacy_instances_directory: None,
+                },
+                legacy,
+            ];
+        }
     }
     validate_storage_paths(&settings)?;
     validate_storage_paths_against_defaults(&settings, defaults)?;
@@ -1583,12 +1600,18 @@ mod tests {
     }
     #[test]
     fn v1_recycle_and_restore_leave_the_same_named_outer_version_untouched() {
+        check_v1_recycle("install");
+        check_v1_recycle("old");
+        check_v1_recycle("old/.minecraft");
+    }
+
+    fn check_v1_recycle(installation: &str) {
         use crate::instance::{
             create_instance_in, delete_instance_in, restore_instance_in, CreateInstanceRequest,
         };
         let root = tempfile::tempdir().unwrap();
         let defaults = AppPaths::from_installation_roots(
-            root.path().join("roaming"), root.path().join("local"), root.path().join("install"),
+            root.path().join("roaming"), root.path().join("local"), root.path().join(installation),
         );
         let records = root.path().join("old/.minecraft");
         let old = StoragePathSettings {
@@ -1596,7 +1619,8 @@ mod tests {
             instances_directory: Some(records.clone()),
             ..Default::default()
         };
-        let original = defaults.clone().with_storage_paths(&old);
+        let original = AppPaths::from_roots(root.path().join("roaming"), root.path().join("local"))
+            .with_storage_paths(&old);
         let item = create_instance_in(&original, CreateInstanceRequest {
             name: "A".into(), game_version: "1.21.1".into(),
         }).unwrap();
@@ -1607,12 +1631,24 @@ mod tests {
         fs::write(inner.join("marker"), b"NaCL").unwrap();
         fs::write(&defaults.storage_paths_file, serde_json::to_vec(&old).unwrap()).unwrap();
 
-        let mut settings = super::load_storage_paths(&defaults).unwrap();
-        settings.active_game_directory = settings.game_directories.iter()
-            .find(|entry| entry.legacy_instances_directory.as_ref() == Some(&records))
-            .map(|entry| entry.path.clone());
+        let snapshot = super::read_storage_path_configuration_in(&defaults).unwrap();
+        let mut settings = snapshot.storage_paths;
+        if installation == "install" {
+            assert_eq!(settings.game_directories.len(), 2);
+            assert_eq!(snapshot.paths.minecraft_root, defaults.minecraft_root);
+            settings.active_game_directory = Some(original.minecraft_root.clone());
+        } else {
+            assert_eq!(settings.game_directories.len(), 1);
+            let active = AppPaths::resolve_in(&defaults).unwrap();
+            assert_eq!(active.minecraft_root, original.minecraft_root);
+            assert_eq!(active.instances_dir, records);
+            if installation == "old/.minecraft" {
+                assert_eq!(active.cache_dir, original.cache_dir);
+            }
+        }
         super::update_storage_paths_in(&defaults, settings).unwrap();
         let paths = AppPaths::resolve_in(&defaults).unwrap();
+        assert_eq!(paths.minecraft_root, original.minecraft_root);
         assert_eq!(paths.instances_dir, records);
         delete_instance_in(&paths, &item.id).unwrap();
         assert!(!inner.exists());
