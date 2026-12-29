@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { version as packageVersion } from "../package.json";
 import { createAccounts } from "./modules/accounts";
 import { createLaunchSession } from "./modules/launchSession";
 import { createInstallTask } from "./modules/installTask";
@@ -990,7 +991,7 @@ async function copyDiagnostics() {
     `Java: ${diagnostic.value.javaRuntimeCount}`,
     `实例: ${diagnostic.value.instanceCount}`,
     `配置: ${diagnostic.value.roamingDataPath}`,
-    `缓存: ${diagnostic.value.localDataPath}`,
+    `缓存: ${appPaths.value?.cacheDir ?? "路径暂不可用"}`,
   ].join("\n");
   try {
     await navigator.clipboard.writeText(report);
@@ -2322,7 +2323,7 @@ watch(
             <button class="setting-action" @click="openDirectory('data')">打开</button>
           </div>
           <div class="setting-control">
-            <span><strong>共享缓存</strong><small>{{ diagnostic?.localDataPath ?? appPaths?.localRoot ?? "桌面端读取" }}</small></span>
+            <span><strong>共享缓存</strong><small>{{ appPaths?.cacheDir ?? "路径暂不可用" }}</small></span>
             <button class="setting-action" @click="openDirectory('cache')">打开</button>
           </div>
           <div class="setting-control">
@@ -2342,7 +2343,7 @@ watch(
             <div class="eyebrow">NaCL</div>
             <h2>Na Craft Launcher</h2>
             <p>面向 Windows 的极简 Minecraft Java Edition 启动器。</p>
-            <p>当前版本 {{ diagnostic?.appVersion ?? "0.4.0" }} · 原版与模组实例</p>
+            <p>当前版本 {{ diagnostic?.appVersion ?? packageVersion }} · 原版与模组实例</p>
           </div>
         </div>
       </section>
