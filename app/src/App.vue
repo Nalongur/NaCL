@@ -1236,8 +1236,14 @@ async function browseJavaRuntime() {
   }
 }
 
+function openJavaSettings() {
+  setPage("settings");
+  selectContextSection("java");
+}
+
 async function installManagedJava(majorVersion: number) {
-  if (!launcherSettings.value.manageRuntimes || javaDownloadState.value !== "idle") {
+  if (javaDownloadState.value !== "idle") return;
+  if (!launcherSettings.value.manageRuntimes) {
     javaError.value = "请先在全局设置中启用管理独立运行环境";
     return;
   }
@@ -1707,20 +1713,22 @@ watch(
             <div v-if="launchError" class="inline-error launch-error">
               <span>{{ launchError }}</span>
               <button
-                v-if="requiredJavaMajor"
+                v-if="requiredJavaMajor && launcherSettings.manageRuntimes"
                 class="text-action"
                 :disabled="javaDownloadState === 'downloading'"
                 @click="installManagedJava(requiredJavaMajor)"
               >
                 {{ javaDownloadState === "downloading" ? "正在下载 Java…" : `下载 Java ${requiredJavaMajor}` }}
               </button>
+              <button v-else-if="requiredJavaMajor" class="text-action" @click="openJavaSettings">手动选择 Java 或启用下载</button>
               <button class="text-action" @click="openFailureLogs">{{ failureLogSection === "game" ? "查看游戏日志" : "查看启动器日志" }}</button>
             </div>
             <div v-else-if="javaDetectionState === 'ready' && javaRuntimes.length === 0" class="inline-error launch-error">
-              <span>{{ javaError || "未检测到 Java。安装游戏时可自动下载，也可现在安装常用的 Java 21。" }}</span>
-              <button class="text-action" :disabled="javaDownloadState === 'downloading'" @click="installManagedJava(21)">
+              <span>{{ javaError || (launcherSettings.manageRuntimes ? "未检测到 Java。安装游戏时可自动下载，也可现在安装常用的 Java 21。" : "未检测到 Java，自动下载已关闭。") }}</span>
+              <button v-if="launcherSettings.manageRuntimes" class="text-action" :disabled="javaDownloadState === 'downloading'" @click="installManagedJava(21)">
                 {{ javaDownloadState === "downloading" ? "正在下载…" : "下载 Java 21" }}
               </button>
+              <button v-else class="text-action" @click="openJavaSettings">手动选择 Java 或启用下载</button>
             </div>
           </div>
 
@@ -1881,13 +1889,14 @@ watch(
         <div v-if="launchError" class="inline-error launch-error">
           <span>{{ launchError }}</span>
           <button
-            v-if="requiredJavaMajor"
+            v-if="requiredJavaMajor && launcherSettings.manageRuntimes"
             class="text-action"
             :disabled="javaDownloadState === 'downloading'"
             @click="installManagedJava(requiredJavaMajor)"
           >
             {{ javaDownloadState === "downloading" ? "正在下载 Java…" : `下载 Java ${requiredJavaMajor}` }}
           </button>
+          <button v-else-if="requiredJavaMajor" class="text-action" @click="openJavaSettings">手动选择 Java 或启用下载</button>
           <button class="text-action" @click="openFailureLogs">{{ failureLogSection === "game" ? "查看游戏日志" : "查看启动器日志" }}</button>
         </div>
 
