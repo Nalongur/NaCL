@@ -41,7 +41,7 @@ This notice describes the current and planned data-handling boundaries of Na Cra
 | Microsoft 刷新令牌 | Microsoft 返回的长期刷新令牌，经 Windows 当前用户级 DPAPI 加密 | 应用重启后恢复登录并获取新的短期令牌 | `%APPDATA%\NaCL\config\microsoft-refresh-token.bin` | 退出账号时删除；也可手动删除 |
 | 实例元数据 | 实例名称、Minecraft 版本、内存、显示和高级参数 | 管理实例及已添加外部版本 | 默认 `<installation>\.minecraft\.nacl\instances\<instance-id>`；已有游戏根目录通常使用其 `.nacl\instances`，旧登记目录保留 | 移入回收区后保留到用户彻底删除 |
 | 实例游戏目录 | 存档、截图、配置及游戏生成的数据 | 提供游戏目录 | 默认 `<installation>\.minecraft\versions\<version-name>`；外部版本按所选游戏根目录或版本目录运行；旧布局和备份保留 | NaCL 受管实例可移入回收区；外部版本删除记录不移动或删除游戏数据 |
-| 模组与内容清单 | 加载器版本、Mod/资源包/光影包文件、来源版本、哈希、启用状态和整合包索引 | 安装、校验、更新和管理模组内容 | 实例目录及其 `.nacl` 子目录 | 保留到用户移除内容或删除实例；移除文件先进入实例回收目录 |
+| 模组与内容 | 内容文件、来源版本、哈希、启用状态及含下载地址的整合包索引 | 安装、校验和更新内容 | 实例实际游戏目录下的内容文件夹及 `.nacl` 中的 `content.json`、`modpack.json` | 停用文件移至 `.nacl/disabled`，更新备份和移除的文件可分别留在 `.nacl/backups` 和 `.nacl/trash`，直到清理 |
 | 分片下载断点 | 已下载内容、完整下载地址的 SHA-256 摘要、文件标识、长度、分片进度和服务端校验信息 | 重新发起下载时识别可复用的分片 | 下载临时文件和同目录的 `.nacl.json` 文件 | 网络中断或意外退出后可能保留，成功完成或主动取消时尝试清理。旧断点可能含完整地址，匹配后重新进行分片下载时迁移。请勿直接分享旧断点 |
 | 版本与资源缓存 | 版本清单、版本 JSON、客户端、依赖库、资源索引和资源对象 | 安装与校验原版文件 | 默认 `<installation>\cache`；共享资源和依赖位于当前游戏根目录。旧自定义缓存继续使用 | 保留到用户清理或删除 |
 | 托管 Java | 下载的 Eclipse Temurin JRE 及运行时信息 | 为对应游戏版本提供 Java | `%LOCALAPPDATA%\NaCL\runtimes` | 保留到用户清理或删除 |
@@ -54,7 +54,7 @@ NaCL 不会主动扫描用户的文档、浏览器数据、密码库、通讯录
 
 ### 3. 网络请求与第三方服务
 
-联网操作由用户触发的版本刷新、实例安装、Java 下载、Microsoft 登录和游戏启动产生；启用自动检查更新时，启动后也会检查正式版本。离线启动不向 NaCL 维护者发送档案，但 Minecraft 客户端本身仍可能访问 Mojang/Microsoft 服务或用户选择的服务器。
+刷新版本、安装实例或加载器、搜索和更新社区内容、导入整合包、Java 下载、Microsoft 登录和游戏启动都可能联网。启用自动检查更新时，启动后也会检查正式版本。离线启动不向 NaCL 维护者发送档案，但 Minecraft 客户端本身仍可能访问 Mojang/Microsoft 服务或用户选择的服务器。
 
 | 服务或目标 | 触发条件 | 发送或暴露的数据 | 返回内容 |
 | --- | --- | --- | --- |
@@ -65,7 +65,9 @@ NaCL 不会主动扫描用户的文档、浏览器数据、密码库、通讯录
 | Microsoft、Xbox 与 Minecraft 身份服务 | 用户主动选择 Microsoft 登录、恢复登录、资格校验或正版启动 | OAuth 授权请求、短期令牌、Xbox/XSTS 交换材料及服务要求的账号信息 | Minecraft 短期访问令牌、资格、UUID、玩家名、皮肤与披风档案 |
 | GitHub API（`api.github.com`） | 启用自动检查更新时启动后检查正式版本 | 常规 HTTPS 网络信息及包含应用版本的 User-Agent；不发送设置、账号、令牌或日志 | 正式发布元数据；不自动下载安装 |
 | GitHub | 用户访问仓库、提交 Issue 或主动上传诊断材料 | 用户自行提交的账号信息、Issue 文本、附件及 GitHub 记录的网络元数据 | 项目源码、Issue 与支持沟通 |
-| Modrinth API 与其 CDN | 用户搜索、安装或更新社区内容与整合包 | 搜索词、Minecraft/加载器版本、所请求项目或文件及常规 HTTPS 网络信息 | 项目元数据、版本清单、Mod、资源包、光影包和 `.mrpack` 文件 |
+| Fabric、Quilt 元数据服务及 Forge、NeoForge 和依赖库的 Maven 仓库 | 查询或安装加载器、补全依赖 | 按请求发送游戏或加载器版本、库文件路径及常规 HTTPS 网络信息 | 版本列表、加载器配置、安装器、依赖库和校验值 |
+| Modrinth API 及文件托管站点 | 搜索或安装社区内容和整合包、检查社区内容更新 | 搜索词、项目类型、分页参数、可选的游戏版本筛选和仅用于 Mod 搜索的加载器类别、请求的项目或版本 ID、文件路径及常规 HTTPS 网络信息 | 项目和版本信息、内容文件及 `.mrpack` |
+| 整合包索引指定的第三方站点 | 安装在线整合包或导入本地 `.mrpack` 时下载所需文件 | 索引指定的 HTTPS 请求路径、查询参数及常规网络信息 | 整合包所需文件 |
 
 开启系统通知后，NaCL 会在实例安装完成或失败、游戏启动失败或异常退出时向 Windows 提交通知。通知仅包含事件类型和简短提示，不包含账号、实例名、文件路径、令牌或日志内容。关闭后不再发送新通知。已发送的通知可能保留在 Windows 通知中心。
 
@@ -101,7 +103,7 @@ NaCL 的 Microsoft 登录遵循以下实现边界：
 - 不会自动上传到 NaCL 维护者服务器
 - 可能与在线服务器的 UUID、皮肤、权限或白名单规则不兼容
 
-NaCL 将离线用户名、UUID 和空的在线认证字段传给本机 Minecraft 进程，不会把离线档案上传到项目维护者运营的服务。Minecraft 客户端或用户加入的服务器仍可能按其自身规则处理用户名和 UUID。
+NaCL 将离线用户名、UUID 传给本机 Minecraft 进程，访问令牌用 `0` 占位，客户端 ID 和 XUID 留空。NaCL 不会把离线档案上传到项目维护者运营的服务。Minecraft 客户端或用户加入的服务器仍可能按其自身规则处理用户名和 UUID。
 
 ### 6. 遥测、日志与支持材料
 
@@ -177,6 +179,7 @@ The default game-root and cache locations below describe the current development
 | Microsoft refresh token | Long-lived Microsoft refresh token encrypted with Windows current-user DPAPI | Restore sign-in and obtain new short-lived tokens after restart | `%APPDATA%\NaCL\config\microsoft-refresh-token.bin` | Deleted on sign-out; may also be deleted manually |
 | Instance metadata | Instance name, Minecraft version, memory, display, and advanced arguments | Manage instances and registered external versions | `<installation>\.minecraft\.nacl\instances\<instance-id>` by default; selected roots usually use their `.nacl\instances`; legacy registrations are retained | Retained in the recycle area until permanently deleted |
 | Instance game directory | Worlds, screenshots, configuration, and game-generated data | Provide the game directory | `<installation>\.minecraft\versions\<version-name>` by default; external versions use the chosen game root or version directory; legacy data and backups remain | Managed instances can be recycled; deleting an external record does not move or delete its game data |
+| Mods and content | Files, source versions, hashes, enabled state, and modpack indexes including download URLs | Install, verify, and update content | Content folders and `.nacl/content.json` and `.nacl/modpack.json` in the instance’s actual game directory | Disabled files move to `.nacl/disabled`. Update backups and removed files may remain in `.nacl/backups` and `.nacl/trash`, respectively, until cleared. |
 | Segmented download checkpoints | Partial data, SHA-256 digest of the full URL, file identifier, size, segment progress and server validators | Reuse matching segments when retrying a download | Temporary download file and adjacent `.nacl.json` | May remain after interruptions. Cleanup runs on completion or cancellation. Older checkpoints may include full URLs and migrate when a matching segmented download resumes. Avoid sharing them. |
 | Version and asset cache | Version manifests, version JSON, client, libraries, asset indexes, and asset objects | Install and verify vanilla files | `<installation>\cache` by default; shared assets and libraries are under the active game root. Existing custom cache paths remain in use | Until cleaned or deleted by the user |
 | Managed Java | Downloaded Eclipse Temurin JREs and runtime information | Provide Java for compatible game versions | `%LOCALAPPDATA%\NaCL\runtimes` | Until cleaned or deleted by the user |
@@ -189,7 +192,7 @@ NaCL does not intentionally scan documents, browser data, password stores, conta
 
 ### 3. Network requests and third-party services
 
-Network activity results from user-triggered version refreshes, instance installation, Java downloads, Microsoft sign-in, and game launch. When automatic update checks are enabled, the app also checks for stable releases after startup. Offline launch does not send the profile to NaCL maintainers, but the Minecraft client may still contact Mojang/Microsoft services or servers selected by the user.
+Refreshing versions, installing instances or loaders, searching for or updating community content, importing modpacks, downloading Java, signing in to Microsoft, and launching the game may use the network. When automatic update checks are enabled, the app also checks for stable releases after startup. Offline launch does not send the profile to NaCL maintainers, but the Minecraft client may still contact Mojang/Microsoft services or servers selected by the user.
 
 | Service or destination | Trigger | Data sent or exposed | Response |
 | --- | --- | --- | --- |
@@ -200,6 +203,9 @@ Network activity results from user-triggered version refreshes, instance install
 | Microsoft, Xbox, and Minecraft identity services | The user initiates sign-in, restores a session, verifies entitlement, or launches with an authenticated account | OAuth requests, short-lived tokens, Xbox/XSTS exchange material, and required account information | Minecraft short-lived token, entitlement, UUID, player name, skin, and cape profile |
 | GitHub API (`api.github.com`) | Checking stable releases after startup when automatic update checks are enabled | Ordinary HTTPS network information and a User-Agent containing the application version; no settings, account details, tokens, or logs | Stable release metadata; no automatic download or installation |
 | GitHub | The user visits the repository, submits an Issue, or uploads diagnostic material | User-submitted account details, Issue text, attachments, and network metadata recorded by GitHub | Source code, Issues, and support communication |
+| Fabric and Quilt metadata services and Maven repositories for Forge, NeoForge, and libraries | Querying or installing loaders or fetching missing dependencies | Game or loader versions and library paths as applicable, plus ordinary HTTPS metadata | Version lists, loader profiles, installers, libraries, and checksums |
+| Modrinth API and file hosts | Searching for or installing content and modpacks, or checking for content updates | Search terms, project type, pagination, optional game version filter, loader category for mod searches only, requested project or version IDs, file paths, and ordinary HTTPS metadata | Project and version information, content files, and `.mrpack` archives |
+| Third-party hosts named in the modpack index | Fetching files during online installation or local `.mrpack` import | HTTPS request paths and query parameters from the index, plus ordinary network metadata | Files required by the modpack |
 
 When enabled, NaCL sends Windows a notification when an instance installation succeeds or fails, a game fails to launch, or a game exits abnormally. Each notice contains only the event type and a brief message. It omits account details, instance names, file paths, tokens and log contents. Turning notifications off stops new notices. Earlier notices may remain in Windows Notification Center.
 
@@ -235,7 +241,7 @@ Offline profiles create a display name and stable UUID on the local device for v
 - are not automatically uploaded to a maintainer-operated server
 - may be incompatible with online-server UUID, skin, permission, or allowlist rules
 
-NaCL passes the offline username, UUID, and empty online-authentication fields to the local Minecraft process. It does not upload the offline profile to a maintainer-operated service. The Minecraft client or a server joined by the user may still process the username and UUID under its own rules.
+NaCL passes the offline username and UUID to the local Minecraft process. It uses `0` as the access token placeholder and leaves the client ID and XUID empty. It does not upload the offline profile to a maintainer-operated service. The Minecraft client or a server joined by the user may still process the username and UUID under its own rules.
 
 ### 6. Telemetry, logs, and support material
 
