@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { version as packageVersion } from "../package.json";
 import { createAccounts } from "./modules/accounts";
 import { createLaunchSession } from "./modules/launchSession";
 import { createInstallTask } from "./modules/installTask";
@@ -2342,7 +2343,7 @@ watch(
             <div class="eyebrow">NaCL</div>
             <h2>Na Craft Launcher</h2>
             <p>面向 Windows 的极简 Minecraft Java Edition 启动器。</p>
-            <p>当前版本 {{ diagnostic?.appVersion ?? "0.4.0" }} · 原版与模组实例</p>
+            <p>当前版本 {{ diagnostic?.appVersion ?? packageVersion }} · 原版与模组实例</p>
           </div>
         </div>
       </section>
