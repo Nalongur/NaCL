@@ -46,7 +46,7 @@ app/
 
 ## Windows 用户数据
 
-开发版默认使用可执行文件所在目录（下称 `<installation>`）存放游戏根目录与缓存：
+1.0.0 默认在可执行文件所在目录（下称 `<installation>`）存放游戏根目录与缓存，布局如下。
 
 ```text
 <installation>/

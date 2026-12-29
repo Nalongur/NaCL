@@ -2,7 +2,7 @@
 
 生效日期 / Effective date: 2026-11-13
 
-适用版本 / Applies to: NaCL 0.3.0, NaCL 0.4.0, NaCL 0.4.1, source builds, and locally built development versions
+适用版本 / Applies to: NaCL 0.3.0, 0.4.0, 0.4.1, 0.5.0, 1.0.0 and local source builds
 
 本说明用于公开 Na Craft Launcher（NaCL）当前及计划中的数据处理边界。NaCL 是本地桌面应用，目前没有由项目维护者运营的账号、同步、遥测、广告或日志收集服务器。
 
@@ -28,7 +28,7 @@ This notice describes the current and planned data-handling boundaries of Na Cra
 
 ### 2. 本地数据清单
 
-以下默认游戏根目录和缓存路径描述当前开发版；旧发布版及已有自定义路径可能不同。`<installation>` 表示可执行文件所在目录。
+以下默认游戏根目录和缓存路径适用于 1.0.0。旧版本及已有自定义路径可能不同。`<installation>` 表示可执行文件所在目录。
 
 | 数据类别 | 具体内容 | 用途 | 默认位置 | 保留方式 |
 | --- | --- | --- | --- | --- |
@@ -130,7 +130,7 @@ NaCL 将离线用户名、UUID 传给本机 Minecraft 进程，访问令牌用 `
 - 日志可由用户逐个删除，或按设置的保留天数清理
 - 未完成下载和缓存可通过存储清理功能或删除对应目录移除
 - 删除 NaCL 受管实例会将记录和受管游戏目录移入当前记录目录的 `.deleted` 回收区；彻底删除可移除其中的存档、截图和配置。外部版本的删除、恢复和彻底删除只处理 NaCL 记录，不删除外部游戏文件
-- 卸载应用不会自动清理开发版的 `<installation>\.minecraft`、`<installation>\cache` 或用户选择的游戏目录；`%APPDATA%\NaCL` 和 `%LOCALAPPDATA%\NaCL` 也可能保留
+- 卸载应用不会自动清理 1.0.0 的 `<installation>\.minecraft`、`<installation>\cache` 或用户选择的游戏目录。`%APPDATA%\NaCL` 和 `%LOCALAPPDATA%\NaCL` 也可能保留
 - 回收区不会自动清理，也会占用磁盘空间；删除受管数据前应备份重要内容
 
 NaCL 维护者不持有这些本地文件，无法代替用户恢复、导出或远程删除设备上的数据。
@@ -166,7 +166,7 @@ In the current version:
 
 ### 2. Local data inventory
 
-The default game-root and cache locations below describe the current development build. Older releases and existing custom paths can differ. `<installation>` means the directory containing the executable.
+The default game-root and cache locations below apply to 1.0.0. Older releases and existing custom paths can differ. `<installation>` means the directory containing the executable.
 
 | Data category | Contents | Purpose | Default location | Retention |
 | --- | --- | --- | --- | --- |
@@ -268,7 +268,7 @@ The maintainers process only support material the user chooses to submit. Public
 - launcher and diagnostic logs can be expired according to the configured retention period; game logs can be deleted manually
 - incomplete downloads and caches can be removed with storage-cleanup functions or by deleting their directories
 - deleting a NaCL-managed instance moves its record and managed game directory to `.deleted` under the active records directory; permanent deletion can remove its worlds, screenshots and configuration. Deleting, restoring or permanently deleting an external version affects only the NaCL record, not the external game files
-- uninstalling does not automatically clean the development build's `<installation>\.minecraft`, `<installation>\cache`, or user-selected game roots; `%APPDATA%\NaCL` and `%LOCALAPPDATA%\NaCL` may also remain
+- uninstalling 1.0.0 leaves `<installation>\.minecraft`, `<installation>\cache` and user-selected game roots in place. `%APPDATA%\NaCL` and `%LOCALAPPDATA%\NaCL` may also remain
 - the recycle area is not cleaned automatically and continues to use disk space; back up important managed data before deletion
 
 The NaCL maintainers do not possess these local files and therefore cannot restore, export, or remotely delete them on the user's behalf.
