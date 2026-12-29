@@ -287,6 +287,14 @@ pub fn import_game_version(version_directory: String, choice: GameDirectoryChoic
     import_game_version_in(&paths, version_directory, choice)
 }
 
+// Import scans active and recycled records separately. Keep moves between those
+// lists and publication of a version with its record outside that scan.
+fn exclude_import(paths: &AppPaths) -> InstanceResult<fs::File> {
+    let lock = crate::data::open_lock_file(&paths.instances_dir.join(".import.lock"))?;
+    lock.try_lock_shared().map_err(|error| InstanceError::External(format!("导入正在进行或无法锁定记录目录：{error}")))?;
+    Ok(lock)
+}
+
 pub fn import_game_version_in(paths: &AppPaths, version_directory: String, choice: GameDirectoryChoice) -> InstanceResult<InstanceConfig> {
     if !safe_version_component(&version_directory) || version_directory.chars().count() > 64 {
         return Err(InstanceError::InvalidInstanceValue("版本目录名称无效"));
@@ -858,6 +866,7 @@ pub fn migrate_instance_in(paths: &AppPaths, id: &str) -> InstanceResult<Instanc
         write_version_files(paths, &instance, staging.path(), None)?;
         crate::maintenance::verify_migrated_files(paths, &instance, staging.path())?;
     }
+    let _publication = exclude_import(paths)?;
     move_directory(staging.path(), &target, "发布共享版本目录")?;
     if let Err(error) = persist_instance_config(&record, &record.join("instance.json"), &instance) {
         fs::rename(&target, staging.path())
@@ -952,6 +961,22 @@ pub(crate) fn create_instance_with_language_in(
     request: CreateInstanceRequest,
     initialize_language: bool,
 ) -> InstanceResult<InstanceConfig> {
+    create_reserved_instance_in(paths, request, initialize_language, SelectionPolicy::Always)
+        .map(|(instance, _)| instance)
+}
+
+pub(crate) enum SelectionPolicy {
+    Always,
+    IfUnchanged(Option<String>),
+}
+
+// Reserve the new ID before its record becomes visible to other windows.
+pub(crate) fn create_reserved_instance_in(
+    paths: &AppPaths,
+    request: CreateInstanceRequest,
+    initialize_language: bool,
+    selection: SelectionPolicy,
+) -> InstanceResult<(InstanceConfig, fs::File)> {
     paths.initialize()?;
     let launcher_settings = load_or_create_settings(paths)?;
 
@@ -971,6 +996,7 @@ pub(crate) fn create_instance_with_language_in(
     }
 
     let id = Uuid::new_v4().simple().to_string();
+    let record = crate::data::lock_instance_record(paths, &id)?;
     let version_directory = version_directory_name(paths, name)?;
     let staging_dir = paths.instances_dir.join(format!(".create-{id}"));
     let final_dir = paths.instances_dir.join(&id);
@@ -1023,7 +1049,7 @@ pub(crate) fn create_instance_with_language_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例创建", &final_dir, source))?;
 
-        remember_instance(paths, id)?;
+        remember_instance(paths, id, selection)?;
         Ok(instance)
     })();
 
@@ -1040,7 +1066,7 @@ pub(crate) fn create_instance_with_language_in(
         let _ = fs::remove_dir_all(rollback_path);
     }
 
-    result
+    result.map(|instance| (instance, record))
 }
 
 pub fn update_instance_in(
@@ -1113,6 +1139,8 @@ pub fn duplicate_instance_in(
     }
 
     let id = Uuid::new_v4().simple().to_string();
+    let _record = crate::data::lock_instance_record(paths, &id)?;
+    let _publication = exclude_import(paths)?;
     let staging_dir = paths.instances_dir.join(format!(".create-{id}"));
     let final_dir = paths.instances_dir.join(&id);
     fs::create_dir(&staging_dir)
@@ -1177,7 +1205,7 @@ pub fn duplicate_instance_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例复制", &final_dir, source))?;
 
-        remember_instance(paths, id)?;
+        remember_instance(paths, id, SelectionPolicy::Always)?;
         Ok(duplicate)
     })();
 
@@ -1224,6 +1252,9 @@ pub fn delete_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     let shared_game = if instance.source == InstanceSource::Managed {
         instance.version_directory.as_ref().map(|_| instance.game_path(paths)).transpose()?
     } else { None };
+    // A failed settings commit moves an external record back to the active list.
+    let _publication = (instance.source == InstanceSource::External)
+        .then(|| exclude_import(paths)).transpose()?;
     let _sessions = if instance.source == InstanceSource::Managed {
         let legacy = instance_dir.join("game");
         lock_world_sessions(shared_game.as_deref().unwrap_or(&legacy), &mut Vec::new())?
@@ -1275,6 +1306,7 @@ pub fn restore_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResul
     let shared_game = if instance.source == InstanceSource::Managed {
         instance.version_directory.as_ref().map(|name| paths.minecraft_root.join("versions").join(name))
     } else { None };
+    let _publication = exclude_import(paths)?;
     let parked = source.join(".shared-game");
     if let Some(game) = &shared_game {
         move_directory(&parked, game, "恢复共享游戏目录")?;
@@ -1343,10 +1375,16 @@ pub fn select_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     Ok(edit.commit()?)
 }
 
-fn remember_instance(paths: &AppPaths, id: String) -> InstanceResult<LauncherSettings> {
+fn remember_instance(paths: &AppPaths, id: String, selection: SelectionPolicy) -> InstanceResult<()> {
     let mut edit = SettingsEdit::begin(paths)?;
+    if let SelectionPolicy::IfUnchanged(previous) = selection {
+        if edit.settings.selected_instance_id != previous {
+            return Ok(());
+        }
+    }
     edit.settings.selected_instance_id = Some(id);
-    Ok(edit.commit()?)
+    edit.commit()?;
+    Ok(())
 }
 
 fn io_error(action: &'static str, path: &std::path::Path, source: io::Error) -> InstanceError {
@@ -1538,6 +1576,10 @@ mod tests {
         assert_eq!(fs::read(version.join("1.20.1.json")).unwrap(), metadata);
         assert_eq!(fs::read(version.join("1.20.1.jar")).unwrap(), b"jar");
         assert_eq!(fs::read(paths.minecraft_root.join("options.txt")).unwrap(), b"lang:en_us\n");
+        let scan = crate::data::open_lock_file(&paths.instances_dir.join(".import.lock")).unwrap();
+        scan.try_lock().unwrap();
+        assert!(restore_instance_in(&paths, &record.id).is_err());
+        drop(scan);
         restore_instance_in(&paths, &record.id).unwrap();
         assert_eq!(fs::read(version.join("1.20.1.json")).unwrap(), metadata);
         fs::remove_dir_all(root).unwrap();
@@ -1864,6 +1906,30 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    #[test]
+    fn installation_respects_a_selection_saved_during_download() {
+        let (root, paths) = temporary_paths();
+        let request = |name: &str| CreateInstanceRequest {
+            name: name.into(), game_version: "1.20.1".into(),
+        };
+        let a = create_instance_in(&paths, request("A")).unwrap();
+        let b = create_instance_in(&paths, request("B")).unwrap();
+        let before = select_instance_in(&paths, &a.id).unwrap().selected_instance_id;
+        select_instance_in(&paths, &b.id).unwrap();
+        let publish = |name, previous| super::create_reserved_instance_in(
+            &paths, request(name), false, super::SelectionPolicy::IfUnchanged(previous),
+        ).unwrap();
+        let (c, record) = publish("C", before);
+        assert!(crate::data::lock_instance_record(&paths, &c.id).is_err());
+        drop(record);
+        assert!(crate::data::lock_instance_record(&paths, &c.id).is_ok());
+        let current = load_or_create_settings(&paths).unwrap().selected_instance_id;
+        assert_eq!(current.as_ref(), Some(&b.id));
+        let (next, _) = publish("D", current);
+        assert_eq!(load_or_create_settings(&paths).unwrap().selected_instance_id, Some(next.id));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

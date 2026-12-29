@@ -7,6 +7,7 @@ const pack = { name: 'pack', versionId: null, localPath: 'fixture.mrpack' };
 
 function setup(methods = {}, confirm = async () => true) {
   const calls = [], created = [];
+  const selection = { visible: 'A', remembered: null };
   let reloads = 0;
   const task = createInstallTask({
     invoke: async (command, args) => {
@@ -14,10 +15,12 @@ function setup(methods = {}, confirm = async () => true) {
       return methods[command]?.(args);
     },
     confirm, gameRoot: () => 'fixture',
-    created: (instance, kind) => created.push([instance.id, kind]),
+    selectedInstanceId: () => selection.visible,
+    rememberedInstanceId: () => selection.remembered,
+    created: (instance, kind, selectionUnchanged) => created.push([instance.id, kind, selectionUnchanged]),
     reload: async () => { reloads++; },
   });
-  return { task, calls, created, reloads: () => reloads };
+  return { task, calls, created, selection, reloads: () => reloads };
 }
 
 test('reserve before the first await and ignore other tasks and late progress', async () => {
@@ -37,8 +40,28 @@ test('reserve before the first await and ignore other tasks and late progress', 
   await running;
   task.progress({ taskId, completedFiles: 6 });
   assert.equal(task.installProgress.value, null);
-  assert.deepEqual(created, [['one', 'version']]);
+  assert.deepEqual(created, [['one', 'version', true]]);
   assert.equal(task.installState.value, 'idle');
+});
+
+test('install completion respects a different visible instance even with remembering off', async () => {
+  const pending = Promise.withResolvers();
+  const { task, selection, created } = setup({ install_instance: () => pending.promise });
+  const running = task.start(game);
+  selection.visible = 'B';
+  pending.resolve({ id: 'C' });
+  await running;
+  assert.deepEqual(created, [['C', 'version', false]]);
+});
+
+test('saving the already visible fallback during a modpack install counts as a selection', async () => {
+  const pending = Promise.withResolvers();
+  const { task, selection, created } = setup({ install_modpack: () => pending.promise });
+  const running = task.start(pack);
+  selection.remembered = selection.visible;
+  pending.resolve({ id: 'C' });
+  await running;
+  assert.deepEqual(created, [['C', 'modpack', false]]);
 });
 
 test('confirmation from a completed install cannot cancel a new modpack', async () => {
@@ -59,7 +82,7 @@ test('confirmation from a completed install cannot cancel a new modpack', async 
   assert.equal(task.controlsDisabled.value, false);
   second.resolve({ id: 'two' });
   await current;
-  assert.deepEqual(created, [['one', 'version'], ['two', 'modpack']]);
+  assert.deepEqual(created, [['one', 'version', true], ['two', 'modpack', true]]);
 });
 
 test('late pause reply cannot resurrect a finished task', async () => {
@@ -112,6 +135,31 @@ test('restored tasks poll until idle, then refresh instances exactly once', asyn
   await Promise.all([task.reconcile(), task.reconcile()]);
   assert.equal(task.installState.value, 'idle');
   assert.equal(reloads(), 1);
+});
+
+test('restored snapshots fill progress gaps without overwriting a newer event or missing a task handoff', async () => {
+  const first = { status: 'installing', taskId: 'A', name: 'First', progress: { completedFiles: 1 } };
+  let snapshot = first;
+  const { task, reloads } = setup({ get_install_snapshot: () => snapshot });
+  await task.sync();
+  snapshot = { ...first, progress: { completedFiles: 2 } };
+  await task.reconcile();
+  assert.equal(task.installProgress.value.completedFiles, 2);
+
+  const pending = Promise.withResolvers();
+  snapshot = pending.promise;
+  const poll = task.reconcile();
+  task.progress({ taskId: 'A', completedFiles: 4 });
+  pending.resolve({ ...first, progress: { completedFiles: 3 } });
+  await poll;
+  assert.equal(task.installProgress.value.completedFiles, 4);
+
+  snapshot = { status: 'installing', taskId: 'B', name: 'Second', progress: { completedFiles: 1 } };
+  await task.reconcile();
+  task.progress({ taskId: 'A', completedFiles: 5 });
+  assert.equal(reloads(), 1);
+  assert.equal(task.installTaskName.value, 'Second');
+  assert.equal(task.installProgress.value.completedFiles, 1);
 });
 
 test('late status and callbacks after disposal do not overwrite the active view', async () => {

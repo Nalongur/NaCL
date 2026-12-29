@@ -13,7 +13,9 @@ interface Context {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   confirm(message: string): Promise<boolean>;
   gameRoot(): string | undefined;
-  created(instance: LauncherInstance, kind: Kind): void;
+  selectedInstanceId?(): string | null;
+  rememberedInstanceId?(): string | null;
+  created(instance: LauncherInstance, kind: Kind, selectionUnchanged: boolean): void;
   reload(): Promise<void>;
 }
 
@@ -26,6 +28,7 @@ export function createInstallTask(context: Context) {
   const controlling = ref(false);
   const taskId = ref<string | null>(null);
   let generation = 0;
+  let receivedProgress = false;
   let disposed = false;
 
   const controlsDisabled = computed(() =>
@@ -37,7 +40,9 @@ export function createInstallTask(context: Context) {
     kind.value = null;
     controlling.value = false;
     installState.value = 'idle';
+    installError.value = '';
     installProgress.value = null;
+    receivedProgress = false;
     installTaskName.value = '';
   }
 
@@ -55,14 +60,19 @@ export function createInstallTask(context: Context) {
         }
         return;
       }
-      if (taskId.value !== snapshot.taskId || !kind.value) {
+      const replaced = kind.value === 'restored' && taskId.value !== snapshot.taskId;
+      if (replaced || !kind.value) {
         finish();
         kind.value = 'restored';
         taskId.value = snapshot.taskId;
         installTaskName.value = snapshot.name || (snapshot.taskId ? '整合包' : '后台维护任务');
-        installProgress.value = snapshot.progress;
       }
+      // A live event can overtake the snapshot response. Poll only fills gaps.
+      if (!receivedProgress && snapshot.progress) installProgress.value = snapshot.progress;
+      receivedProgress = false;
       installState.value = snapshot.status;
+      // Another task may have started between polls without an observable idle state.
+      if (replaced) await context.reload();
     } catch {
       // A temporary failure must not clear a task we already know about.
     }
@@ -76,6 +86,9 @@ export function createInstallTask(context: Context) {
       return;
     }
     const type = 'loader' in request ? 'version' : 'modpack';
+    const selection = context.selectedInstanceId?.();
+    // The first visible instance can be a fallback with no saved selection.
+    const remembered = context.rememberedInstanceId?.();
     const id = crypto.randomUUID();
     generation++;
     taskId.value = id;
@@ -91,7 +104,8 @@ export function createInstallTask(context: Context) {
       );
       if (disposed || taskId.value !== id) return;
       finish();
-      context.created(created, type);
+      context.created(created, type, selection === context.selectedInstanceId?.()
+        && remembered === context.rememberedInstanceId?.());
     } catch (error) {
       if (disposed || taskId.value !== id) return;
       finish();
@@ -129,7 +143,9 @@ export function createInstallTask(context: Context) {
   return {
     installState, installProgress, installError, installTaskName, kind, controlsDisabled, start, sync,
     progress(event: Progress) {
-      if (!disposed && taskId.value && event.taskId === taskId.value) installProgress.value = event;
+      if (disposed || !taskId.value || event.taskId !== taskId.value) return;
+      receivedProgress = true;
+      installProgress.value = event;
     },
     pause: () => control('pause'),
     resume: () => control('resume'),

@@ -828,6 +828,7 @@ where
     C: Fn() -> InstallControl + Sync + Send,
 {
     let paths = paths()?;
+    let previous = crate::data::load_or_create_settings(&paths)?.selected_instance_id;
     let downloads = ContentDownloads::new(&paths)?;
     let archive_path = match (&request.version_id, &request.local_path) {
         (Some(version_id), None) => {
@@ -903,7 +904,7 @@ where
         &control,
     )?;
     installer::wait_for_control(&control)?;
-    let instance = installer::publish_install(&paths, request, prepared, false)?;
+    let (instance, _record) = installer::publish_install(&paths, request, prepared, false, previous)?;
     if let Err(error) = apply_modpack_archive(&paths, &instance, staging.path()) {
         let _ = instance::delete_instance_in(&paths, &instance.id);
         return Err(error);
