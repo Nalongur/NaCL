@@ -297,9 +297,10 @@ where
     C: Fn() -> InstallControl + Sync + Send,
 {
     let paths = AppPaths::resolve()?;
+    let previous = load_or_create_settings(&paths)?.selected_instance_id;
     let prepared = prepare_install(&paths, &request, &progress, control)?;
     let total = prepared.total_files;
-    let (instance, _record) = publish_install(&paths, request, prepared, true)?;
+    let (instance, _record) = publish_install(&paths, request, prepared, true, previous)?;
     report_complete(&progress, &instance.name, total);
     Ok(instance)
 }
@@ -309,6 +310,7 @@ pub(crate) fn publish_install(
     request: InstallInstanceRequest,
     prepared: PreparedInstall,
     initialize_language: bool,
+    previous: Option<String>,
 ) -> Result<(InstanceConfig, fs::File), InstallError> {
     let (mut instance, record) = instance::create_reserved_instance_in(
         paths,
@@ -317,6 +319,7 @@ pub(crate) fn publish_install(
             game_version: request.version_id,
         },
         false,
+        instance::SelectionPolicy::IfUnchanged(previous),
     )?;
     instance.loader = prepared.loader;
     instance.installation.state = InstallationState::Ready;

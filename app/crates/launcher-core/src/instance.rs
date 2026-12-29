@@ -961,7 +961,13 @@ pub(crate) fn create_instance_with_language_in(
     request: CreateInstanceRequest,
     initialize_language: bool,
 ) -> InstanceResult<InstanceConfig> {
-    create_reserved_instance_in(paths, request, initialize_language).map(|(instance, _)| instance)
+    create_reserved_instance_in(paths, request, initialize_language, SelectionPolicy::Always)
+        .map(|(instance, _)| instance)
+}
+
+pub(crate) enum SelectionPolicy {
+    Always,
+    IfUnchanged(Option<String>),
 }
 
 // Reserve the new ID before its record becomes visible to other windows.
@@ -969,6 +975,7 @@ pub(crate) fn create_reserved_instance_in(
     paths: &AppPaths,
     request: CreateInstanceRequest,
     initialize_language: bool,
+    selection: SelectionPolicy,
 ) -> InstanceResult<(InstanceConfig, fs::File)> {
     paths.initialize()?;
     let launcher_settings = load_or_create_settings(paths)?;
@@ -1042,7 +1049,7 @@ pub(crate) fn create_reserved_instance_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例创建", &final_dir, source))?;
 
-        remember_instance(paths, id)?;
+        remember_instance(paths, id, selection)?;
         Ok(instance)
     })();
 
@@ -1198,7 +1205,7 @@ pub fn duplicate_instance_in(
         fs::rename(&staging_dir, &final_dir)
             .map_err(|source| io_error("完成实例复制", &final_dir, source))?;
 
-        remember_instance(paths, id)?;
+        remember_instance(paths, id, SelectionPolicy::Always)?;
         Ok(duplicate)
     })();
 
@@ -1368,10 +1375,16 @@ pub fn select_instance_in(paths: &AppPaths, instance_id: &str) -> InstanceResult
     Ok(edit.commit()?)
 }
 
-fn remember_instance(paths: &AppPaths, id: String) -> InstanceResult<LauncherSettings> {
+fn remember_instance(paths: &AppPaths, id: String, selection: SelectionPolicy) -> InstanceResult<()> {
     let mut edit = SettingsEdit::begin(paths)?;
+    if let SelectionPolicy::IfUnchanged(previous) = selection {
+        if edit.settings.selected_instance_id != previous {
+            return Ok(());
+        }
+    }
     edit.settings.selected_instance_id = Some(id);
-    Ok(edit.commit()?)
+    edit.commit()?;
+    Ok(())
 }
 
 fn io_error(action: &'static str, path: &std::path::Path, source: io::Error) -> InstanceError {
@@ -1893,6 +1906,30 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("temporary tree should be removable");
+    }
+
+    #[test]
+    fn installation_respects_a_selection_saved_during_download() {
+        let (root, paths) = temporary_paths();
+        let request = |name: &str| CreateInstanceRequest {
+            name: name.into(), game_version: "1.20.1".into(),
+        };
+        let a = create_instance_in(&paths, request("A")).unwrap();
+        let b = create_instance_in(&paths, request("B")).unwrap();
+        let before = select_instance_in(&paths, &a.id).unwrap().selected_instance_id;
+        select_instance_in(&paths, &b.id).unwrap();
+        let publish = |name, previous| super::create_reserved_instance_in(
+            &paths, request(name), false, super::SelectionPolicy::IfUnchanged(previous),
+        ).unwrap();
+        let (c, record) = publish("C", before);
+        assert!(crate::data::lock_instance_record(&paths, &c.id).is_err());
+        drop(record);
+        assert!(crate::data::lock_instance_record(&paths, &c.id).is_ok());
+        let current = load_or_create_settings(&paths).unwrap().selected_instance_id;
+        assert_eq!(current.as_ref(), Some(&b.id));
+        let (next, _) = publish("D", current);
+        assert_eq!(load_or_create_settings(&paths).unwrap().selected_instance_id, Some(next.id));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
