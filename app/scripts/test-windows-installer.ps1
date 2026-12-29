@@ -85,6 +85,7 @@ if ($Kind -eq 'msi') {
     Invoke-InstallerProcess $setup '/S'
 }
 if ((Get-FileHash -LiteralPath $exe).Hash -ne $installedHash) { throw 'Reinstall changed the launcher.' }
+if (!(Get-NaCLRegistration)) { throw 'Missing uninstall registration after reinstall.' }
 Assert-PlayerData
 
 Write-Host "Uninstalling $Kind $version"
